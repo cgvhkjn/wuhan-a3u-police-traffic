@@ -776,4 +776,48 @@ def test_a3u_safety_rejects_malformed_ros_payload_and_preserves_estop_latch():
     assert safety.get_emergency_state().is_triggered is False
 
 
+def test_a3u_safety_stale_ros_state_falls_back_to_hds_and_fail_closed():
+    """ROS 急停状态停更超过有效期后不得绕过失联保护，HDS 也断连时必须 fail-closed。"""
+    clock = _FakeClock(100.0)
+    hds_online = False
+
+    def handler(method: str, url: str, payload: dict[str, Any] | None) -> RpcResponse:
+        if url.endswith("/rpc/aimdk.protocol.HDSService/GetAlertList"):
+            if not hds_online:
+                return RpcResponse(ok=False, status_code=0, error="timeout")
+            return RpcResponse(ok=True, status_code=200, data={"data": {"alerts": []}})
+        return RpcResponse(ok=False, status_code=404)
+
+    safety = A3USafetyAdapter(
+        endpoints=AimDKEndpointsConfig(),
+        polling_guard=PollingGuardConfig(alert_poll_interval_sec=5.0),
+        rpc_client=AimDKRpcClient(transport=_StubTransport(handler)),
+        monotonic_fn=clock,
+        ros_state_ttl_sec=5.0,
+    )
+
+    # 1) 注入一次“未急停”的 ROS 状态：有效期内应判定正常
+    safety.update_ros_emergency_payload(
+        {
+            "reason": "Reason_UNDEFINED",
+            "wired_emergency_stop": False,
+            "wireless_emergency_stop": False,
+            "software_emergency_stop": False,
+        }
+    )
+    assert safety.get_emergency_state().is_triggered is False
+
+    # 2) ROS 停更 60 秒且 HDS 也断连：不得再用过期 ROS 缓存判安全，必须 fail-closed
+    clock.advance(60.0)
+    em_lost = safety.get_emergency_state()
+    assert em_lost.is_triggered is True
+    assert em_lost.reason == "Reason_SAFETY_MONITOR_UNAVAILABLE"
+
+    # 3) HDS 恢复通信且满 5 s 门控后，即使 ROS 仍未恢复也能通过 HDS 安全校验
+    hds_online = True
+    clock.advance(5.1)
+    assert safety.get_emergency_state().is_triggered is False
+
+
+
 

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from typing import Any, Callable
 
 from contracts.models import (
@@ -47,11 +48,16 @@ class A3USafetyAdapter:
         rpc_client: AimDKRpcClient | None = None,
         monotonic_fn: Callable[[], float] | None = None,
         fail_closed_on_hds_error: bool = True,
+        ros_state_ttl_sec: float = 5.0,
     ) -> None:
+        if ros_state_ttl_sec <= 0:
+            raise ValueError("ros_state_ttl_sec 必须大于 0")
         self._endpoints = endpoints or AimDKEndpointsConfig()
         self._guard = polling_guard or PollingGuardConfig()
         self._client = rpc_client or AimDKRpcClient(timeout_sec=1.5)
+        self._monotonic = monotonic_fn or time.monotonic
         self._fail_closed_on_hds_error = bool(fail_closed_on_hds_error)
+        self._ros_state_ttl_sec = float(ros_state_ttl_sec)
 
         self._estop_url = (
             f"http://{self._endpoints.adu_ip}:{self._endpoints.estop_rpc_port}"
@@ -65,12 +71,13 @@ class A3USafetyAdapter:
         # 严格守卫 <= 0.2 Hz 轮询红线（默认 >= 5.0 s）
         self._hds_gate = MinIntervalGate(
             self._guard.alert_poll_interval_sec,
-            monotonic_fn=monotonic_fn,
+            monotonic_fn=self._monotonic,
         )
         self._lock = threading.Lock()
         self._cached_alerts: list[HDSAlert] = []
         self._hds_available: bool | None = None
         self._ros_emergency_state: EmergencyState | None = None
+        self._ros_state_updated_at: float | None = None
         self._software_estop_latched: bool = False
 
     @property
@@ -104,13 +111,14 @@ class A3USafetyAdapter:
         return ok
 
     def update_ros_emergency_state(self, state: EmergencyState) -> None:
-        """由外部 ROS 2 订阅回调线程安全地注入最新急停状态。
+        """由外部 ROS 2 订阅回调线程安全地注入最新急停状态并记录接收时间。
 
         安全约束：不因 ROS 帧中 software_emergency_stop=False 而自动清除本地软件急停锁存，
         避免旧缓存帧在竞态窗口内覆盖刚下发的软件急停；锁存仅通过 release_software_estop() 解除。
         """
         with self._lock:
             self._ros_emergency_state = state
+            self._ros_state_updated_at = self._monotonic()
 
     def update_ros_emergency_payload(self, payload: dict[str, Any]) -> EmergencyState:
         """严格校验并解析来自 ROS 2 EmergencyStateChannel 的字典载荷。
@@ -145,15 +153,22 @@ class A3USafetyAdapter:
     def get_emergency_state(self) -> EmergencyState:
         """获取当前综合急停状态（遵循 fail-closed 故障导向安全原则）。
 
-        优先使用 ROS 2 实时状态（并始终保留本地软件急停锁存）；
-        若未接入 ROS 2，则基于受 <= 0.2 Hz 门控保护的 HDS 告警与软急停锁存推断；
-        当 HDS 监测通道不可用时，返回明确原因并保持急停保护，绝不误判为安全。
+        优先使用未过期的 ROS 2 实时状态（并始终保留本地软件急停锁存）；
+        若未接入 ROS 2 或 ROS 2 状态已超过有效期，则自动回退到受 <= 0.2 Hz 门控保护的 HDS 校验；
+        当过期的 ROS 2 状态本身已处于急停，或回退后 HDS 监测通道不可用时，保持急停保护绝不误判为安全。
         """
+        now = self._monotonic()
         with self._lock:
             ros_state = self._ros_emergency_state
+            ros_ts = self._ros_state_updated_at
             sw_latched = self._software_estop_latched
 
-        if ros_state is not None:
+        ros_fresh = (
+            ros_state is not None
+            and ros_ts is not None
+            and 0.0 <= (now - ros_ts) <= self._ros_state_ttl_sec
+        )
+        if ros_fresh and ros_state is not None:
             if sw_latched and not ros_state.software_emergency_stop:
                 return ros_state.model_copy(
                     update={
@@ -165,7 +180,10 @@ class A3USafetyAdapter:
                 )
             return ros_state
 
-        # 无 ROS 2 订阅时，通过受 <= 0.2 Hz 门控保护的 get_active_alerts() 刷新/读取 HDS 告警
+        # ROS 2 未接入或已过期：若过期前已记录急停态则保守保持急停，否则回退 HDS 通道校验
+        if ros_state is not None and ros_state.is_triggered:
+            return ros_state
+
         alerts = self.get_active_alerts()
         has_estop_alert = any(a.alert_code == ESTOP_ALERT_CODE for a in alerts)
         with self._lock:
