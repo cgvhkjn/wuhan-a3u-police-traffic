@@ -1,0 +1,342 @@
+"""全局强类型领域模型与合规/安全约束（Pydantic v2）。"""
+
+from __future__ import annotations
+
+from enum import Enum
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+
+class SceneMode(str, Enum):
+    IDLE = "IDLE"
+    SELF_CHECK = "SELF_CHECK"
+    HALL_SERVICE = "HALL_SERVICE"
+    TRAFFIC_PUBLICITY = "TRAFFIC_PUBLICITY"
+    VIOLATION_ALERT = "VIOLATION_ALERT"
+    PATROL = "PATROL"
+    CHECK_ASSIST = "CHECK_ASSIST"
+    RECON = "RECON"
+    TRAFFIC_TIMING = "TRAFFIC_TIMING"
+    PAUSED = "PAUSED"
+    MANUAL_OVERRIDE = "MANUAL_OVERRIDE"
+    ESTOP = "ESTOP"
+    FAULT = "FAULT"
+
+
+class ControlOwner(str, Enum):
+    AUTO = "AUTO"
+    HUMAN = "HUMAN"
+
+
+class LampPhase(str, Enum):
+    RED = "RED"
+    GREEN = "GREEN"
+    YELLOW = "YELLOW"
+    UNKNOWN = "UNKNOWN"
+    ANY = "ANY"
+
+
+class TTSStatus(str, Enum):
+    UNKNOWN = "TTSStatusType_Unknown"
+    BEGIN = "TTSStatusType_Begin"
+    PLAYING = "TTSStatusType_Playing"
+    END = "TTSStatusType_End"
+    STOP = "TTSStatusType_Stop"
+    ERROR = "TTSStatusType_Error"
+    IN_QUE = "TTSStatusType_InQue"
+    NOT_IN_QUE = "TTSStatusType_NOTInQue"
+
+
+class NavTaskState(str, Enum):
+    UNDEFINED = "PncServiceState_UNDEFINED"
+    IDLE = "PncServiceState_IDLE"
+    RUNNING = "PncServiceState_RUNNING"
+    PAUSED = "PncServiceState_PAUSED"
+    SUCCESS = "PncServiceState_SUCCESS"
+    FAILED = "PncServiceState_FAILED"
+
+
+class AlertLevel(str, Enum):
+    UNDEFINED = "AlertLevel_UNDEFINED"
+    H1_FATAL = "AlertLevel_H1_FATAL"
+    H3_ERROR = "AlertLevel_H3_ERROR"
+    H4_WARNING = "AlertLevel_H4_WARNING"
+    H5_EVENT = "AlertLevel_H5_EVENT"
+    H5_TRIVIAL = "AlertLevel_H5_TRIVIAL"
+    H5_STATUS = "AlertLevel_H5_STATUS"
+
+
+class EventType(str, Enum):
+    NO_HELMET = "NO_HELMET"
+    RED_LIGHT_RUN = "RED_LIGHT_RUN"
+    WRONG_WAY = "WRONG_WAY"
+    LINE_CROSSING = "LINE_CROSSING"
+    ILLEGAL_PASSENGER = "ILLEGAL_PASSENGER"
+    LANE_OBSTRUCTION = "LANE_OBSTRUCTION"
+    CROWD_CONGESTION = "CROWD_CONGESTION"
+    LINE_PRESSING = "LINE_PRESSING"
+
+
+class QueueSource(str, Enum):
+    API = "api"
+    MANUAL = "manual"
+
+
+class ComplianceConfig(BaseModel):
+    """赛题合规红线硬约束：任意违规开关均在加载阶段直接拒绝。"""
+
+    allow_real_traffic_command: bool = False
+    allow_identity_recognition: bool = False
+    allow_auto_enforcement: bool = False
+    allow_real_signal_control: bool = False
+    allow_police_intranet_link: bool = False
+    require_human_review: bool = True
+
+    @model_validator(mode="after")
+    def enforce_hard_redlines(self) -> "ComplianceConfig":
+        if self.allow_real_traffic_command:
+            raise ValueError("合规红线禁止：不得向真实开放道路车流发出指挥指令")
+        if self.allow_identity_recognition:
+            raise ValueError("合规红线禁止：不得开展人脸/车牌等身份识别")
+        if self.allow_auto_enforcement:
+            raise ValueError("合规红线禁止：不得进行自动执法")
+        if self.allow_real_signal_control:
+            raise ValueError("合规红线禁止：不得接入或改变真实道路信号控制系统")
+        if not self.require_human_review:
+            raise ValueError("合规红线禁止：业务审核、线索复核与处置必须保留人工确认")
+        return self
+
+
+class AimDKEndpointsConfig(BaseModel):
+    """远征 A3 Ultra AimDK V3.3 默认三机通信端点。"""
+
+    hdu_ip: str = "10.42.10.10"
+    adu_ip: str = "10.42.10.11"
+    mdu_ip: str = "10.42.10.12"
+    tts_rpc_port: int = 59301
+    hal_audio_rpc_port: int = 56666
+    volume_rpc_port: int = 51048
+    pnc_rpc_port: int = 53176
+    estop_rpc_port: int = 56422
+    motion_rpc_port: int = 56444
+    hds_rpc_port: int = 50587
+    skill_rpc_port: int = 52893
+    ros_domain_id: int = 232
+    ros_discovery_server: str = "10.42.10.10:11811;10.42.10.12:11811"
+
+
+class PollingGuardConfig(BaseModel):
+    """AimDK V3.3 二次开发轮询频率安全硬限制。"""
+
+    alert_poll_interval_sec: float = Field(default=5.0, ge=5.0)
+    audio_poll_interval_sec: float = Field(default=1.25, ge=1.1)
+    nav_poll_interval_sec: float = Field(default=1.25, ge=1.1)
+
+
+class WindowInfo(BaseModel):
+    window_id: str
+    label: str
+    direction_hint: str
+
+
+class SiteConfig(BaseModel):
+    """跨点位声明式站点配置（支持 04-12 配置化迁移）。"""
+
+    site_id: str
+    site_name: str
+    robot_model: str = "远征A3 Ultra（开发版）"
+    mode: str = "simulation"
+    network_mode: str = "offline_lan"
+    indoor_floor_protection_required: bool = True
+    outdoor_slope_present: bool = False
+    signal_ttl_sec: float = Field(default=3.0, gt=0.0)
+    prefer_offline_audio: bool = True
+    dedup_window_sec: float = Field(default=10.0, ge=0.0)
+    fallback_threshold: float = Field(default=0.65, ge=0.0, le=1.0)
+    compliance: ComplianceConfig = Field(default_factory=ComplianceConfig)
+    aimdk: AimDKEndpointsConfig = Field(default_factory=AimDKEndpointsConfig)
+    polling_guard: PollingGuardConfig = Field(default_factory=PollingGuardConfig)
+    windows: list[WindowInfo] = Field(default_factory=list)
+
+
+class ApprovedActionUnit(BaseModel):
+    """经交警审核的标准手势 + 交通安全宣传话术绑定单元。"""
+
+    action_id: str
+    name: str
+    lamp_phase: LampPhase = LampPhase.ANY
+    motion_id: str
+    duration_ms: int = Field(gt=0, le=60000)
+    tts_text: str
+    offline_audio_file: str
+    approved_by: str
+
+    @field_validator("tts_text")
+    @classmethod
+    def check_tts_byte_limit(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("话术文本不能为空")
+        if len(value.encode("utf-8")) > 1024:
+            raise ValueError("AimDK PlayTTS 限制单次文本 ≤ 1024 字节")
+        return value
+
+    @field_validator("offline_audio_file")
+    @classmethod
+    def check_offline_audio(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("无网场景要求必须配置离线音频文件（.pcm 或 .wav）")
+        return value
+
+
+class SignalLampState(BaseModel):
+    """测试信号灯状态（含时间戳，用于新鲜度校验）。"""
+
+    phase: LampPhase
+    timestamp_ms: int
+    source: str = "mock"
+    is_valid: bool = True
+
+    def is_fresh(self, now_ms: int, ttl_sec: float) -> bool:
+        if not self.is_valid or self.phase == LampPhase.UNKNOWN:
+            return False
+        age_ms = now_ms - self.timestamp_ms
+        return 0 <= age_ms <= int(ttl_sec * 1000)
+
+
+class AuthorizedCommand(BaseModel):
+    """执勤/操作员下发的授权人工指令。"""
+
+    command_id: str
+    operator_id: str
+    target_phase: LampPhase | None = None
+    action_id: str | None = None
+    issued_at_ms: int
+    authorized: bool = True
+
+
+class VisionEvent(BaseModel):
+    """视觉事件（禁止携带任何身份识别字段）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    event_type: EventType
+    zone_id: str
+    track_id: str = Field(description="匿名目标跟踪编号，严禁填入姓名/人脸ID/车牌号")
+    confidence: float = Field(ge=0.0, le=1.0)
+    timestamp_ms: int
+    snapshot_ref: str = ""
+    description: str = ""
+
+
+class HallQueryRequest(BaseModel):
+    query_text: str
+    session_id: str = "default"
+    timestamp_ms: int
+
+
+class HallQueryResult(BaseModel):
+    answer_text: str
+    confidence: float = Field(ge=0.0, le=1.0)
+    matched_doc_ids: list[str] = Field(default_factory=list)
+    checklist_items: list[str] = Field(default_factory=list)
+    needs_human_review: bool = False
+    fallback_reason: str = ""
+
+
+class QueueCallRecord(BaseModel):
+    ticket_no: str
+    window_id: str
+    source: QueueSource
+    timestamp_ms: int
+    operator_id: str = ""
+
+
+class TrafficFlowSnapshot(BaseModel):
+    """匿名汇总车流与通行态势快照（对应 WH-P1 与江岸大队离线配时需求）。"""
+
+    intersection_id: str
+    period_label: str
+    main_queue_len: int = Field(ge=0)
+    branch_queue_len: int = Field(ge=0)
+    pedestrian_count: int = Field(ge=0)
+    obstruction_detected: bool = False
+    line_pressing_count: int = Field(default=0, ge=0)
+    timestamp_ms: int
+
+
+class TimingPlanOption(BaseModel):
+    plan_id: str
+    name: str
+    applicable_periods: list[str] = Field(default_factory=list)
+    cycle_sec: int = Field(gt=0)
+    main_green_sec: int = Field(gt=0)
+    branch_green_sec: int = Field(gt=0)
+    pedestrian_green_sec: int = Field(gt=0)
+    rationale: str = ""
+
+
+class TimingRecommendation(BaseModel):
+    intersection_id: str
+    recommended_plan_id: str
+    recommended_plan_name: str
+    rationale: str
+    simulation_only: bool = True
+    estimated_queue_reduction_pct: float = 0.0
+
+    @model_validator(mode="after")
+    def ensure_simulation_only(self) -> "TimingRecommendation":
+        if not self.simulation_only:
+            raise ValueError("信号配时建议仅限模拟验证，禁止接入真实信号控制系统")
+        return self
+
+
+class EmergencyState(BaseModel):
+    """对齐 AimDK /hal_state/emergency 状态通道。"""
+
+    reason: str = "Reason_UNDEFINED"
+    wired_emergency_stop: bool = False
+    wireless_emergency_stop: bool = False
+    software_emergency_stop: bool = False
+
+    @property
+    def is_triggered(self) -> bool:
+        return (
+            self.wired_emergency_stop
+            or self.wireless_emergency_stop
+            or self.software_emergency_stop
+        )
+
+
+class HDSAlert(BaseModel):
+    """对齐 AimDK HDSService/GetAlertList 告警条目。"""
+
+    alert_id: str
+    alert_code: str
+    level: AlertLevel
+    state: str = "AlertState_ACTIVE"
+    description: str = ""
+
+
+class SelfCheckReport(BaseModel):
+    passed: bool
+    checks: dict[str, bool]
+    details: dict[str, str] = Field(default_factory=dict)
+
+
+class AuditLogEntry(BaseModel):
+    """本地任务与事件审计记录（支持断网留存、去重补传与人工环节如实标注）。"""
+
+    event_id: str
+    timestamp_ms: int
+    site_id: str
+    scene: SceneMode
+    category: str
+    summary: str
+    result: str
+    trace_id: str = ""
+    snapshot_ref: str = ""
+    human_review_required: bool = False
+    human_annotation: str = ""
+    synced: bool = False
+    metadata: dict[str, Any] = Field(default_factory=dict)

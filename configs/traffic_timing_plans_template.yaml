@@ -1,0 +1,43 @@
+# 交警队离线红绿灯配时方案文档模板（对应场地指南 3.2 & 武汉赛区加分项 WH-P1）
+# 后续获取江岸交警大队提供的离线红绿灯方案文档后，按本结构导入，严禁接入真实信号控制系统。
+
+intersection_id: "jiangan_sim_t_junction_01"
+intersection_name: "江岸交警大队模拟丁字路口"
+simulation_only: true
+
+plans:
+  - plan_id: "PLAN_OFF_PEAK"
+    name: "平峰均衡配时方案"
+    applicable_periods: ["09:30-16:30", "19:30-22:00"]
+    cycle_sec: 80
+    main_green_sec: 42
+    branch_green_sec: 26
+    pedestrian_green_sec: 12
+    trigger_conditions:
+      max_main_queue: 8
+      max_branch_queue: 6
+      max_pedestrians: 10
+    rationale: "平峰期主支路车流平稳，采用短周期降低空放等待。"
+
+  - plan_id: "PLAN_MAIN_PEAK"
+    name: "主干道高峰优先方案"
+    applicable_periods: ["07:00-09:30", "16:30-19:30"]
+    cycle_sec: 110
+    main_green_sec: 68
+    branch_green_sec: 28
+    pedestrian_green_sec: 14
+    trigger_conditions:
+      min_main_queue: 9
+    rationale: "主干道排队较长时延长主路绿信比，快速疏解干道积压。"
+
+  - plan_id: "PLAN_PEDESTRIAN_SAFE"
+    name: "行人密集与压线占道安全疏导方案"
+    applicable_periods: ["07:00-22:00"]
+    cycle_sec: 95
+    main_green_sec: 44
+    branch_green_sec: 27
+    pedestrian_green_sec: 24
+    trigger_conditions:
+      min_pedestrians: 11
+      or_obstruction_detected: true
+    rationale: "行人流量高或检测到压线/占道拥堵时，适度增加过街与清空相位时长并联动风险提醒。"

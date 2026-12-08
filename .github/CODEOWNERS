@@ -1,0 +1,20 @@
+# 模块所有权与任务隔离边界（念头通达队）
+# 队长统一负责契约、核心状态机、架构与集成治理；各成员按目录隔离开发，互不踩踏。
+
+# 队长（任玉印）：契约、核心编排、架构规范与仓库治理
+/src/contracts/        @cgvhkjn
+/src/orchestrator/     @cgvhkjn
+/docs/architecture/    @cgvhkjn
+/docs/manual/          @cgvhkjn
+/.github/              @cgvhkjn
+/pyproject.toml        @cgvhkjn
+/README.md             @cgvhkjn
+
+# 其余模块归属（待全部队员 GitHub 账号集齐后补充对应 @username）
+# /src/adapters/       -> 吴鑫（A3U开发版 SDK、动作/音频/导航/急停适配）
+# /src/perception/     -> 尹文卓（视觉违规/巡逻检测与离线红绿灯态势研判）
+# /src/hall_service/   -> 汪佩琦（车管审核知识库受控检索与双源叫号）
+# /src/dashboard/      -> 汪佩琦（FastAPI 本地看板与 SQLite 日志去重补传）
+# /tests/scenarios/    -> 简浩（分场景验收测试）
+# /tests/soak/         -> 简浩（8 小时连续压测）
+# /configs/sites/      -> 简浩（跨点位配置迁移）

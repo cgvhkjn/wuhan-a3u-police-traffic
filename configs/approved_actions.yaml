@@ -1,0 +1,30 @@
+# 交警审核通过的标准动作与交通安全宣传话术表（模板）
+# 实际正式测试前，须替换为武汉赛区/江岸交警大队审核确认的动作 .mcap 路径、标准话术及 16kHz 单声道离线音频文件。
+
+actions:
+  - action_id: "traffic_stop_publicity"
+    name: "隔离区红灯安全停候宣传"
+    lamp_phase: "RED"
+    motion_id: "/agibot/data/resources/default/motion/stop_gesture.mcap"
+    duration_ms: 6000
+    tts_text: "当前模拟信号为红灯，请佩戴安全头盔，在停止线内文明等候。"
+    offline_audio_file: "traffic_red_publicity.pcm"
+    approved_by: "江岸交警审核待确认"
+
+  - action_id: "traffic_go_publicity"
+    name: "隔离区绿灯文明通行宣传"
+    lamp_phase: "GREEN"
+    motion_id: "/agibot/data/resources/default/motion/go_gesture.mcap"
+    duration_ms: 6000
+    tts_text: "当前模拟信号为绿灯，请观察路面情况，礼让行人，安全有序通行。"
+    offline_audio_file: "traffic_green_publicity.pcm"
+    approved_by: "江岸交警审核待确认"
+
+  - action_id: "helmet_reminder"
+    name: "未佩戴头盔文明劝导"
+    lamp_phase: "ANY"
+    motion_id: "/agibot/data/resources/default/motion/remind_gesture.mcap"
+    duration_ms: 5000
+    tts_text: "交通安全提醒：骑行电动自行车请规范佩戴安全头盔，守护自身安全。"
+    offline_audio_file: "helmet_reminder.pcm"
+    approved_by: "江岸交警审核待确认"

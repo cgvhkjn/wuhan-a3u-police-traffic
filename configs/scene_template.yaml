@@ -1,18 +1,43 @@
-# 跨点位声明式场景配置模板（对应加分项 04-12）
-# 切换大厅工位、隔离测试路口或巡逻区域时，通过复制并修改本配置文件完成迁移，无需修改核心代码。
+# 跨点位声明式场景配置模板（对齐武汉赛区赛题3 · 远征 A3 Ultra AimDK V3.3）
+# 切换大厅工位、江岸交警大队隔离测试路口或巡逻区域时，通过复制并修改本配置完成迁移（对应加分项 04-12）。
 
 site:
-  site_id: "wuhan_demo_01"
-  site_name: "武汉赛区测试点位（模板）"
-  robot_model: "A3U开发版"
+  site_id: "wuhan_jiangan_template"
+  site_name: "武汉市公安局江岸区分局交通管理大队（测试点位模板）"
+  robot_model: "远征A3 Ultra（开发版）"
   mode: "simulation" # simulation | hardware
+  network_mode: "offline_lan" # offline_lan（默认，现场无Wi-Fi）| online_lan
+  indoor_floor_protection_required: true # 8楼木地板上电前须铺旧地毯
+  outdoor_slope_present: true # 一层门洞模拟路口存在坡度
 
 compliance:
   allow_real_traffic_command: false
   allow_identity_recognition: false
   allow_auto_enforcement: false
   allow_real_signal_control: false
+  allow_police_intranet_link: false
   require_human_review: true
+
+aimdk:
+  hdu_ip: "10.42.10.10"
+  adu_ip: "10.42.10.11"
+  mdu_ip: "10.42.10.12"
+  tts_rpc_port: 59301
+  hal_audio_rpc_port: 56666
+  volume_rpc_port: 51048
+  pnc_rpc_port: 53176
+  estop_rpc_port: 56422
+  motion_rpc_port: 56444
+  hds_rpc_port: 50587
+  skill_rpc_port: 52893
+  ros_domain_id: 232
+  ros_discovery_server: "10.42.10.10:11811;10.42.10.12:11811"
+
+polling_guard:
+  # 严格遵守 AimDK V3.3 安全红线：持续状态轮询 ≤ 0.2Hz，播报/任务查询 < 1Hz
+  alert_poll_interval_sec: 5.0
+  audio_poll_interval_sec: 1.25
+  nav_poll_interval_sec: 1.25
 
 hall_service:
   knowledge_base_path: "configs/hall_kb_approved.yaml"
@@ -21,22 +46,31 @@ hall_service:
   windows:
     - window_id: "W01"
       label: "1号综合业务窗口"
-      direction_hint: "请向前方左侧1号窗口等候办理"
+      direction_hint: "请前往前方左侧1号窗口等候办理"
+    - window_id: "W02"
+      label: "2号车驾管受理窗口"
+      direction_hint: "请前往前方右侧2号窗口等候办理"
 
 traffic_publicity:
   signal_source: "mock" # mock | test_api
   signal_ttl_sec: 3.0
+  prefer_offline_audio: true # 现场无Wi-Fi时默认走 PlayMediaFile，避免 PlayTTS 断网失败
   action_script_path: "configs/approved_actions.yaml"
 
 perception:
-  camera_uri: "mock://intersection_180deg"
+  camera_topic: "/hal/head_stereo_left_fisheye_camera/rgb"
+  dedup_window_sec: 10.0
   roi_polygons:
     stop_line: []
     helmet_zone: []
     no_parking_zone: []
-  dedup_window_sec: 10.0
 
 patrol:
-  route_id: "patrol_route_01"
+  map_id: 1
+  route_id: "jiangan_courtyard_loop_01"
   waypoints: []
   fixed_camera_uris: []
+
+traffic_timing:
+  offline_plans_path: "configs/traffic_timing_plans_template.yaml"
+  simulation_only: true

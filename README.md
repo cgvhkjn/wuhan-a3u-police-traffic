@@ -54,17 +54,26 @@
 
 ```text
 wuhan-a3u-police-traffic/
-├── configs/             # 跨点位声明式配置（知识库映射、区域标定、航点、话术）
-├── docs/                # 开发指导手册、场地指南、接口契约、验收记录
+├── .github/             # CODEOWNERS 目录所有权隔离与 PR 合规自查模板
+├── configs/             # 跨点位声明式配置、审核动作话术表、交警离线红绿灯方案模板
+├── docs/                # 开发手册摘要、AimDK V3.3 协议规范、团队开工指南
 ├── src/
-│   ├── adapters/        # A3U开发版 SDK、双源叫号、测试信号灯、摄像头适配层
-│   ├── orchestrator/    # 多场景任务状态机、指令仲裁、急停与人工复位
-│   ├── hall_service/    # 审核知识库受控检索（BM25+向量）与叫号调度
-│   ├── perception/      # 视觉事件检测跟踪（违规/障碍/拥堵/压线）与模拟配时建议
-│   └── dashboard/       # FastAPI 服务、HTML5 复核看板、SQLite 日志与断网补传
-├── tests/               # 单元、异常注入、跨点位迁移与 8 小时连续压测脚本
+│   ├── contracts/       # 【队长冻结】全局 Pydantic 数据模型、合规红线与模块 Protocol 契约
+│   ├── orchestrator/    # 【队长实现】多场景状态机、灯态/指令仲裁、动作语音同步与急停恢复
+│   ├── adapters/        # 【吴鑫】A3U开发版 AimDK V3.3 SDK、双源叫号与测试信号灯适配
+│   ├── hall_service/    # 【汪佩琦】审核知识库受控检索（BM25+向量）与双源叫号
+│   ├── perception/      # 【尹文卓】视觉事件检测跟踪（违规/障碍/拥堵/压线）与模拟配时研判
+│   └── dashboard/       # 【汪佩琦】FastAPI 服务、HTML5 复核/探班看板、SQLite 断网补传
+├── tests/               # 单元测试、故障注入、分场景验收与 8 小时压测脚本
 └── pyproject.toml       # Python 3.10+ 项目元数据与依赖清单
 ```
+
+### 快速上手与自测
+- 各成员开工前请先阅读 `docs/architecture/team_worksplit_and_onboarding.md` 与 `docs/architecture/aimdk_v33_protocol_spec.md`。
+- 运行队长契约与核心状态机验证套件：
+  ```powershell
+  python -m pytest -v
+  ```
 
 ---
 
