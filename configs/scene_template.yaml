@@ -1,0 +1,42 @@
+# 跨点位声明式场景配置模板（对应加分项 04-12）
+# 切换大厅工位、隔离测试路口或巡逻区域时，通过复制并修改本配置文件完成迁移，无需修改核心代码。
+
+site:
+  site_id: "wuhan_demo_01"
+  site_name: "武汉赛区测试点位（模板）"
+  robot_model: "A3U开发版"
+  mode: "simulation" # simulation | hardware
+
+compliance:
+  allow_real_traffic_command: false
+  allow_identity_recognition: false
+  allow_auto_enforcement: false
+  allow_real_signal_control: false
+  require_human_review: true
+
+hall_service:
+  knowledge_base_path: "configs/hall_kb_approved.yaml"
+  fallback_threshold: 0.65
+  queue_source: "manual" # api | manual
+  windows:
+    - window_id: "W01"
+      label: "1号综合业务窗口"
+      direction_hint: "请向前方左侧1号窗口等候办理"
+
+traffic_publicity:
+  signal_source: "mock" # mock | test_api
+  signal_ttl_sec: 3.0
+  action_script_path: "configs/approved_actions.yaml"
+
+perception:
+  camera_uri: "mock://intersection_180deg"
+  roi_polygons:
+    stop_line: []
+    helmet_zone: []
+    no_parking_zone: []
+  dedup_window_sec: 10.0
+
+patrol:
+  route_id: "patrol_route_01"
+  waypoints: []
+  fixed_camera_uris: []

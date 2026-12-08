@@ -1,0 +1,52 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+env/
+dist/
+build/
+
+# 本地数据、日志与数据库
+*.db
+*.sqlite
+*.sqlite3
+*.log
+logs/
+data/raw/
+data/cache/
+runtime/
+
+# 模型权重与大体积媒体文件（请勿提交到 Git）
+*.pt
+*.pth
+*.onnx
+*.engine
+*.bin
+*.safetensors
+*.mp4
+*.avi
+*.mkv
+*.mov
+*.bag
+*.mcap
+models/weights/
+
+# 敏感配置与环境变量
+.env
+.env.*
+!.env.example
+secrets/
+*.pem
+*.key
+
+# IDE 与系统文件
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
