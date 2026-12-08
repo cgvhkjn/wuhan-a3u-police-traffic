@@ -43,6 +43,7 @@ from .compliance import (
     verify_timing_recommendation,
     verify_vision_event_anonymous,
 )
+from .metrics import WorkenMetricsSnapshot, WorkenMetricsTracker
 from .sync_executor import SyncActionAudioExecutor, SyncExecutionReceipt
 
 
@@ -104,6 +105,31 @@ class MissionOrchestrator:
         self._last_safety_poll_ms: int | None = None
         self._recent_vision_keys: dict[tuple[str, str, str], int] = {}
         self._windows = {w.window_id: w for w in config.windows}
+        self.metrics = WorkenMetricsTracker()
+
+    def get_runtime_snapshot(self) -> dict:
+        """向看板（src/dashboard/）与 8 小时压测脚本提供统一运行态与 worken 指标快照。"""
+        snap: WorkenMetricsSnapshot = self.metrics.snapshot()
+        return {
+            "site_id": self.config.site_id,
+            "robot_model": self.config.robot_model,
+            "scene": self._scene.value,
+            "control_owner": self._owner.value,
+            "active_trace_id": self.executor.active_trace_id,
+            "active_nav_task_id": self._active_nav_task_id,
+            "pending_audit_logs": self._audit.pending_count(),
+            "metrics": {
+                "total_executions": snap.total_executions,
+                "successful_executions": snap.successful_executions,
+                "sync_skew_samples": snap.sync_skew_samples,
+                "sync_skew_p95_ms": snap.sync_skew_p95_ms,
+                "worken_active_ms": snap.worken_active_ms,
+                "fault_count": snap.fault_count,
+                "estop_count": snap.estop_count,
+                "manual_takeover_count": snap.manual_takeover_count,
+                "human_review_pending_count": snap.human_review_pending_count,
+            },
+        }
 
     @property
     def scene(self) -> SceneMode:
@@ -144,6 +170,8 @@ class MissionOrchestrator:
             metadata=metadata or {},
         )
         self._audit.append_event(entry)
+        if human_review_required:
+            self.metrics.record_human_review_item()
         return entry
 
     def _assert_auto_ready(self) -> None:
@@ -251,6 +279,7 @@ class MissionOrchestrator:
         if not lamp.is_fresh(now_ms, self.config.signal_ttl_sec):
             self.executor.stop_immediately()
             self._scene = SceneMode.FAULT
+            self.metrics.record_fault()
             reason = f"测试信号灯态失效或超时（phase={lamp.phase.value}, age_ms={now_ms - lamp.timestamp_ms}）"
             self._log(
                 now_ms=now_ms,
@@ -299,6 +328,11 @@ class MissionOrchestrator:
         network_online = self.config.network_mode == "online_lan"
         receipt = self.executor.execute_unit(unit, network_online=network_online)
         self._scene = SceneMode.TRAFFIC_PUBLICITY
+        self.metrics.record_execution(
+            success=(receipt.motion_accepted and receipt.audio_accepted),
+            duration_ms=unit.duration_ms,
+            skew_ms=receipt.start_skew_ms,
+        )
         self._log(
             now_ms=now_ms,
             category="traffic_publicity",
@@ -550,6 +584,7 @@ class MissionOrchestrator:
 
         self._scene = SceneMode.ESTOP
         self._owner = ControlOwner.HUMAN
+        self.metrics.record_estop()
         self._log(
             now_ms=now_ms,
             category="estop",
@@ -577,6 +612,7 @@ class MissionOrchestrator:
 
         self._owner = ControlOwner.HUMAN
         self._scene = SceneMode.MANUAL_OVERRIDE
+        self.metrics.record_manual_takeover()
         self._log(
             now_ms=now_ms,
             category="manual_takeover",
