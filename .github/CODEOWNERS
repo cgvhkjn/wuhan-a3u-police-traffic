@@ -6,15 +6,23 @@
 /src/orchestrator/     @cgvhkjn
 /docs/architecture/    @cgvhkjn
 /docs/manual/          @cgvhkjn
+/docs/compliance/      @cgvhkjn
 /.github/              @cgvhkjn
 /pyproject.toml        @cgvhkjn
 /README.md             @cgvhkjn
 
-# 其余模块归属（待全部队员 GitHub 账号集齐后补充对应 @username）
-# /src/adapters/       -> 吴鑫（A3U开发版 SDK、动作/音频/导航/急停适配）
-# /src/perception/     -> 尹文卓（视觉违规/巡逻检测与离线红绿灯态势研判）
-# /src/hall_service/   -> 汪佩琦（车管审核知识库受控检索与双源叫号）
-# /src/dashboard/      -> 汪佩琦（FastAPI 本地看板与 SQLite 日志去重补传）
-# /tests/scenarios/    -> 简浩（分场景验收测试）
-# /tests/soak/         -> 简浩（8 小时连续压测）
-# /configs/sites/      -> 简浩（跨点位配置迁移）
+# 吴鑫：A3U开发版 AimDK V3.3 SDK、动作/音频/导航/急停与信号灯适配
+/src/adapters/         @YunXin-199
+
+# 尹文卓：视觉违规/巡逻检测与交警离线红绿灯态势研判
+/src/perception/       @rijindoujing
+
+# 汪佩琦：车管审核知识库受控检索、双源叫号、FastAPI本地看板与SQLite日志补传
+/src/hall_service/     @Aurora0x1
+/src/dashboard/        @Aurora0x1
+
+# 简浩：分场景验收用例、8小时连续压测、跨点位配置迁移与交付检查单
+/tests/scenarios/      @xuchuan-0704
+/tests/soak/           @xuchuan-0704
+/configs/sites/        @xuchuan-0704
+/docs/acceptance/      @xuchuan-0704
