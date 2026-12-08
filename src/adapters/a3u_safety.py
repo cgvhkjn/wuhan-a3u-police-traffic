@@ -28,7 +28,13 @@ logger = logging.getLogger(__name__)
 COMMON_STATE_SUCCESS = "CommonState_SUCCESS"
 ALERT_STATE_ACTIVE = "AlertState_ACTIVE"
 ESTOP_ALERT_CODE = "A2000003"
+REASON_SAFETY_MONITOR_UNAVAILABLE = "Reason_SAFETY_MONITOR_UNAVAILABLE"
 ROS_EMERGENCY_TOPIC = "/hal_state/emergency/pb_3Aaimdk_2Eprotocol_2EEmergencyStateChannel"
+_REQUIRED_ROS_BOOL_FIELDS = (
+    "wired_emergency_stop",
+    "wireless_emergency_stop",
+    "software_emergency_stop",
+)
 
 
 class A3USafetyAdapter:
@@ -40,10 +46,12 @@ class A3USafetyAdapter:
         polling_guard: PollingGuardConfig | None = None,
         rpc_client: AimDKRpcClient | None = None,
         monotonic_fn: Callable[[], float] | None = None,
+        fail_closed_on_hds_error: bool = True,
     ) -> None:
         self._endpoints = endpoints or AimDKEndpointsConfig()
         self._guard = polling_guard or PollingGuardConfig()
         self._client = rpc_client or AimDKRpcClient(timeout_sec=1.5)
+        self._fail_closed_on_hds_error = bool(fail_closed_on_hds_error)
 
         self._estop_url = (
             f"http://{self._endpoints.adu_ip}:{self._endpoints.estop_rpc_port}"
@@ -61,8 +69,15 @@ class A3USafetyAdapter:
         )
         self._lock = threading.Lock()
         self._cached_alerts: list[HDSAlert] = []
+        self._hds_available: bool | None = None
         self._ros_emergency_state: EmergencyState | None = None
         self._software_estop_latched: bool = False
+
+    @property
+    def hds_available(self) -> bool | None:
+        """最近一次 HDS 健康查询是否成功（None 表示尚未查询）。"""
+        with self._lock:
+            return self._hds_available
 
     def trigger_software_estop(self) -> bool:
         """向 ADU 发送主动软件急停指令。"""
@@ -89,29 +104,50 @@ class A3USafetyAdapter:
         return ok
 
     def update_ros_emergency_state(self, state: EmergencyState) -> None:
-        """由外部 ROS 2 订阅回调线程安全地注入最新急停状态。"""
+        """由外部 ROS 2 订阅回调线程安全地注入最新急停状态。
+
+        安全约束：不因 ROS 帧中 software_emergency_stop=False 而自动清除本地软件急停锁存，
+        避免旧缓存帧在竞态窗口内覆盖刚下发的软件急停；锁存仅通过 release_software_estop() 解除。
+        """
         with self._lock:
             self._ros_emergency_state = state
-            if not state.software_emergency_stop:
-                self._software_estop_latched = False
 
     def update_ros_emergency_payload(self, payload: dict[str, Any]) -> EmergencyState:
-        """解析来自 ROS 2 EmergencyStateChannel 的字典载荷并更新急停状态。"""
-        data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+        """严格校验并解析来自 ROS 2 EmergencyStateChannel 的字典载荷。
+
+        载荷缺失必需布尔急停字段或类型非法时直接抛出 ValueError，
+        绝不以默认值 False 覆盖现有急停状态或清除急停锁存。
+        """
+        if not isinstance(payload, dict) or not payload:
+            raise ValueError("ROS 2 急停载荷为空或格式非法，已拒绝更新")
+
+        data = payload["data"] if isinstance(payload.get("data"), dict) else payload
+        missing = [k for k in _REQUIRED_ROS_BOOL_FIELDS if k not in data]
+        if missing:
+            raise ValueError(f"ROS 2 急停载荷缺少必需字段 {missing}，已拒绝更新")
+
+        for field_name in _REQUIRED_ROS_BOOL_FIELDS:
+            if not isinstance(data[field_name], bool):
+                raise ValueError(
+                    f"ROS 2 急停字段 {field_name} 必须为 bool，实际为 {type(data[field_name]).__name__}"
+                )
+
+        reason = str(data.get("reason", "")).strip() or "Reason_UNDEFINED"
         state = EmergencyState(
-            reason=str(data.get("reason", "Reason_UNDEFINED")),
-            wired_emergency_stop=bool(data.get("wired_emergency_stop", False)),
-            wireless_emergency_stop=bool(data.get("wireless_emergency_stop", False)),
-            software_emergency_stop=bool(data.get("software_emergency_stop", False)),
+            reason=reason,
+            wired_emergency_stop=data["wired_emergency_stop"],
+            wireless_emergency_stop=data["wireless_emergency_stop"],
+            software_emergency_stop=data["software_emergency_stop"],
         )
         self.update_ros_emergency_state(state)
         return state
 
     def get_emergency_state(self) -> EmergencyState:
-        """获取当前综合急停状态。
+        """获取当前综合急停状态（遵循 fail-closed 故障导向安全原则）。
 
-        优先使用 ROS 2 实时状态（并合并本地软急停锁存）；
-        若未接入 ROS 2，则基于缓存/刷新后的 HDS `A2000003` 告警与软急停锁存推断急停态。
+        优先使用 ROS 2 实时状态（并始终保留本地软件急停锁存）；
+        若未接入 ROS 2，则基于受 <= 0.2 Hz 门控保护的 HDS 告警与软急停锁存推断；
+        当 HDS 监测通道不可用时，返回明确原因并保持急停保护，绝不误判为安全。
         """
         with self._lock:
             ros_state = self._ros_emergency_state
@@ -132,6 +168,16 @@ class A3USafetyAdapter:
         # 无 ROS 2 订阅时，通过受 <= 0.2 Hz 门控保护的 get_active_alerts() 刷新/读取 HDS 告警
         alerts = self.get_active_alerts()
         has_estop_alert = any(a.alert_code == ESTOP_ALERT_CODE for a in alerts)
+        with self._lock:
+            hds_ok = self._hds_available
+
+        if self._fail_closed_on_hds_error and hds_ok is not True:
+            return EmergencyState(
+                reason=REASON_SAFETY_MONITOR_UNAVAILABLE,
+                wired_emergency_stop=has_estop_alert,
+                wireless_emergency_stop=False,
+                software_emergency_stop=True,
+            )
 
         if sw_latched or has_estop_alert:
             return EmergencyState(
@@ -149,25 +195,30 @@ class A3USafetyAdapter:
                 return list(self._cached_alerts)
 
         resp = self._client.post_json(self._hds_url, {})
-        if not resp.ok:
-            # 通信失败时保守返回最近缓存告警，不悄悄抹除已有故障状态
+        parsed = self._parse_hds_alerts_strict(resp.data) if resp.ok else None
+        if parsed is None:
+            # 通信失败或响应结构异常时标记 HDS 不可用，并保守保留最近缓存告警
             with self._lock:
+                self._hds_available = False
                 return list(self._cached_alerts)
 
-        alerts = self._parse_hds_alerts(resp.data)
         with self._lock:
-            self._cached_alerts = alerts
-        return list(alerts)
+            self._hds_available = True
+            self._cached_alerts = parsed
+        return list(parsed)
 
     def health_check(self) -> bool:
         """检查 HDS 服务是否可达（不突破 0.2 Hz 限流，间隔内直接检测 TCP 端口）。"""
         if self._hds_gate.try_acquire():
             resp = self._client.post_json(self._hds_url, {})
-            if resp.ok:
-                alerts = self._parse_hds_alerts(resp.data)
+            parsed = self._parse_hds_alerts_strict(resp.data) if resp.ok else None
+            if parsed is not None:
                 with self._lock:
-                    self._cached_alerts = alerts
+                    self._hds_available = True
+                    self._cached_alerts = parsed
                 return True
+            with self._lock:
+                self._hds_available = False
             return False
         return self._client.check_tcp_reachable(
             self._endpoints.mdu_ip,
@@ -175,14 +226,14 @@ class A3USafetyAdapter:
         )
 
     @classmethod
-    def _parse_hds_alerts(cls, payload: dict[str, Any]) -> list[HDSAlert]:
-        """解析 AimDK HDSService/GetAlertList 响应中的全部活跃告警。"""
+    def _parse_hds_alerts_strict(cls, payload: dict[str, Any]) -> list[HDSAlert] | None:
+        """严格校验并解析 AimDK HDSService/GetAlertList 响应，结构缺失返回 None。"""
         data = payload.get("data")
         if not isinstance(data, dict):
-            return []
+            return None
         raw_alerts = data.get("alerts")
         if not isinstance(raw_alerts, list):
-            return []
+            return None
 
         active: list[HDSAlert] = []
         for item in raw_alerts:

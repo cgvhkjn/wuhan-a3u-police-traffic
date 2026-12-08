@@ -657,3 +657,123 @@ def test_real_loopback_http_transport_and_first_audio_poll_gate():
     assert lamp_down.phase == LampPhase.UNKNOWN and lamp_down.is_valid is False
 
 
+def test_a3u_safety_fail_closed_on_hds_disconnect_blocks_self_check():
+    """HDS 断连、其他服务全正常时，自检必须失败（fail-closed），绝不误判为安全。"""
+    clock = _FakeClock(100.0)
+    hds_online = False
+
+    def handler(method: str, url: str, payload: dict[str, Any] | None) -> RpcResponse:
+        if url.endswith("/rpc/aimdk.protocol.MotionControlActionService/GetAction"):
+            return RpcResponse(
+                ok=True,
+                status_code=200,
+                data={"info": {"current_action": "MotionControlAction_MOTION"}},
+            )
+        if url.endswith("/rpc/aimdk.protocol.RobotFunctionSettingService/ConfigControl"):
+            return RpcResponse(
+                ok=True,
+                status_code=200,
+                data={"configs": {"key": "SystemVolume", "value": "70"}},
+            )
+        if url.endswith("/rpc/aimdk.protocol.PncService/ActionGetState"):
+            return RpcResponse(
+                ok=True,
+                status_code=200,
+                data={"task_id": "0", "state": "PncServiceState_IDLE"},
+            )
+        if url.endswith("/rpc/aimdk.protocol.HDSService/GetAlertList"):
+            if not hds_online:
+                return RpcResponse(ok=False, status_code=0, error="connection refused")
+            return RpcResponse(ok=True, status_code=200, data={"data": {"alerts": []}})
+        return RpcResponse(ok=False, status_code=404)
+
+    client = AimDKRpcClient(transport=_StubTransport(handler))
+    cfg = load_site_config(REPO_ROOT / "configs" / "scene_template.yaml").model_copy(
+        update={"mode": "hardware"}
+    )
+    safety = A3USafetyAdapter(
+        endpoints=cfg.aimdk,
+        polling_guard=cfg.polling_guard,
+        rpc_client=client,
+        monotonic_fn=clock,
+    )
+    orch = build_orchestrator_from_files(
+        REPO_ROOT / "configs" / "scene_template.yaml",
+        REPO_ROOT / "configs" / "approved_actions.yaml",
+        REPO_ROOT / "configs" / "traffic_timing_plans_template.yaml",
+        motion_port=A3UMotionAdapter(endpoints=cfg.aimdk, rpc_client=client),
+        audio_port=A3UAudioAdapter(endpoints=cfg.aimdk, rpc_client=client),
+        nav_port=A3UNavAdapter(endpoints=cfg.aimdk, rpc_client=client),
+        safety_port=safety,
+        signal_port=MockSignalSourceAdapter(),
+        audit_port=FakeAuditLogPort(),
+    )
+
+    # HDS 断连时，即使 motion/audio/nav 全健康，整体自检必须 FAIL
+    em_down = safety.get_emergency_state()
+    assert em_down.is_triggered is True
+    assert em_down.reason == "Reason_SAFETY_MONITOR_UNAVAILABLE"
+    assert safety.hds_available is False
+
+    report_fail = orch.run_self_check(now_ms=10_000, operator_id="op_wx")
+    assert report_fail.passed is False
+    assert report_fail.checks["estop_clear"] is False
+    assert orch.scene == SceneMode.FAULT
+
+    # 恢复 HDS 并推进满 5.0 s 门控后，人工恢复并重新自检通过
+    hds_online = True
+    clock.advance(5.1)
+    assert orch.confirm_recovery("op_wx", "HDS 通信已恢复", now_ms=16_000) is True
+    report_ok = orch.run_self_check(now_ms=16_500, operator_id="op_wx")
+    assert report_ok.passed is True
+    assert safety.hds_available is True
+
+
+def test_a3u_safety_rejects_malformed_ros_payload_and_preserves_estop_latch():
+    """空/残缺 ROS 载荷不得清除已触发的软件急停锁存，且旧 ROS False 帧不得覆盖锁存。"""
+    def handler(method: str, url: str, payload: dict[str, Any] | None) -> RpcResponse:
+        if url.endswith("/rpc/aimdk.protocol.HalEmergencyService/SetEmergencyCommand"):
+            return RpcResponse(ok=True, status_code=200, data={"state": "CommonState_SUCCESS"})
+        if url.endswith("/rpc/aimdk.protocol.HDSService/GetAlertList"):
+            return RpcResponse(ok=True, status_code=200, data={"data": {"alerts": []}})
+        return RpcResponse(ok=False, status_code=404)
+
+    safety = A3USafetyAdapter(
+        endpoints=AimDKEndpointsConfig(),
+        rpc_client=AimDKRpcClient(transport=_StubTransport(handler)),
+    )
+    assert safety.trigger_software_estop() is True
+    assert safety.get_emergency_state().software_emergency_stop is True
+
+    # 1) 空载荷 {}、缺字段载荷、非布尔字段均应被拒绝，且不得清除软急停锁存
+    with pytest.raises(ValueError, match="为空或格式非法"):
+        safety.update_ros_emergency_payload({})
+    with pytest.raises(ValueError, match="缺少必需字段"):
+        safety.update_ros_emergency_payload({"reason": "Reason_OK"})
+    with pytest.raises(ValueError, match="必须为 bool"):
+        safety.update_ros_emergency_payload(
+            {
+                "wired_emergency_stop": "false",
+                "wireless_emergency_stop": False,
+                "software_emergency_stop": False,
+            }
+        )
+    assert safety.get_emergency_state().software_emergency_stop is True
+
+    # 2) 合法 ROS 帧报 software_emergency_stop=False 时，未显式解除前仍保留本地软急停锁存
+    safety.update_ros_emergency_payload(
+        {
+            "reason": "Reason_UNDEFINED",
+            "wired_emergency_stop": False,
+            "wireless_emergency_stop": False,
+            "software_emergency_stop": False,
+        }
+    )
+    assert safety.get_emergency_state().software_emergency_stop is True
+
+    # 3) 仅当显式调用 release_software_estop() 成功后，软急停才真正解除
+    assert safety.release_software_estop() is True
+    assert safety.get_emergency_state().is_triggered is False
+
+
+
