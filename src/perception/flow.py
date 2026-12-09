@@ -1,0 +1,78 @@
+"""匿名车流态势聚合（WH-P1 输入）。
+
+只输出汇总计数，不输出轨迹明细、身份字段或可关联到自然人的描述。
+"""
+
+from __future__ import annotations
+
+from contracts.models import EventType, TrafficFlowSnapshot, VisionEvent
+
+from .calibration import SceneConfig, point_in_polygon
+from .detection import OBSTACLE_LABELS, VEHICLE_LABELS
+from .types import Detection, bbox_center
+
+
+class FlowAggregator:
+    """维护最近一帧的匿名车流统计，供 get_flow_snapshot 读取。"""
+
+    def __init__(self, scene: SceneConfig) -> None:
+        self.scene = scene
+        self.main_queue_len = 0
+        self.branch_queue_len = 0
+        self.pedestrian_count = 0
+        self.obstruction_detected = False
+        self.line_pressing_count = 0
+        self.last_update_ms = 0
+
+    def update(
+        self,
+        detections: list[Detection],
+        events: list[VisionEvent],
+        now_ms: int,
+    ) -> None:
+        main, branch, pedestrians = 0, 0, 0
+        obstruction = False
+
+        for det in detections:
+            center = bbox_center(det.bbox)
+            if det.label == "person":
+                pedestrians += 1
+            if det.label in VEHICLE_LABELS:
+                lane = next(
+                    (lane for lane in self.scene.lanes if point_in_polygon(center, lane.polygon)),
+                    None,
+                )
+                if lane is not None:
+                    if lane.is_main:
+                        main += 1
+                    else:
+                        branch += 1
+            if det.label in OBSTACLE_LABELS:
+                if any(
+                    point_in_polygon(center, zone.polygon)
+                    for zone in self.scene.zones_of_kind("no_parking_zone")
+                ) or any(point_in_polygon(center, lane.polygon) for lane in self.scene.lanes):
+                    obstruction = True
+
+        self.main_queue_len = main
+        self.branch_queue_len = branch
+        self.pedestrian_count = pedestrians
+        self.obstruction_detected = obstruction or any(
+            e.event_type == EventType.LANE_OBSTRUCTION for e in events
+        )
+        self.line_pressing_count = sum(
+            1 for e in events if e.event_type == EventType.LINE_PRESSING
+        )
+        self.last_update_ms = now_ms
+
+    def snapshot(self, intersection_id: str, period_label: str) -> TrafficFlowSnapshot:
+        return TrafficFlowSnapshot(
+            intersection_id=intersection_id,
+            period_label=period_label,
+            main_queue_len=int(self.main_queue_len),
+            branch_queue_len=int(self.branch_queue_len),
+            pedestrian_count=int(self.pedestrian_count),
+            obstruction_detected=bool(self.obstruction_detected),
+            line_pressing_count=int(self.line_pressing_count),
+            timestamp_ms=int(self.last_update_ms),
+        )

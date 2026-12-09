@@ -1,0 +1,229 @@
+"""ROI 标定与几何判定（无第三方依赖，可在真机与本地模拟间共用）。
+
+坐标统一使用图像像素坐标 (x, y)，原点左上角。车道许可方向使用图像坐标向量，
+例如 (0, -1) 表示画面中由下向上行驶；不得使用"画面上方即正向"这类机位相关假设。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Iterable, Sequence
+
+from .types import bbox_center
+
+Point = tuple[float, float]
+Segment = tuple[Point, Point]
+
+
+@dataclass(frozen=True)
+class LaneConfig:
+    roi_id: str
+    polygon: tuple[Point, ...]
+    allowed_direction: Point = (0.0, -1.0)
+    stop_line: Segment | None = None
+    light_group: str = ""
+    max_vehicles: int = 8
+    is_main: bool = True
+
+
+@dataclass(frozen=True)
+class ZoneConfig:
+    zone_id: str
+    polygon: tuple[Point, ...]
+    kind: str  # helmet_zone / no_parking_zone / crowd_zone / obstruction_zone
+
+
+@dataclass(frozen=True)
+class SceneConfig:
+    """单路口配置，04-12 跨点位迁移只替换本对象，不改判定代码。"""
+
+    scene_id: str
+    lanes: tuple[LaneConfig, ...] = ()
+    zones: tuple[ZoneConfig, ...] = ()
+    min_confidence: float = 0.5
+    wrong_way_min_points: int = 3
+    wrong_way_min_distance_px: float = 15.0
+    line_press_tolerance_px: float = 12.0
+    stationary_frames_for_obstruction: int = 12
+    congestion_person_threshold: int = 8
+
+    def lane(self, roi_id: str) -> LaneConfig | None:
+        return next((lane for lane in self.lanes if lane.roi_id == roi_id), None)
+
+    def zone_for(self, point: Point) -> ZoneConfig | None:
+        return next(
+            (zone for zone in self.zones if point_in_polygon(point, zone.polygon)), None
+        )
+
+    def zones_of_kind(self, kind: str) -> tuple[ZoneConfig, ...]:
+        return tuple(zone for zone in self.zones if zone.kind == kind)
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> "SceneConfig":
+        lanes = tuple(
+            LaneConfig(
+                roi_id=item["roi_id"],
+                polygon=tuple(tuple(p) for p in item["polygon"]),
+                allowed_direction=tuple(item.get("allowed_direction", (0, -1))),
+                stop_line=(
+                    tuple(tuple(p) for p in item["stop_line"])
+                    if item.get("stop_line")
+                    else None
+                ),
+                light_group=item.get("light_group", ""),
+                max_vehicles=int(item.get("max_vehicles", 8)),
+                is_main=bool(item.get("is_main", True)),
+            )
+            for item in raw.get("lanes", [])
+        )
+        zones = tuple(
+            ZoneConfig(
+                zone_id=item["zone_id"],
+                polygon=tuple(tuple(p) for p in item["polygon"]),
+                kind=item["kind"],
+            )
+            for item in raw.get("zones", [])
+        )
+        return cls(
+            scene_id=raw["scene_id"],
+            lanes=lanes,
+            zones=zones,
+            min_confidence=float(raw.get("min_confidence", 0.5)),
+            wrong_way_min_points=int(raw.get("wrong_way_min_points", 3)),
+            wrong_way_min_distance_px=float(raw.get("wrong_way_min_distance_px", 15.0)),
+            line_press_tolerance_px=float(raw.get("line_press_tolerance_px", 12.0)),
+            stationary_frames_for_obstruction=int(
+                raw.get("stationary_frames_for_obstruction", 12)
+            ),
+            congestion_person_threshold=int(raw.get("congestion_person_threshold", 8)),
+        )
+
+
+def load_scene_config(path: str | Path) -> SceneConfig:
+    """从 YAML/JSON 字典加载点位配置；yaml 仅在调用时导入，保持核心逻辑零依赖。"""
+
+    import json
+
+    text = Path(path).read_text(encoding="utf-8")
+    if str(path).endswith(".json"):
+        raw = json.loads(text)
+    else:
+        try:
+            import yaml
+        except ImportError as exc:  # pragma: no cover - CI 环境已安装 pyyaml
+            raise RuntimeError("加载 YAML 配置需要 pyyaml") from exc
+        raw = yaml.safe_load(text) or {}
+    return SceneConfig.from_dict(raw)
+
+
+def point_in_polygon(point: Point, polygon: Sequence[Point]) -> bool:
+    """射线法判断点是否在多边形内（边界按内处理）。"""
+
+    px, py = point
+    inside = False
+    n = len(polygon)
+    if n < 3:
+        return False
+    for i in range(n):
+        x1, y1 = polygon[i]
+        x2, y2 = polygon[(i + 1) % n]
+        cross = (px - x1) * (y2 - y1) - (py - y1) * (x2 - x1)
+        on_edge = (
+            abs(cross) < 1e-9
+            and min(x1, x2) <= px <= max(x1, x2)
+            and min(y1, y2) <= py <= max(y1, y2)
+        )
+        if on_edge:
+            return True
+        if (y1 > py) != (y2 > py):
+            x_hit = x1 + (py - y1) * (x2 - x1) / (y2 - y1)
+            if px < x_hit:
+                inside = not inside
+    return inside
+
+
+def _orient(a: Point, b: Point, c: Point) -> float:
+    return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+
+
+def segments_intersect(s1: Segment, s2: Segment) -> bool:
+    """线段相交判定（含端点接触），用于越线与停止线判定。"""
+
+    a, b = s1
+    c, d = s2
+    o1, o2 = _orient(a, b, c), _orient(a, b, d)
+    o3, o4 = _orient(c, d, a), _orient(c, d, b)
+    if ((o1 > 0) != (o2 > 0)) and ((o3 > 0) != (o4 > 0)):
+        return True
+    for o, p, q, r in (
+        (o1, a, b, c),
+        (o2, a, b, d),
+        (o3, c, d, a),
+        (o4, c, d, b),
+    ):
+        on_segment = (
+            abs(o) < 1e-9
+            and min(p[0], q[0]) <= r[0] <= max(p[0], q[0])
+            and min(p[1], q[1]) <= r[1] <= max(p[1], q[1])
+        )
+        if on_segment:
+            return True
+    return False
+
+
+def crossed_line(
+    trajectory: Iterable[Point], line: Segment | None
+) -> bool:
+    """轨迹中任意相邻两点构成的线段与给定线相交即视为越线。"""
+
+    if not line:
+        return False
+    points = list(trajectory)
+    return any(
+        segments_intersect((p1, p2), line) for p1, p2 in zip(points, points[1:])
+    )
+
+
+def distance_point_to_segment(point: Point, line: Segment) -> float:
+    px, py = point
+    (x1, y1), (x2, y2) = line
+    dx, dy = x2 - x1, y2 - y1
+    length_sq = dx * dx + dy * dy
+    if length_sq == 0:
+        return ((px - x1) ** 2 + (py - y1) ** 2) ** 0.5
+    t = max(0.0, min(1.0, ((px - x1) * dx + (py - y1) * dy) / length_sq))
+    return ((px - (x1 + t * dx)) ** 2 + (py - (y1 + t * dy)) ** 2) ** 0.5
+
+
+def is_wrong_way(
+    trajectory: Sequence[Point],
+    allowed_direction: Point,
+    min_distance_px: float = 15.0,
+) -> bool:
+    """逆行 = 净位移方向与车道许可方向相反且位移足够大。
+
+    不得用"轨迹朝画面上方"这类机位相关判断。
+    """
+
+    if len(trajectory) < 2:
+        return False
+    dx, dy = allowed_direction
+    norm = (dx * dx + dy * dy) ** 0.5
+    if norm == 0:
+        return False
+    start, end = trajectory[0], trajectory[-1]
+    net = ((end[0] - start[0]) * dx + (end[1] - start[1]) * dy) / norm
+    travel = sum(
+        ((b[0] - a[0]) ** 2 + (b[1] - a[1]) ** 2) ** 0.5
+        for a, b in zip(trajectory, trajectory[1:])
+    )
+    return travel >= min_distance_px and net < -min_distance_px * 0.5
+
+
+def lane_of_point(scene: SceneConfig, point: Point) -> LaneConfig | None:
+    return next((lane for lane in scene.lanes if point_in_polygon(point, lane.polygon)), None)
+
+
+def zone_of_bbox(scene: SceneConfig, bbox: tuple[float, float, float, float]) -> ZoneConfig | None:
+    return scene.zone_for(bbox_center(bbox))
