@@ -27,7 +27,7 @@
 | 吴鑫 | `@YunXin-199` | `A3U开发版` AimDK V3.3 SDK 适配、动作/语音同步、巡逻避障与急停联调 | `src/adapters/` |
 | 尹文卓 | `@rijindoujing` | 约 180° 路口与巡逻区视觉感知、多目标跟踪、离线红绿灯配时研判 | `src/perception/` |
 | 汪佩琦 | `@Aurora0x1` | 审核知识库受控检索、双源叫号、FastAPI 后端、HTML5 看板与 SQLite 补传 | `src/hall_service/`、`src/dashboard/` |
-| 简浩 | `@xuchuan-0704` | 分场景测试用例、异常注入、8 小时连续压测、跨点位配置迁移与交付 | `configs/sites/`、`tests/scenarios/`、`tests/soak/` |
+| 简浩 | `@xuchuanKing` | 分场景测试用例、异常注入、8 小时连续压测、跨点位配置迁移与交付 | `configs/sites/`、`tests/scenarios/`、`tests/soak/` |
 
 ---
 

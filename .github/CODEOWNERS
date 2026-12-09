@@ -22,7 +22,7 @@
 /src/dashboard/        @Aurora0x1
 
 # 简浩：分场景验收用例、8小时连续压测、跨点位配置迁移与交付检查单
-/tests/scenarios/      @xuchuan-0704
-/tests/soak/           @xuchuan-0704
-/configs/sites/        @xuchuan-0704
-/docs/acceptance/      @xuchuan-0704
+/tests/scenarios/      @xuchuanKing
+/tests/soak/           @xuchuanKing
+/configs/sites/        @xuchuanKing
+/docs/acceptance/      @xuchuanKing
