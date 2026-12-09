@@ -24,10 +24,21 @@ orchestrator = build_orchestrator_from_files(
 
 两个 Port 可以注入同一个实例（`PerceptionService` 同时满足），也可以拆开注入。
 
+**驱动模型**：编排层只通过 `poll_events()` 轮询，没有独立采集循环，因此
+`PerceptionService(auto_step_on_poll=True)`（默认）会在每次 `poll_events()` 时自动
+推进一帧相机采集。若外部已有独立采集循环，显式传 `auto_step_on_poll=False` 并
+自行调用 `process_frame()`，避免重复推进。`_queue`、`flow` 由 `RLock` 保护，
+事件队列用有界 `deque(maxlen=2048)`，停机时调用 `close()` 释放 ROS 2 节点。
+
 ## 真机帧源
 
 默认相机为 `/hal/head_stereo_left_fisheye_camera/rgb`（2400×1800 @ 30FPS）。
-`ROS2TopicFrameSource` 只在实例化时导入 `rclpy`，无真机环境不会报错。
+`ROS2TopicFrameSource` 延迟到首次 `next_frame()`/`health_check()` 才导入 `rclpy`，
+无真机环境不会报错。关键实现点：`rclpy.init()` 前先判 `rclpy.ok()`（与
+`src/adapters/` 同进程共享上下文不冲突）；用模块级 `rclpy.spin_once(node, timeout_sec=0.0)`
+驱动回调；每帧消费后清空引用不重复返回；记录最近收帧时间，断流超过
+`stream_timeout_sec`（默认 2.5s）时 `health_check()` 返回 False 触发编排层降级；
+`close()` 只销毁自己创建的 rclpy 上下文。测试用 `tests/fakes/fake_rclpy.py` 注入桩件。
 
 部署前必须满足（见 `docs/architecture/aimdk_v33_protocol_spec.md`）：
 - 程序运行在 **ADU**（10.42.10.11），不得放到 MDU；
@@ -50,8 +61,18 @@ orchestrator = build_orchestrator_from_files(
 `NO_HELMET`、`RED_LIGHT_RUN`、`WRONG_WAY`、`LINE_CROSSING`、
 `ILLEGAL_PASSENGER`、`LANE_OBSTRUCTION`、`CROWD_CONGESTION`、`LINE_PRESSING`。
 
-红灯判定优先级：画面检测到红灯 **或** 注入的 `lamp_provider` 返回 RED；
-红灯期越停止线输出 `RED_LIGHT_RUN`，其他越线输出 `LINE_CROSSING`，两者互斥避免重复告警。
+**越线判定语义**（review 修正后）：
+- 只看**最新一步**轨迹 `(trajectory[-2], trajectory[-1])` 是否跨线，绿灯正常过线后
+  变红灯不会用历史轨迹误判闯红灯；
+- `stop_line_kind=signal_stop`（默认）：仅红灯期越线报 `RED_LIGHT_RUN`，
+  绿灯正常通过**不报违规**；
+- `stop_line_kind=no_cross`：禁越实线/警戒线，任意灯态越线报 `LINE_CROSSING`。
+- 红灯判定优先级：注入的 `lamp_provider` 返回 RED，否则由画面灯色检测推导。
+
+其他边界规则：未戴头盔用「头盔自身面积重叠率 ≥0.5 且位于骑手框上半部」关联并回写
+`helmet_seen`，仅对骑手/二轮车乘员判定，步行 person 不报；违规载人仅二轮车；
+逆行需方向余弦 ≤ −0.7；占道按持续 ≥1.5s + 最近窗口位移包络判定（不是固定帧数）；
+压线仅车辆且限红灯期或禁越线。以上阈值均在 `SceneConfig` 中可配。
 
 ## 跨点位迁移（04-12）
 

@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Sequence
@@ -15,6 +16,11 @@ from .types import bbox_center
 Point = tuple[float, float]
 Segment = tuple[Point, Point]
 
+# 线类型：signal_stop = 信号停止线（仅红灯期越线违规）；
+# no_cross = 禁越实线/警戒线（任意灯态越线均违规）。
+LINE_KIND_SIGNAL_STOP = "signal_stop"
+LINE_KIND_NO_CROSS = "no_cross"
+
 
 @dataclass(frozen=True)
 class LaneConfig:
@@ -22,6 +28,7 @@ class LaneConfig:
     polygon: tuple[Point, ...]
     allowed_direction: Point = (0.0, -1.0)
     stop_line: Segment | None = None
+    stop_line_kind: str = LINE_KIND_SIGNAL_STOP
     light_group: str = ""
     max_vehicles: int = 8
     is_main: bool = True
@@ -44,9 +51,13 @@ class SceneConfig:
     min_confidence: float = 0.5
     wrong_way_min_points: int = 3
     wrong_way_min_distance_px: float = 15.0
+    wrong_way_min_cos: float = 0.7  # 逆行需 cos_theta <= -0.7
     line_press_tolerance_px: float = 12.0
     stationary_frames_for_obstruction: int = 12
+    obstruction_min_ms: int = 1500  # 占道需持续 ≥1.5s，避免 30FPS 下 12 帧仅 0.4s
     congestion_person_threshold: int = 8
+    dedup_window_sec: float = 10.0
+    camera_topic: str = ""
 
     def lane(self, roi_id: str) -> LaneConfig | None:
         return next((lane for lane in self.lanes if lane.roi_id == roi_id), None)
@@ -61,6 +72,13 @@ class SceneConfig:
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> "SceneConfig":
+        """兼容 configs/scene_template.yaml 的 site + perception 嵌套格式与扁平格式。"""
+
+        perception = raw.get("perception") or {}
+        site = raw.get("site") or {}
+        lanes_raw = raw.get("lanes", perception.get("lanes", []))
+        zones_raw = raw.get("zones", perception.get("zones", []))
+
         lanes = tuple(
             LaneConfig(
                 roi_id=item["roi_id"],
@@ -71,11 +89,12 @@ class SceneConfig:
                     if item.get("stop_line")
                     else None
                 ),
+                stop_line_kind=item.get("stop_line_kind", LINE_KIND_SIGNAL_STOP),
                 light_group=item.get("light_group", ""),
                 max_vehicles=int(item.get("max_vehicles", 8)),
                 is_main=bool(item.get("is_main", True)),
             )
-            for item in raw.get("lanes", [])
+            for item in lanes_raw
         )
         zones = tuple(
             ZoneConfig(
@@ -83,20 +102,54 @@ class SceneConfig:
                 polygon=tuple(tuple(p) for p in item["polygon"]),
                 kind=item["kind"],
             )
-            for item in raw.get("zones", [])
+            for item in zones_raw
         )
+        # roi_polygons 简写：stop_line/helmet_zone/no_parking_zone 等列表。
+        roi = perception.get("roi_polygons") or {}
+        if roi.get("stop_line") and not lanes:
+            lanes = (
+                LaneConfig(
+                    roi_id="lane-main",
+                    polygon=((0, 0), (1, 0), (1, 1), (0, 1)),
+                    stop_line=tuple(tuple(p) for p in roi["stop_line"]),
+                ),
+            )
+        for kind, zone_id in (
+            ("helmet_zone", "z-helmet"),
+            ("no_parking_zone", "z-no-parking"),
+            ("obstruction_zone", "z-obstruction"),
+            ("crowd_zone", "z-crowd"),
+        ):
+            polygons = roi.get(kind)
+            if polygons:
+                zones = zones + tuple(
+                    ZoneConfig(
+                        zone_id=f"{zone_id}-{i}",
+                        polygon=tuple(tuple(p) for p in poly),
+                        kind=kind,
+                    )
+                    for i, poly in enumerate(polygons)
+                )
+
+        dedup = raw.get("dedup_window_sec", perception.get("dedup_window_sec", 10.0))
         return cls(
-            scene_id=raw["scene_id"],
+            scene_id=raw.get("scene_id", site.get("site_id", "unnamed_scene")),
             lanes=lanes,
             zones=zones,
-            min_confidence=float(raw.get("min_confidence", 0.5)),
+            min_confidence=float(
+                raw.get("min_confidence", perception.get("min_confidence", 0.5))
+            ),
             wrong_way_min_points=int(raw.get("wrong_way_min_points", 3)),
             wrong_way_min_distance_px=float(raw.get("wrong_way_min_distance_px", 15.0)),
+            wrong_way_min_cos=float(raw.get("wrong_way_min_cos", 0.7)),
             line_press_tolerance_px=float(raw.get("line_press_tolerance_px", 12.0)),
             stationary_frames_for_obstruction=int(
                 raw.get("stationary_frames_for_obstruction", 12)
             ),
+            obstruction_min_ms=int(raw.get("obstruction_min_ms", 1500)),
             congestion_person_threshold=int(raw.get("congestion_person_threshold", 8)),
+            dedup_window_sec=float(dedup),
+            camera_topic=raw.get("camera_topic", perception.get("camera_topic", "")),
         )
 
 
@@ -144,7 +197,7 @@ def point_in_polygon(point: Point, polygon: Sequence[Point]) -> bool:
 
 
 def _orient(a: Point, b: Point, c: Point) -> float:
-    return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+    return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[1])
 
 
 def segments_intersect(s1: Segment, s2: Segment) -> bool:
@@ -173,16 +226,25 @@ def segments_intersect(s1: Segment, s2: Segment) -> bool:
 
 
 def crossed_line(
-    trajectory: Iterable[Point], line: Segment | None
+    trajectory: Iterable[Point], line: Segment | None, latest_step_only: bool = True
 ) -> bool:
-    """轨迹中任意相邻两点构成的线段与给定线相交即视为越线。"""
+    """判定越线。
+
+    默认只判最新一步 (trajectory[-2], trajectory[-1])，防止绿灯正常过线后
+    变红灯时用历史轨迹误判闯红灯。置 False 可判整段轨迹（仅供离线分析）。
+    """
 
     if not line:
         return False
     points = list(trajectory)
-    return any(
-        segments_intersect((p1, p2), line) for p1, p2 in zip(points, points[1:])
+    if len(points) < 2:
+        return False
+    steps = (
+        [(points[-2], points[-1])]
+        if latest_step_only
+        else list(zip(points, points[1:]))
     )
+    return any(segments_intersect((p1, p2), line) for p1, p2 in steps)
 
 
 def distance_point_to_segment(point: Point, line: Segment) -> float:
@@ -200,30 +262,39 @@ def is_wrong_way(
     trajectory: Sequence[Point],
     allowed_direction: Point,
     min_distance_px: float = 15.0,
+    min_cos: float = 0.7,
 ) -> bool:
-    """逆行 = 净位移方向与车道许可方向相反且位移足够大。
+    """逆行 = 净位移与许可方向近似反向且位移足够大。
 
-    不得用"轨迹朝画面上方"这类机位相关判断。
+    约束：位移 ≥ min_distance_px，且 cos_theta <= -min_cos（默认 -0.7，
+    约 45° 内反向），避免 94.6° 横向移动误判。
     """
 
-    if len(trajectory) < 2:
+    points = list(trajectory)
+    if len(points) < 2:
         return False
     dx, dy = allowed_direction
     norm = (dx * dx + dy * dy) ** 0.5
     if norm == 0:
         return False
-    start, end = trajectory[0], trajectory[-1]
-    net = ((end[0] - start[0]) * dx + (end[1] - start[1]) * dy) / norm
+    start, end = points[0], points[-1]
+    vx, vy = end[0] - start[0], end[1] - start[1]
     travel = sum(
-        ((b[0] - a[0]) ** 2 + (b[1] - a[1]) ** 2) ** 0.5
-        for a, b in zip(trajectory, trajectory[1:])
+        math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(points, points[1:])
     )
-    return travel >= min_distance_px and net < -min_distance_px * 0.5
+    net = (vx * dx + vy * dy) / norm
+    displacement = math.hypot(vx, vy)
+    if travel < min_distance_px or displacement == 0:
+        return False
+    cos_theta = net / displacement
+    return cos_theta <= -min_cos
 
 
 def lane_of_point(scene: SceneConfig, point: Point) -> LaneConfig | None:
     return next((lane for lane in scene.lanes if point_in_polygon(point, lane.polygon)), None)
 
 
-def zone_of_bbox(scene: SceneConfig, bbox: tuple[float, float, float, float]) -> ZoneConfig | None:
+def zone_of_bbox(
+    scene: SceneConfig, bbox: tuple[float, float, float, float]
+) -> ZoneConfig | None:
     return scene.zone_for(bbox_center(bbox))

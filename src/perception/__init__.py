@@ -17,7 +17,12 @@ from .camera import (
     ROS2TopicFrameSource,
 )
 from .detection import ALLOWED_LABELS, IDENTITY_LABELS, DetectorPort, MockDetector
-from .events import EventJudger, lamp_phase_from_detections
+from .events import (
+    EventJudger,
+    helmet_covers_rider,
+    is_no_helmet_subject,
+    lamp_phase_from_detections,
+)
 from .flow import FlowAggregator
 from .pipeline import PerceptionService
 from .timing import OfflineTimingAdvisor
@@ -33,6 +38,8 @@ __all__ = [
     "DetectorPort",
     "EventJudger",
     "FlowAggregator",
+    "helmet_covers_rider",
+    "is_no_helmet_subject",
     "Frame",
     "FrameSource",
     "IDENTITY_LABELS",

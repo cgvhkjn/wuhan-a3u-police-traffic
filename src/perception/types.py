@@ -5,7 +5,12 @@
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass, field
+from typing import Iterable
+
+# 8 小时压测内存有界化：单条轨迹最多保留的轨迹点。
+MAX_TRAJECTORY_POINTS = 64
 
 
 @dataclass(frozen=True)
@@ -29,15 +34,28 @@ class Detection:
 
 @dataclass
 class TrackState:
-    """匿名轨迹状态。track_id 由本模块生成，格式固定为 T + 4~12 位十六进制。"""
+    """匿名轨迹状态。track_id 由本模块生成，格式固定为 T + 4~12 位十六进制。
+
+    trajectory 使用有界 deque，8 小时连续运行时轨迹点不会无界增长。
+    """
 
     track_id: str
     label: str
-    trajectory: list[tuple[float, float]] = field(default_factory=list)
+    trajectory: deque[tuple[float, float]] = field(
+        default_factory=lambda: deque(maxlen=MAX_TRAJECTORY_POINTS)
+    )
     last_bbox: tuple[float, float, float, float] | None = None
     helmet_seen: bool = False
     rider_count: int = 0
     last_seen_ms: int = 0
+    # 通道障碍判定时长辅助：首次观察到"疑似静止占道"的时间戳。
+    obstruction_since_ms: int | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.trajectory, deque):
+            self.trajectory = deque(
+                list(self.trajectory), maxlen=MAX_TRAJECTORY_POINTS
+            )
 
     def push(self, bbox: tuple[float, float, float, float], now_ms: int) -> None:
         self.trajectory.append(bbox_center(bbox))
@@ -46,12 +64,7 @@ class TrackState:
 
     @property
     def travel_distance(self) -> float:
-        if len(self.trajectory) < 2:
-            return 0.0
-        total = 0.0
-        for (x1, y1), (x2, y2) in zip(self.trajectory, self.trajectory[1:]):
-            total += ((x2 - x1) ** 2 + (y2 - y1) ** 2) ** 0.5
-        return total
+        return path_length(self.trajectory)
 
 
 def bbox_center(bbox: tuple[float, float, float, float]) -> tuple[float, float]:
@@ -59,18 +72,28 @@ def bbox_center(bbox: tuple[float, float, float, float]) -> tuple[float, float]:
     return ((x1 + x2) / 2.0, (y1 + y2) / 2.0)
 
 
+def bbox_area(bbox: tuple[float, float, float, float] | None) -> float:
+    if not bbox:
+        return 0.0
+    x1, y1, x2, y2 = bbox
+    return max(0.0, x2 - x1) * max(0.0, y2 - y1)
+
+
+def bbox_intersection_area(
+    a: tuple[float, float, float, float], b: tuple[float, float, float, float]
+) -> float:
+    ix1, iy1 = max(a[0], b[0]), max(a[1], b[1])
+    ix2, iy2 = min(a[2], b[2]), min(a[3], b[3])
+    if ix2 <= ix1 or iy2 <= iy1:
+        return 0.0
+    return (ix2 - ix1) * (iy2 - iy1)
+
+
 def bbox_iou(
     a: tuple[float, float, float, float], b: tuple[float, float, float, float]
 ) -> float:
-    ax1, ay1, ax2, ay2 = a
-    bx1, by1, bx2, by2 = b
-    ix1, iy1 = max(ax1, bx1), max(ay1, by1)
-    ix2, iy2 = min(ax2, bx2), min(ay2, by2)
-    if ix2 <= ix1 or iy2 <= iy1:
-        return 0.0
-    inter = (ix2 - ix1) * (iy2 - iy1)
-    union = max(0.0, (ax2 - ax1) * (ay2 - ay1)) + max(0.0, (bx2 - bx1) * (by2 - by1)) - inter
-    return inter / union if union > 0 else 0.0
+    union = bbox_area(a) + bbox_area(b) - bbox_intersection_area(a, b)
+    return bbox_intersection_area(a, b) / union if union > 0 else 0.0
 
 
 def bbox_contains_point(
@@ -79,3 +102,11 @@ def bbox_contains_point(
     x1, y1, x2, y2 = bbox
     px, py = point
     return x1 <= px <= x2 and y1 <= py <= y2
+
+
+def path_length(points: Iterable[tuple[float, float]]) -> float:
+    pts = list(points)
+    return sum(
+        ((b[0] - a[0]) ** 2 + (b[1] - a[1]) ** 2) ** 0.5
+        for a, b in zip(pts, pts[1:])
+    )

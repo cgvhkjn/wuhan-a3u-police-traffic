@@ -6,18 +6,29 @@
 
 from __future__ import annotations
 
+from typing import Iterable
+
 from contracts.models import EventType, LampPhase, VisionEvent
 
 from .anonymity import assert_anonymous_event, make_anonymous_track_id, mask_snapshot_ref
 from .calibration import (
+    LINE_KIND_NO_CROSS,
+    LINE_KIND_SIGNAL_STOP,
     SceneConfig,
     crossed_line,
     distance_point_to_segment,
     is_wrong_way,
     point_in_polygon,
 )
-from .detection import OBSTACLE_LABELS, RIDER_LABELS, VEHICLE_LABELS
-from .types import Detection, TrackState, bbox_center, bbox_iou
+from .detection import OBSTACLE_LABELS, RIDER_LABELS, TWO_WHEELER_LABELS, VEHICLE_LABELS
+from .types import (
+    Detection,
+    TrackState,
+    bbox_area,
+    bbox_center,
+    bbox_intersection_area,
+    bbox_iou,
+)
 
 _DESCRIPTIONS = {
     EventType.NO_HELMET: "疑似未戴头盔，请人工复核",
@@ -29,6 +40,9 @@ _DESCRIPTIONS = {
     EventType.CROWD_CONGESTION: "疑似区域拥堵，请人工复核",
     EventType.LINE_PRESSING: "疑似压线，请人工复核",
 }
+
+# 8 小时压测内存有界化：去重键超过该数量时清理过期项。
+_DEDUP_MAX_KEYS = 4096
 
 
 def lamp_phase_from_detections(
@@ -49,12 +63,53 @@ def lamp_phase_from_detections(
     return best[1]
 
 
+def helmet_covers_rider(
+    helmet_bbox: tuple[float, float, float, float],
+    rider_bbox: tuple[float, float, float, float],
+) -> bool:
+    """头盔归属于骑手：头盔自身面积重叠率 ≥0.5 且位于骑手框上半部。
+
+    用 inter / helmet_area 而非全框 IoU：真实小头盔框相对骑手框很小，
+    全框 IoU 常只有 ~0.06，会误判为"未戴头盔"。
+    """
+
+    helmet_area = bbox_area(helmet_bbox)
+    if helmet_area <= 0:
+        return False
+    inter = bbox_intersection_area(helmet_bbox, rider_bbox)
+    if inter / helmet_area < 0.5:
+        return False
+    helmet_cy = (helmet_bbox[1] + helmet_bbox[3]) / 2.0
+    rider_cy = (rider_bbox[1] + rider_bbox[3]) / 2.0
+    return helmet_cy <= rider_cy
+
+
+def is_no_helmet_subject(det: Detection, dets: Iterable[Detection]) -> bool:
+    """未戴头盔判定对象：rider、no_helmet 标签，或与二轮车框重叠的 person。
+
+    普通步行 person 不得报警。
+    """
+
+    if det.label in ("rider", "no_helmet"):
+        return True
+    if det.label != "person":
+        return False
+    return any(
+        other.label in TWO_WHEELER_LABELS
+        and bbox_iou(other.bbox, det.bbox) >= 0.3
+        for other in dets
+    )
+
+
 class EventJudger:
     """基于匿名轨迹、匿名检测与灯态输出疑似线索事件。"""
 
-    def __init__(self, scene: SceneConfig, dedup_window_ms: int = 10_000) -> None:
+    def __init__(self, scene: SceneConfig, dedup_window_ms: int | None = None) -> None:
         self.scene = scene
-        self._dedup_window_ms = dedup_window_ms
+        self._dedup_window_ms = int(
+            (dedup_window_ms if dedup_window_ms is not None else scene.dedup_window_sec)
+            * 1000
+        )
         self._last_emitted: dict[tuple[str, str, str], int] = {}
 
     def judge(
@@ -75,54 +130,56 @@ class EventJudger:
             )
             track_head = state.trajectory[-1] if state.trajectory else center
             lane = next(
-                (
-                    lane
-                    for lane in self.scene.lanes
-                    if point_in_polygon(track_head, lane.polygon)
-                ),
+                (lane for lane in self.scene.lanes if point_in_polygon(track_head, lane.polygon)),
                 None,
             )
             zone = self.scene.zone_for(center)
             zone_id = lane.roi_id if lane else (zone.zone_id if zone else "unzoned")
 
+            # 头盔关联：基于头盔自身面积重叠率，回写 state.helmet_seen，
+            # 让后续帧即使头盔漏检也不再误报。
+            helmet_now = any(
+                other.label == "helmet"
+                and other.confidence >= self.scene.min_confidence
+                and helmet_covers_rider(other.bbox, det.bbox)
+                for other in detections
+            )
+            if helmet_now:
+                state.helmet_seen = True
+
             helmet_zones = self.scene.zones_of_kind("helmet_zone")
             in_helmet_zone = not helmet_zones or any(
                 point_in_polygon(center, z.polygon) for z in helmet_zones
             )
-            # 头盔与骑手是不同检测类别，跟踪器不会把它们合成一条轨迹，
-            # 因此必须在同帧按框重叠直接关联，避免"戴了头盔仍报警"。
-            helmet_now = any(
-                other.label == "helmet"
-                and other.confidence >= self.scene.min_confidence
-                and bbox_iou(other.bbox, det.bbox) >= 0.3
-                for other in detections
-            )
 
+            # 只看最新一步越线，避免历史轨迹在红灯期被复用误判。
             crossing = bool(lane and crossed_line(state.trajectory, lane.stop_line))
             red_light = lamp_phase == LampPhase.RED
+            line_kind = lane.stop_line_kind if lane else LINE_KIND_SIGNAL_STOP
 
-            # 1. 未戴头盔：骑手轨迹稳定出现，但从未见头盔检测。
+            # 1. 未戴头盔：仅针对骑手/二轮车上乘员/no_helmet 标签。
             if (
-                state.label in RIDER_LABELS
+                is_no_helmet_subject(det, detections)
                 and not state.helmet_seen
                 and not helmet_now
                 and in_helmet_zone
                 and len(state.trajectory) >= 2
             ):
                 events.append(
-                    self._emit(
-                        EventType.NO_HELMET, zone_id, state, now_ms, det.confidence
-                    )
+                    self._emit(EventType.NO_HELMET, zone_id, state, now_ms, det.confidence)
                 )
 
-            # 2. 闯红灯（红灯期越停止线）与 4. 普通越线互斥，避免重复线索。
+            # 2/4. 闯红灯与越线互斥，且区分线类型：
+            # - signal_stop：仅红灯期越线报 RED_LIGHT_RUN；绿灯正常通过不报违规。
+            # - no_cross：禁越实线/警戒线，任意灯态越线均报 LINE_CROSSING。
             if crossing and det.label in VEHICLE_LABELS | RIDER_LABELS:
-                if red_light:
-                    events.append(
-                        self._emit(
-                            EventType.RED_LIGHT_RUN, zone_id, state, now_ms, det.confidence
+                if line_kind == LINE_KIND_SIGNAL_STOP:
+                    if red_light:
+                        events.append(
+                            self._emit(
+                                EventType.RED_LIGHT_RUN, zone_id, state, now_ms, det.confidence
+                            )
                         )
-                    )
                 else:
                     events.append(
                         self._emit(
@@ -130,41 +187,47 @@ class EventJudger:
                         )
                     )
 
-            # 3. 逆行：车道许可方向 + 轨迹净位移，不与机位绑定。
+            # 3. 逆行：车道许可方向 + 方向余弦约束，限定车辆/骑手类别。
             if (
-                lane
-                and len(state.trajectory) >= self.scene.wrong_way_min_points
+                det.label in VEHICLE_LABELS | RIDER_LABELS
+                and lane
+                and 2 <= len(state.trajectory) <= self.scene.wrong_way_min_points + 8
                 and is_wrong_way(
                     state.trajectory,
                     lane.allowed_direction,
                     self.scene.wrong_way_min_distance_px,
+                    self.scene.wrong_way_min_cos,
                 )
             ):
                 events.append(
                     self._emit(EventType.WRONG_WAY, zone_id, state, now_ms, det.confidence)
                 )
 
-            # 8. 压线：中心贴近停止线但未跨越。
+            # 8. 压线：仅车辆类别；贴近禁越线，或红灯期贴近信号停止线。
+            # 绿灯正常通过停止线不算压线。
             if (
-                lane
+                det.label in VEHICLE_LABELS
+                and lane
                 and lane.stop_line
                 and not crossing
                 and distance_point_to_segment(center, lane.stop_line)
                 <= self.scene.line_press_tolerance_px
+                and (line_kind == LINE_KIND_NO_CROSS or red_light)
             ):
                 events.append(
                     self._emit(EventType.LINE_PRESSING, zone_id, state, now_ms, det.confidence)
                 )
 
-            # 5. 违规载人：车辆框内同时出现 ≥2 个骑行/乘员检测。
+            # 5. 违规载人：仅二轮车，框内 ≥2 个满足置信度的乘员/骑手。
             if (
-                det.label in VEHICLE_LABELS
+                det.label in TWO_WHEELER_LABELS
                 and state.track_id not in reported_passenger
             ):
                 riders = [
                     other
                     for other in detections
                     if other.label in RIDER_LABELS
+                    and other.confidence >= self.scene.min_confidence
                     and point_in_polygon(bbox_center(other.bbox), _bbox_polygon(det.bbox))
                 ]
                 if len(riders) >= 2:
@@ -179,26 +242,40 @@ class EventJudger:
                         )
                     )
 
-            # 6. 通道障碍：锥桶/障碍进入禁停区或车道；或车辆长时间静止占道。
+            # 6. 通道障碍：障碍进入禁停区/障碍区/车道，或车辆持续静止占道
+            # （按 ms 时长 + 最近窗口位移包络，不是固定帧数）。
+            obstacle_zones = self.scene.zones_of_kind("no_parking_zone") + self.scene.zones_of_kind(
+                "obstruction_zone"
+            )
             obstacle_in_zone = det.label in OBSTACLE_LABELS and (
                 bool(lane)
-                or any(
-                    point_in_polygon(center, z.polygon)
-                    for z in self.scene.zones_of_kind("no_parking_zone")
-                )
+                or any(point_in_polygon(center, z.polygon) for z in obstacle_zones)
             )
+            recent = list(state.trajectory)[-self.scene.stationary_frames_for_obstruction :]
+            recent_envelope = _bbox_envelope(recent)
             stationary_vehicle = (
                 det.label in VEHICLE_LABELS
                 and bool(lane)
-                and len(state.trajectory) >= self.scene.stationary_frames_for_obstruction
-                and state.travel_distance <= self.scene.line_press_tolerance_px
+                and len(recent) >= 2
+                and recent_envelope <= self.scene.line_press_tolerance_px
             )
             if obstacle_in_zone or stationary_vehicle:
-                events.append(
-                    self._emit(
-                        EventType.LANE_OBSTRUCTION, zone_id, state, now_ms, det.confidence
+                since = state.obstruction_since_ms
+                if since is None:
+                    state.obstruction_since_ms = now_ms
+                    since = now_ms
+                if now_ms - since >= self.scene.obstruction_min_ms:
+                    events.append(
+                        self._emit(
+                            EventType.LANE_OBSTRUCTION,
+                            zone_id,
+                            state,
+                            now_ms,
+                            det.confidence,
+                        )
                     )
-                )
+            else:
+                state.obstruction_since_ms = None
 
         # 7. 区域拥堵：拥堵区内行人检测数量超阈值，按区域去重输出一条。
         for zone in self.scene.zones_of_kind("crowd_zone"):
@@ -221,7 +298,23 @@ class EventJudger:
                     )
                 )
 
+        self._prune_dedup(now_ms)
         return [event for event in events if event is not None]
+
+    def _prune_dedup(self, now_ms: int) -> None:
+        """定期清理过期去重键，防止 8 小时运行内存无界增长。"""
+
+        if len(self._last_emitted) <= _DEDUP_MAX_KEYS:
+            return
+        expired = [
+            key
+            for key, ts in self._last_emitted.items()
+            if now_ms - ts >= self._dedup_window_ms
+        ]
+        for key in expired:
+            self._last_emitted.pop(key, None)
+        if len(self._last_emitted) > _DEDUP_MAX_KEYS:
+            self._last_emitted.clear()
 
     def _emit(
         self,
@@ -238,7 +331,6 @@ class EventJudger:
         prev = self._last_emitted.get(key)
         if prev is not None and 0 <= now_ms - prev < self._dedup_window_ms:
             return None
-
         event = VisionEvent(
             event_type=event_type,
             zone_id=zone_id,
@@ -256,3 +348,13 @@ class EventJudger:
 def _bbox_polygon(bbox: tuple[float, float, float, float]) -> tuple[tuple[float, float], ...]:
     x1, y1, x2, y2 = bbox
     return ((x1, y1), (x2, y1), (x2, y2), (x1, y2))
+
+
+def _bbox_envelope(points: list[tuple[float, float]]) -> float:
+    """最近窗口轨迹点的位移包络（最大跨度），用于静止占道判定。"""
+
+    if len(points) < 2:
+        return float("inf")
+    xs = [p[0] for p in points]
+    ys = [p[1] for p in points]
+    return max(max(xs) - min(xs), max(ys) - min(ys))

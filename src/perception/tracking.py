@@ -93,8 +93,8 @@ class SimpleTracker:
         self, state: TrackState, det: Detection, now_ms: int
     ) -> tuple[TrackState, Detection]:
         state.push(det.bbox, now_ms)
-        if det.label == "helmet":
-            state.helmet_seen = True
+        # helmet_seen 由 events.py 按"头盔自身面积重叠率 + 上半部"归属判定后回写；
+        # 头盔是独立检测类，不能在这里仅凭类别就置位（会造成戴头盔仍报警）。
         bound = Detection(
             label=det.label,
             bbox=det.bbox,

@@ -1,10 +1,16 @@
-"""视觉模块契约、七类违规判定与匿名红线的单元测试。
+"""视觉模块契约、八类违规判定与匿名红线的单元测试。
 
-只用标准库 assert 编写，pytest 可直接收集；无 pytest 时也能手工执行。
+只用标准库 assert 编写，pytest 可直接收集；覆盖 review 指出的
+Critical/Required 缺陷回归与真机 rclpy 桩件验证。
 """
 
 from __future__ import annotations
 
+import sys
+import time
+from pathlib import Path
+
+import pytest
 from contracts.models import (
     EventType,
     LampPhase,
@@ -14,6 +20,7 @@ from contracts.models import (
     VisionEvent,
 )
 from contracts.ports import PerceptionPort, TrafficTimingAdvisorPort
+from tests.fakes.fake_rclpy import build_fake_rclpy, build_fake_sensor_msgs
 
 from perception import (
     AnonymityViolation,
@@ -23,32 +30,50 @@ from perception import (
     MockDetector,
     MockFrameSource,
     PerceptionService,
+    ROS2TopicFrameSource,
     SceneConfig,
     SimpleTracker,
+    helmet_covers_rider,
+    is_no_helmet_subject,
     make_anonymous_track_id,
 )
-from perception.calibration import LaneConfig, ZoneConfig
+from perception.anonymity import (
+    assert_anonymous_event,
+    contains_identity_pattern,
+    mask_snapshot_ref,
+)
+from perception.calibration import (
+    LINE_KIND_NO_CROSS,
+    LaneConfig,
+    ZoneConfig,
+    crossed_line,
+    is_wrong_way,
+    load_scene_config,
+)
 from perception.detection import filter_anonymous_detections
-from perception.types import TrackState
+from perception.types import TrackState, bbox_iou
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
-def _lane(stop_line=None, allowed=(0.0, -1.0), roi_id="lane-main") -> LaneConfig:
+def _lane(stop_line=None, allowed=(0.0, -1.0), roi_id="lane-main", line_kind="signal_stop"):
     return LaneConfig(
         roi_id=roi_id,
         polygon=((0.0, 0.0), (200.0, 0.0), (200.0, 200.0), (0.0, 200.0)),
         allowed_direction=allowed,
         stop_line=stop_line,
+        stop_line_kind=line_kind,
     )
 
 
 def _scene(**kwargs) -> SceneConfig:
-    defaults = {"scene_id": "jiangan_sim", "min_confidence": 0.5}
+    defaults = {"scene_id": "jiangan_sim", "min_confidence": 0.5, "obstruction_min_ms": 1500}
     defaults.update(kwargs)
     return SceneConfig(**defaults)
 
 
 def _state(track_id: str, label: str, traj, helmet_seen: bool = False) -> TrackState:
-    state = TrackState(
+    return TrackState(
         track_id=track_id,
         label=label,
         trajectory=list(traj),
@@ -58,7 +83,6 @@ def _state(track_id: str, label: str, traj, helmet_seen: bool = False) -> TrackS
         helmet_seen=helmet_seen,
         last_seen_ms=1000,
     )
-    return state
 
 
 def _plans() -> list[TimingPlanOption]:
@@ -81,6 +105,7 @@ def _plans() -> list[TimingPlanOption]:
             main_green_sec=68,
             branch_green_sec=28,
             pedestrian_green_sec=14,
+            trigger_conditions={"min_main_queue": 9},
             rationale="主干道排队较长时延长主路绿信比。",
         ),
         TimingPlanOption(
@@ -91,9 +116,26 @@ def _plans() -> list[TimingPlanOption]:
             main_green_sec=44,
             branch_green_sec=27,
             pedestrian_green_sec=24,
+            trigger_conditions={"min_pedestrians": 11, "or_obstruction_detected": True},
             rationale="行人流量高或检测到压线/占道时延长过街相位。",
         ),
     ]
+
+
+def _snapshot(**kwargs) -> TrafficFlowSnapshot:
+    defaults = dict(
+        intersection_id="jiangan_sim_t_junction_01",
+        period_label="07:00-08:00",
+        main_queue_len=12,
+        branch_queue_len=4,
+        pedestrian_count=5,
+        timestamp_ms=1000,
+    )
+    defaults.update(kwargs)
+    return TrafficFlowSnapshot(**defaults)
+
+
+# ---------- 契约与匿名红线 ----------
 
 
 def test_service_satisfies_both_contracts():
@@ -118,24 +160,29 @@ def test_track_id_never_carries_identity():
     assert make_anonymous_track_id("T0001") == "T0001"
     assert make_anonymous_track_id("camera-3") == make_anonymous_track_id("camera-3")
     assert make_anonymous_track_id("camera-3").startswith("T")
-    for bad in ("鄂A12345", "110101199001011234"):
-        raised = False
-        try:
+    for bad in ("鄂A12345", "鄂a12345.jpg", "110101199001011234", "id_110101199001011234"):
+        with pytest.raises(AnonymityViolation):
             make_anonymous_track_id(bad)
-        except AnonymityViolation:
-            raised = True
-        assert raised, f"身份样式 track_id 必须被拒绝: {bad}"
-    raised = False
-    try:
+    with pytest.raises(TypeError):
         make_anonymous_track_id(123)
-    except TypeError:
-        raised = True
-    assert raised
 
 
-def test_vision_event_forbids_identity_field():
-    raised = False
-    try:
+def test_underscore_id_card_and_lowercase_plate_rejected():
+    """review Critical：原 \b 边界与大写车牌正则会放行这两种身份模式。"""
+
+    for bad in (
+        "snap_110101199001011234.jpg",
+        "id_110101199001011234",
+        "鄂a12345.jpg",
+        "/data/鄂a12345/snap.jpg",
+    ):
+        assert contains_identity_pattern(bad), f"必须识别身份模式: {bad}"
+        with pytest.raises(AnonymityViolation):
+            mask_snapshot_ref(bad)
+
+
+def test_vision_event_forbids_identity_field_and_path():
+    with pytest.raises(Exception):
         VisionEvent(
             event_type=EventType.NO_HELMET,
             zone_id="lane-main",
@@ -144,12 +191,55 @@ def test_vision_event_forbids_identity_field():
             timestamp_ms=1000,
             face_id="F001",
         )
-    except Exception:
-        raised = True
-    assert raised, "VisionEvent 必须拒绝身份字段"
+    bad = VisionEvent(
+        event_type=EventType.NO_HELMET,
+        zone_id="lane-main",
+        track_id="T0001",
+        confidence=0.9,
+        timestamp_ms=1000,
+        snapshot_ref="/tmp/snap.jpg",
+    )
+    with pytest.raises(AnonymityViolation):
+        assert_anonymous_event(bad)
+    bad2 = bad.model_copy(update={"snapshot_ref": "snap.jpg", "description": "鄂a12345"})
+    with pytest.raises(AnonymityViolation):
+        assert_anonymous_event(bad2)
 
 
-def test_no_helmet_event():
+# ---------- 头盔关联（Required） ----------
+
+
+def test_small_helmet_box_overlap_suppresses_no_helmet():
+    """真实小头盔框：全框 IoU≈0.06，但头盔面积重叠率 100%。"""
+
+    rider = (95, 100, 105, 160)
+    helmet = (96, 100, 104, 108)  # 完全在骑手框内上半部
+    assert bbox_iou(rider, helmet) < 0.3  # 证明旧逻辑会误判
+    assert helmet_covers_rider(helmet, rider) is True
+
+    zone = ZoneConfig("z-helmet", ((0, 0), (200, 0), (200, 200), (0, 200)), "helmet_zone")
+    judger = EventJudger(_scene(zones=(zone,)))
+    state = _state("T0101", "rider", [(100, 150), (100, 140)])
+    events = judger.judge(
+        1000,
+        [(state, Detection("rider", rider, 0.9, "T0101"))],
+        [Detection("helmet", helmet, 0.9)],
+    )
+    assert not any(e.event_type == EventType.NO_HELMET for e in events)
+    assert state.helmet_seen is True  # 回写，漏检后续帧也不再误报
+
+
+def test_ordinary_walking_person_not_flagged_no_helmet():
+    zone = ZoneConfig("z-helmet", ((0, 0), (200, 0), (200, 200), (0, 200)), "helmet_zone")
+    judger = EventJudger(_scene(zones=(zone,)))
+    person = Detection("person", (10, 10, 30, 50), 0.9, "T0102")
+    assert is_no_helmet_subject(person, [person]) is False
+    state = _state("T0102", "person", [(20, 30), (20, 35)])
+    events = judger.judge(1000, [(state, person)], [person])
+    assert not any(e.event_type == EventType.NO_HELMET for e in events)
+
+
+def test_no_helmet_event_for_rider():
     zone = ZoneConfig("z-helmet", ((0, 0), (200, 0), (200, 200), (0, 200)), "helmet_zone")
     judger = EventJudger(_scene(zones=(zone,)))
     state = _state("T0001", "rider", [(100, 150), (100, 140)])
@@ -161,61 +251,157 @@ def test_no_helmet_event():
     assert any(e.event_type == EventType.NO_HELMET for e in events)
 
 
-def test_helmet_detection_suppresses_no_helmet_event():
-    zone = ZoneConfig("z-helmet", ((0, 0), (200, 0), (200, 200), (0, 200)), "helmet_zone")
-    judger = EventJudger(_scene(zones=(zone,)))
-    state = _state("T0101", "rider", [(100, 150), (100, 140)])
-    events = judger.judge(
-        1000,
-        [(state, Detection("rider", (95, 135, 105, 145), 0.9, "T0101"))],
-        [Detection("helmet", (95, 135, 105, 145), 0.9)],
+# ---------- 越线 / 闯红灯（Required） ----------
+
+
+def test_crossing_uses_latest_step_only():
+    """绿灯正常过线后变红灯，不得用历史轨迹误判闯红灯。"""
+
+    stop = ((0, 100), (200, 100))
+    traj = [(100, 150), (100, 120), (100, 90), (100, 88), (100, 86)]
+    # 最新一步 (88,86) 离停止线很远，未跨越
+    assert crossed_line(traj, stop, latest_step_only=True) is False
+    assert crossed_line(traj, stop, latest_step_only=False) is True  # 历史确有跨越
+
+    scene = _scene(lanes=(_lane(stop_line=stop),))
+    state = _state("T0002", "car", traj)
+    pair = [(state, Detection("car", (95, 84, 105, 94), 0.9, "T0002"))]
+    # 不因历史轨迹误报闯红灯（红灯期贴近停止线报压线是合规的）。
+    events = EventJudger(scene).judge(1000, pair, [], LampPhase.RED)
+    assert not any(e.event_type == EventType.RED_LIGHT_RUN for e in events)
+
+
+def test_red_light_run_and_legal_crossing_are_mutually_exclusive():
+    # allowed=(0,-1)：画面向上为正向，向下(y增大)为逆行。
+    # 用横向车道避免越线轨迹同时触发逆行，专注验证闯红灯/越线互斥。
+    scene = _scene(lanes=(_lane(stop_line=((0, 100), (200, 100)), allowed=(1.0, 0.0)),))
+    state = _state("T0003", "car", [(100, 90), (100, 110)])  # 最新一步跨线
+    pair = [(state, Detection("car", (95, 105, 105, 115), 0.9, "T0003"))]
+    red = EventJudger(scene).judge(1000, pair, [], LampPhase.RED)
+    green = EventJudger(scene).judge(1000, pair, [], LampPhase.GREEN)
+    assert [e.event_type for e in red] == [EventType.RED_LIGHT_RUN]
+    assert green == []  # 绿灯跨越信号停止线：合法通行
+
+
+def test_no_cross_line_reports_crossing_regardless_of_lamp():
+    scene = _scene(
+        lanes=(
+            _lane(
+                stop_line=((0, 100), (200, 100)),
+                line_kind=LINE_KIND_NO_CROSS,
+                roi_id="lane-no-cross",
+            ),
+        )
     )
-    assert not any(e.event_type == EventType.NO_HELMET for e in events)
+    state = _state("T0004", "car", [(100, 90), (100, 110)])
+    pair = [(state, Detection("car", (95, 105, 105, 115), 0.9, "T0004"))]
+    events = EventJudger(scene).judge(1000, pair, [], LampPhase.GREEN)
+    assert any(e.event_type == EventType.LINE_CROSSING for e in events)
 
 
-def test_red_light_run_and_regular_crossing_are_mutually_exclusive():
-    scene = _scene(lanes=(_lane(stop_line=((0, 100), (200, 100))),))
-    state = _state("T0002", "car", [(100, 150), (100, 50)])
-    pair = [(state, Detection("car", (95, 45, 105, 55), 0.9, "T0002"))]
+# ---------- 逆行 / 压线 / 占道（Required） ----------
 
-    red_events = EventJudger(scene).judge(1000, pair, [], LampPhase.RED)
-    green_events = EventJudger(scene).judge(1000, pair, [], LampPhase.GREEN)
 
-    assert [e.event_type for e in red_events] == [EventType.RED_LIGHT_RUN]
-    assert [e.event_type for e in green_events] == [EventType.LINE_CROSSING]
+def test_lateral_movement_not_wrong_way():
+    """94.6° 横向移动不应判逆行。"""
+
+    allowed = (0.0, -1.0)  # 画面向上(y减小)为正向
+    lateral = [(50, 100), (60, 99), (70, 98.5)]  # 横向移动
+    assert is_wrong_way(lateral, allowed, min_distance_px=15, min_cos=0.7) is False
+    true_reverse = [(50, 60), (50, 80), (50, 100)]  # 向下(y增大) = 逆行
+    assert is_wrong_way(true_reverse, allowed, min_distance_px=15, min_cos=0.7) is True
+
+    scene = _scene(lanes=(_lane(allowed=allowed),))
+    state = _state("T0005", "car", lateral)
+    events = EventJudger(scene).judge(
+        1000,
+        [(state, Detection("car", (65, 93, 75, 103), 0.9, "T0005"))],
+        [],
+    )
+    assert not any(e.event_type == EventType.WRONG_WAY for e in events)
 
 
 def test_wrong_way_uses_lane_allowed_direction():
     scene = _scene(lanes=(_lane(allowed=(0.0, -1.0)),))
-    state = _state("T0003", "car", [(100, 20), (100, 60), (100, 100), (100, 140)])
+    state = _state("T0006", "car", [(100, 20), (100, 60), (100, 100), (100, 140)])
     events = EventJudger(scene).judge(
         1000,
-        [(state, Detection("car", (95, 135, 105, 145), 0.9, "T0003"))],
+        [(state, Detection("car", (95, 135, 105, 145), 0.9, "T0006"))],
         [],
     )
     assert any(e.event_type == EventType.WRONG_WAY for e in events)
 
 
-def test_illegal_passenger_event():
+def test_line_pressing_only_for_vehicle_red_or_no_cross():
+    scene = _scene(lanes=(_lane(stop_line=((0, 100), (200, 100))),))
+    state = _state("T0007", "car", [(100, 108), (100, 107), (100, 108)])
+    pair = [(state, Detection("car", (95, 102, 105, 112), 0.9, "T0007"))]
+    green = EventJudger(scene).judge(1000, pair, [], LampPhase.GREEN)
+    assert not any(e.event_type == EventType.LINE_PRESSING for e in green)
+    red = EventJudger(scene).judge(1000, pair, [], LampPhase.RED)
+    assert any(e.event_type == EventType.LINE_PRESSING for e in red)
+
+    ped = _state("T0008", "person", [(100, 108), (100, 107), (100, 108)])
+    events = EventJudger(scene).judge(
+        1000,
+        [(ped, Detection("person", (95, 102, 105, 112), 0.9, "T0008"))],
+        [],
+        LampPhase.RED,
+    )
+    assert not any(e.event_type == EventType.LINE_PRESSING for e in events)
+
+
+def test_obstruction_requires_duration_not_frame_count():
+    scene = _scene(lanes=(_lane(),), obstruction_min_ms=1500)
+    cone = Detection("cone", (90, 90, 110, 110), 0.9, "T0009")
+    state = _state("T0009", "cone", [(100, 100), (100, 100)])
+    judger = EventJudger(scene)
+    pair = [(state, cone)]
+    assert judger.judge(1000, pair, [cone]) == []  # 未满 1.5s
+    events = judger.judge(2700, pair, [cone])
+    assert any(e.event_type == EventType.LANE_OBSTRUCTION for e in events)
+
+
+def test_obstruction_zone_wired_into_events():
+    zone = ZoneConfig(
+        "z-obstruction", ((80, 80), (120, 80), (120, 120), (80, 120)), "obstruction_zone"
+    )
+    scene = _scene(zones=(zone,), obstruction_min_ms=0)
+    cone = Detection("cone", (90, 90, 110, 110), 0.9, "T0010")
+    state = _state("T0010", "cone", [(100, 100), (100, 100)])
+    events = EventJudger(scene).judge(1000, [(state, cone)], [cone])
+    assert any(e.event_type == EventType.LANE_OBSTRUCTION for e in events)
+
+
+# ---------- 载人 / 拥堵 / 去重 ----------
+
+
+def test_illegal_passenger_only_two_wheelers_with_confidence():
     scene = _scene(lanes=(_lane(),))
-    vehicle = Detection("electric_bicycle", (10, 10, 100, 100), 0.9, "T0004")
     riders = [
         Detection("person", (20, 20, 40, 40), 0.9),
         Detection("person", (50, 50, 70, 70), 0.9),
     ]
-    state = _state("T0004", "electric_bicycle", [(50, 50), (55, 55)])
-    events = EventJudger(scene).judge(
-        1000, [(state, vehicle)], riders + [vehicle]
+    car = Detection("car", (10, 10, 100, 100), 0.9, "T0011")
+    state = _state("T0011", "car", [(50, 50), (55, 55)])
+    assert not any(
+        e.event_type == EventType.ILLEGAL_PASSENGER
+        for e in EventJudger(scene).judge(1000, [(state, car)], riders + [car])
     )
-    assert any(e.event_type == EventType.ILLEGAL_PASSENGER for e in events)
-
-
-def test_lane_obstruction_event():
-    scene = _scene(lanes=(_lane(),))
-    cone = Detection("cone", (90, 90, 110, 110), 0.9, "T0005")
-    state = _state("T0005", "cone", [(100, 100), (100, 100)])
-    events = EventJudger(scene).judge(1000, [(state, cone)], [cone])
-    assert any(e.event_type == EventType.LANE_OBSTRUCTION for e in events)
+    bike = Detection("electric_bicycle", (10, 10, 100, 100), 0.9, "T0012")
+    state2 = _state("T0012", "electric_bicycle", [(50, 50), (55, 55)])
+    assert any(
+        e.event_type == EventType.ILLEGAL_PASSENGER
+        for e in EventJudger(scene).judge(1000, [(state2, bike)], riders + [bike])
+    )
+    low = [
+        Detection("person", (20, 20, 40, 40), 0.3),
+        Detection("person", (50, 50, 70, 70), 0.3),
+    ]
+    assert not any(
+        e.event_type == EventType.ILLEGAL_PASSENGER
+        for e in EventJudger(scene).judge(1000, [(state2, bike)], low + [bike])
+    )
 
 
 def test_crowd_congestion_event():
@@ -227,21 +413,10 @@ def test_crowd_congestion_event():
     assert all(e.track_id.startswith("T") for e in events)
 
 
-def test_line_pressing_event():
-    scene = _scene(lanes=(_lane(stop_line=((0, 100), (200, 100))),))
-    state = _state("T0006", "car", [(100, 108), (100, 107)])
-    events = EventJudger(scene).judge(
-        1000,
-        [(state, Detection("car", (95, 102, 105, 112), 0.9, "T0006"))],
-        [],
-    )
-    assert any(e.event_type == EventType.LINE_PRESSING for e in events)
-
-
 def test_event_dedup_window():
-    scene = _scene(lanes=(_lane(),))
-    cone = Detection("cone", (90, 90, 110, 110), 0.9, "T0007")
-    state = _state("T0007", "cone", [(100, 100), (100, 100)])
+    scene = _scene(lanes=(_lane(),), obstruction_min_ms=0)
+    cone = Detection("cone", (90, 90, 110, 110), 0.9, "T0013")
+    state = _state("T0013", "cone", [(100, 100), (100, 100)])
     judger = EventJudger(scene, dedup_window_ms=10_000)
     first = judger.judge(1000, [(state, cone)], [cone])
     second = judger.judge(2000, [(state, cone)], [cone])
@@ -249,21 +424,15 @@ def test_event_dedup_window():
     assert second == []
 
 
+# ---------- 配时（Required） ----------
+
+
 def test_timing_recommendation_is_simulation_only():
-    snapshot = TrafficFlowSnapshot(
-        intersection_id="jiangan_sim_t_junction_01",
-        period_label="08:00-09:00",
-        main_queue_len=12,
-        branch_queue_len=4,
-        pedestrian_count=5,
-        timestamp_ms=1000,
-    )
-    rec = PerceptionService(_scene()).recommend_plan(snapshot, _plans())
+    rec = PerceptionService(_scene()).recommend_plan(_snapshot(), _plans())
     assert rec.recommended_plan_id == "PLAN_MAIN_PEAK"
     assert rec.simulation_only is True
     assert "匿名" in rec.rationale
-    raised = False
-    try:
+    with pytest.raises(Exception):
         TimingRecommendation(
             intersection_id="x",
             recommended_plan_id="p",
@@ -271,21 +440,82 @@ def test_timing_recommendation_is_simulation_only():
             rationale="r",
             simulation_only=False,
         )
-    except Exception:
-        raised = True
-    assert raised
+
+
+def test_congestion_priority_over_main_peak():
+    """高峰叠加占道/行人密集时，安全疏导方案优先于纯主干道提速。"""
+
+    snapshot = _snapshot(pedestrian_count=15, obstruction_detected=True)
+    rec = PerceptionService(_scene()).recommend_plan(snapshot, _plans())
+    assert rec.recommended_plan_id == "PLAN_PEDESTRIAN_SAFE"
+
+
+def test_real_timing_template_parses_and_recommends():
+    from orchestrator.config_loader import load_offline_timing_plans
+
+    plans = load_offline_timing_plans(
+        _REPO_ROOT / "configs" / "traffic_timing_plans_template.yaml"
+    )
+    assert len(plans) == 3
+    assert all(p.trigger_conditions is not None for p in plans)
+    snapshot = _snapshot(
+        period_label="20:00-21:00", main_queue_len=3, branch_queue_len=2, pedestrian_count=4
+    )
+    rec = PerceptionService(_scene()).recommend_plan(snapshot, plans)
+    assert rec.recommended_plan_id == "PLAN_OFF_PEAK"
+    assert rec.simulation_only is True
+
+
+# ---------- 配置兼容 / 车流 / 内存 ----------
+
+
+def test_scene_template_nested_format_compatible():
+    scene = load_scene_config(_REPO_ROOT / "configs" / "scene_template.yaml")
+    assert scene.scene_id == "wuhan_jiangan_template"
+    assert scene.dedup_window_sec == 10.0
+    assert scene.camera_topic == "/hal/head_stereo_left_fisheye_camera/rgb"
+
+
+def test_trajectory_bounded_for_soak():
+    state = TrackState("T0020", "car")
+    for i in range(1000):
+        x = i % 100
+        state.push((x, 0, x + 1, 1), 1000 + i)
+    assert len(state.trajectory) <= 64
+
+
+def test_low_confidence_bus_not_tracked():
+    scene = _scene(min_confidence=0.7)
+    service = PerceptionService(
+        scene, detector=MockDetector([Detection("bus", (0, 0, 50, 50), 0.3)])
+    )
+    service.process_frame(Frame(1000))
+    assert service.tracker.tracks == {}
+
+
+def test_continuous_line_pressing_flow_snapshot():
+    """连续压线时 flow 基于当前帧检测统计，不因事件去重被清零。"""
+
+    scene = _scene(lanes=(_lane(stop_line=((0, 100), (200, 100))),))
+    service = PerceptionService(
+        scene,
+        auto_step_on_poll=False,
+        detector=MockDetector([Detection("car", (95, 105, 105, 115), 0.9)]),
+    )
+    service.process_frame(Frame(1000))
+    snapshot = service.get_flow_snapshot("x", "08:00-09:00")
+    assert snapshot.line_pressing_count >= 1
 
 
 def test_flow_snapshot_is_aggregate_only():
-    service = PerceptionService(_scene(lanes=(_lane(),)))
-    detector = MockDetector(
+    service = PerceptionService(_scene(lanes=(_lane(),)), auto_step_on_poll=False)
+    service.detector = MockDetector(
         [
-            Detection("car", (20, 20, 60, 60), 0.9, "T0008"),
-            Detection("person", (100, 100, 110, 110), 0.9, "T0009"),
-            Detection("cone", (150, 150, 160, 160), 0.9, "T0010"),
+            Detection("car", (20, 20, 60, 60), 0.9, "T0021"),
+            Detection("person", (100, 100, 110, 110), 0.9, "T0022"),
+            Detection("cone", (150, 150, 160, 160), 0.9, "T0023"),
         ]
     )
-    service.detector = detector
     service.process_frame(Frame(1000))
     snapshot = service.get_flow_snapshot("jiangan_sim_t_junction_01", "08:00-09:00")
     assert snapshot.main_queue_len == 1
@@ -294,22 +524,105 @@ def test_flow_snapshot_is_aggregate_only():
     assert not hasattr(snapshot, "track_id")
 
 
-def test_pipeline_end_to_end_with_mock_frame_source():
+def test_pipeline_end_to_end_emits_real_events():
+    """修复原空断言假阳性：必须真的产生事件且被 poll_events 取走。"""
+
+    scene = _scene(lanes=(_lane(stop_line=((0, 100), (200, 100))),))
     service = PerceptionService(
-        _scene(lanes=(_lane(stop_line=((0, 100), (200, 100))),)),
-        source=MockFrameSource([Frame(1000), Frame(1000), Frame(2000)]),
-        detector=MockDetector(
-            [
-                Detection("car", (95, 150, 105, 160), 0.9, "T0011"),
-                Detection("helmet", (95, 150, 105, 160), 0.9, "T0011"),
-            ]
-        ),
+        scene,
+        auto_step_on_poll=False,
+        source=MockFrameSource([Frame(1000), Frame(2000), Frame(3000)]),
+        detector=MockDetector([Detection("car", (95, 105, 105, 115), 0.9)]),
         tracker=SimpleTracker(),
+        lamp_provider=lambda: LampPhase.RED,
     )
     emitted = []
     for _ in range(3):
         emitted.extend(service.process_frame())
+    assert len(emitted) > 0, "端到端必须产生真实事件（原测试 emitted == [] 为假阳性）"
     queued = service.poll_events()
     assert queued == emitted
     assert service.poll_events() == []
     assert all(e.track_id.startswith("T") for e in queued)
+
+
+# ---------- rclpy 桩件与编排层集成 ----------
+
+
+def test_ros2_frame_source_with_fake_rclpy(monkeypatch):
+    """验证 rclpy.spin_once 模块级调用、init 判 ok、帧消费与断流降级。"""
+
+    rclpy, ctx = build_fake_rclpy()
+    sensor_msgs = build_fake_sensor_msgs()
+    monkeypatch.setitem(sys.modules, "rclpy", rclpy)
+    monkeypatch.setitem(sys.modules, "rclpy.qos", rclpy.qos)
+    monkeypatch.setitem(sys.modules, "sensor_msgs", sensor_msgs)
+    monkeypatch.setitem(sys.modules, "sensor_msgs.msg", sensor_msgs.msg)
+
+    source = ROS2TopicFrameSource(stream_timeout_sec=0.05)
+    source2 = ROS2TopicFrameSource()  # 两个源共享同一进程上下文
+    # _ensure_node 延迟到首次 next_frame/health_check；先触发以验证 init 判 ok。
+    source.health_check()
+    assert ctx.initialized is True
+    source2.health_check()  # 同进程已初始化，不应重复 init 抛错
+    assert ctx.initialized is True
+
+    ctx.pending.append(
+        type(
+            "Msg",
+            (),
+            {
+                "header": type(
+                    "H", (), {"stamp": type("S", (), {"sec": 1, "nanosec": 0})()}
+                )()
+            },
+        )()
+    )
+    frame = source.next_frame()
+    assert frame is not None
+    assert source.next_frame() is None  # 消费后清空，不重复返回旧帧
+    assert ctx.spin_calls >= 2
+    assert source.health_check() is True
+
+    time.sleep(0.08)
+    assert source.health_check() is False  # 断流降级
+
+    source.close()
+    assert ctx.nodes[0].destroyed is True
+    assert ctx.initialized is False  # 自己创建的上下文被 shutdown
+
+
+def test_orchestrator_integration_with_real_perception_service():
+    """PerceptionService 注入编排器，验证契约装配成功。"""
+
+    from orchestrator.runtime import build_orchestrator_from_files
+    from tests.fakes.in_memory_ports import (
+        FakeAuditLogPort,
+        FakeAudioPort,
+        FakeHallKnowledgePort,
+        FakeMotionPort,
+        FakeNavPort,
+        FakeQueueCallPort,
+        FakeSafetyPort,
+        FakeSignalSourcePort,
+    )
+
+    service = PerceptionService(_scene(), auto_step_on_poll=False)
+    orch = build_orchestrator_from_files(
+        _REPO_ROOT / "configs" / "scene_template.yaml",
+        _REPO_ROOT / "configs" / "approved_actions.yaml",
+        _REPO_ROOT / "configs" / "traffic_timing_plans_template.yaml",
+        motion_port=FakeMotionPort(),
+        audio_port=FakeAudioPort(),
+        nav_port=FakeNavPort(),
+        safety_port=FakeSafetyPort(),
+        signal_port=FakeSignalSourcePort(),
+        audit_port=FakeAuditLogPort(),
+        hall_kb_port=FakeHallKnowledgePort(),
+        queue_port=FakeQueueCallPort(),
+        perception_port=service,
+        timing_advisor_port=service,
+    )
+    assert orch is not None
+    report = orch.run_self_check(now_ms=1000, operator_id="tester")
+    assert report.passed is True

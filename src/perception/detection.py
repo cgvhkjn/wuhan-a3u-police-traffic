@@ -48,6 +48,8 @@ IDENTITY_LABELS = frozenset(
 VEHICLE_LABELS = frozenset(
     {"motorcycle", "electric_bicycle", "bicycle", "car", "bus", "truck"}
 )
+# 二轮车：违规载人与骑手关联仅对这些类别，排除 car/bus/truck。
+TWO_WHEELER_LABELS = frozenset({"motorcycle", "electric_bicycle", "bicycle"})
 RIDER_LABELS = frozenset({"rider", "person"})
 OBSTACLE_LABELS = frozenset({"cone", "obstacle"})
 

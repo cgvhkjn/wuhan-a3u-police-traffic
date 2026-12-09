@@ -5,9 +5,9 @@
 
 from __future__ import annotations
 
-from contracts.models import EventType, TrafficFlowSnapshot, VisionEvent
+from contracts.models import TrafficFlowSnapshot, VisionEvent
 
-from .calibration import SceneConfig, point_in_polygon
+from .calibration import SceneConfig, distance_point_to_segment, point_in_polygon
 from .detection import OBSTACLE_LABELS, VEHICLE_LABELS
 from .types import Detection, bbox_center
 
@@ -30,8 +30,18 @@ class FlowAggregator:
         events: list[VisionEvent],
         now_ms: int,
     ) -> None:
+        """基于当前帧检测统计瞬时压线与占道，脱离去重告警流。
+
+        pipeline 调用前已按 min_confidence 过滤，这里不重复过滤也不放大低置信度。
+        """
+
         main, branch, pedestrians = 0, 0, 0
         obstruction = False
+        line_pressing = 0
+
+        obstacle_zones = self.scene.zones_of_kind("no_parking_zone") + self.scene.zones_of_kind(
+            "obstruction_zone"
+        )
 
         for det in detections:
             center = bbox_center(det.bbox)
@@ -47,22 +57,28 @@ class FlowAggregator:
                         main += 1
                     else:
                         branch += 1
+                # 瞬时压线：车辆中心贴近任一条 stop_line（不看去重事件）。
+                if any(
+                    lane.stop_line
+                    and distance_point_to_segment(center, lane.stop_line)
+                    <= self.scene.line_press_tolerance_px
+                    for lane in self.scene.lanes
+                ):
+                    line_pressing += 1
             if det.label in OBSTACLE_LABELS:
                 if any(
-                    point_in_polygon(center, zone.polygon)
-                    for zone in self.scene.zones_of_kind("no_parking_zone")
+                    point_in_polygon(center, zone.polygon) for zone in obstacle_zones
                 ) or any(point_in_polygon(center, lane.polygon) for lane in self.scene.lanes):
                     obstruction = True
 
         self.main_queue_len = main
         self.branch_queue_len = branch
         self.pedestrian_count = pedestrians
+        # 占道标志：当前帧障碍命中，或事件流里有 LANE_OBSTRUCTION。
         self.obstruction_detected = obstruction or any(
-            e.event_type == EventType.LANE_OBSTRUCTION for e in events
+            e.event_type.value == "LANE_OBSTRUCTION" for e in events
         )
-        self.line_pressing_count = sum(
-            1 for e in events if e.event_type == EventType.LINE_PRESSING
-        )
+        self.line_pressing_count = line_pressing
         self.last_update_ms = now_ms
 
     def snapshot(self, intersection_id: str, period_label: str) -> TrafficFlowSnapshot:
