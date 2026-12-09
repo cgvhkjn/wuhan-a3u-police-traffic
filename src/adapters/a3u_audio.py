@@ -6,12 +6,13 @@
 3. 服务端会在请求 trace_id 后追加随机后缀，必须返回服务端实际 trace_id 供追踪与打断；
 4. TTSService/StopTTSTraceId 出参 state 固定为 CommonState_UNKNOWN，HTTP 200 即判定成功；
 5. HalAudioService/PlayFile 声道字段名为 `channles`，出参成功字段为 `is_success`；
-6. GetAudioStatus 内置 < 1 Hz 频控门控（默认 >= 1.25 s），未到间隔返回缓存值。
+6. GetAudioStatus 与 health_check 均内置 < 1 Hz 频控门控（默认 >= 1.25 s），直接校验 59301 端口且不穿透裸 TCP。
 """
 
 from __future__ import annotations
 
 import logging
+import threading
 from typing import Any, Callable
 
 from contracts.models import AimDKEndpointsConfig, PollingGuardConfig, TTSStatus
@@ -21,6 +22,13 @@ logger = logging.getLogger(__name__)
 
 MAX_TTS_UTF8_BYTES = 1024
 DEFAULT_PRIORITY_LEVEL = "INTERACTION_L6"
+_HEALTH_PROBE_TRACE_ID = "__wuhan_a3u_health_probe__"
+
+
+def _as_clean_str(value: Any) -> str:
+    if value is None:
+        return ""
+    return str(value).strip()
 
 
 class A3UAudioAdapter:
@@ -57,8 +65,10 @@ class A3UAudioAdapter:
             self._guard.audio_poll_interval_sec,
             monotonic_fn=monotonic_fn,
         )
+        self._lock = threading.Lock()
         self._last_status_trace_id: str = ""
         self._last_status: TTSStatus = TTSStatus.UNKNOWN
+        self._audio_healthy: bool | None = None
 
     def play_tts(
         self,
@@ -112,24 +122,29 @@ class A3UAudioAdapter:
             return TTSStatus.NOT_IN_QUE
 
         if not self._status_gate.try_acquire():
-            if normalized_trace == self._last_status_trace_id:
-                return self._last_status
+            with self._lock:
+                if normalized_trace == self._last_status_trace_id:
+                    return self._last_status
             return TTSStatus.UNKNOWN
 
         resp = self._client.post_json(self._get_status_url, {"trace_id": normalized_trace})
         if not resp.ok:
+            with self._lock:
+                self._audio_healthy = False
             return TTSStatus.ERROR
 
         raw_status = ""
         nested = resp.data.get("tts_status")
         if isinstance(nested, dict):
-            raw_status = str(nested.get("tts_status", ""))
+            raw_status = _as_clean_str(nested.get("tts_status"))
         elif isinstance(nested, str):
-            raw_status = nested
+            raw_status = nested.strip()
 
         parsed = self._parse_tts_status(raw_status)
-        self._last_status_trace_id = normalized_trace
-        self._last_status = parsed
+        with self._lock:
+            self._audio_healthy = True
+            self._last_status_trace_id = normalized_trace
+            self._last_status = parsed
         return parsed
 
     def stop_tts(self, trace_id: str) -> bool:
@@ -139,9 +154,10 @@ class A3UAudioAdapter:
             return True
 
         resp = self._client.post_json(self._stop_tts_url, {"trace_id": normalized_trace})
-        if resp.ok and resp.status_code == 200:
-            if normalized_trace == self._last_status_trace_id:
-                self._last_status = TTSStatus.STOP
+        if resp.status_code == 200:
+            with self._lock:
+                if normalized_trace == self._last_status_trace_id:
+                    self._last_status = TTSStatus.STOP
             return True
         return False
 
@@ -193,16 +209,19 @@ class A3UAudioAdapter:
         if not resp.ok:
             return None
         configs = resp.data.get("configs")
-        if isinstance(configs, dict) and "value" in configs:
+        if isinstance(configs, dict) and configs.get("value") is not None:
+            raw_val = configs["value"]
+            if isinstance(raw_val, bool):
+                return None
             try:
-                return int(str(configs["value"]))
+                return int(str(raw_val).strip())
             except ValueError:
                 return None
         return None
 
     def set_system_volume(self, volume: int) -> bool:
         """设置系统音量（范围 0-100）。"""
-        if not (0 <= int(volume) <= 100):
+        if isinstance(volume, bool) or not (0 <= int(volume) <= 100):
             return False
         payload: dict[str, Any] = {
             "operation": "ConfigControlOperation_SetConfig",
@@ -215,13 +234,16 @@ class A3UAudioAdapter:
         return state in (None, "CommonState_SUCCESS")
 
     def health_check(self) -> bool:
-        """无副作用探测 HDU 音频链路（优先只读音量配置，不打断正在播放的语音）。"""
-        if self.get_system_volume() is not None:
-            return True
-        return self._client.check_tcp_reachable(
-            self._endpoints.hdu_ip,
-            self._endpoints.tts_rpc_port,
-        )
+        """无副作用校验 HDU 59301 播报端口可用性（受 < 1 Hz 门控保护，不穿透裸 TCP）。"""
+        if not self._status_gate.try_acquire():
+            with self._lock:
+                return self._audio_healthy is True
+
+        resp = self._client.post_json(self._get_status_url, {"trace_id": _HEALTH_PROBE_TRACE_ID})
+        ok = resp.ok and isinstance(resp.data.get("tts_status"), (dict, str))
+        with self._lock:
+            self._audio_healthy = ok
+        return ok
 
     def _parse_tts_submit_response(
         self,
@@ -230,13 +252,17 @@ class A3UAudioAdapter:
         fallback_trace_id: str,
     ) -> tuple[bool, str]:
         if not http_ok:
+            with self._lock:
+                self._audio_healthy = False
             return False, fallback_trace_id
         # 优先读取官方拼写 `is_sucess`，并兼容未来可能修正的 `is_success`
         accepted = bool(data.get("is_sucess", data.get("is_success", False)))
-        server_trace = str(data.get("trace_id") or "").strip() or fallback_trace_id
-        if accepted:
-            self._last_status_trace_id = server_trace
-            self._last_status = TTSStatus.IN_QUE
+        server_trace = _as_clean_str(data.get("trace_id")) or fallback_trace_id
+        with self._lock:
+            self._audio_healthy = True
+            if accepted:
+                self._last_status_trace_id = server_trace
+                self._last_status = TTSStatus.IN_QUE
         return accepted, server_trace
 
     @staticmethod

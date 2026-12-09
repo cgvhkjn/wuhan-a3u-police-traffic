@@ -3,7 +3,7 @@
 严格对齐 AimDK V3.3 官方开发指导手册 7.10.2 节与 7.1 节：
 - 动作播放/暂停/复位均通过 MDU:56444 MotionCommandService/SendMotionCommand；
 - play_motion 发送后立即返回，不阻塞等待动作执行结束，以保障动作/语音同步 P95 <= 500 ms；
-- 可通过 MDU:56322 MotionControlActionService/GetAction 校验运控是否处于 MOTION 模式。
+- 通过 MDU:56322 MotionControlActionService/GetAction 校验运控状态，并在真实网络下同步校验 56444 端口。
 """
 
 from __future__ import annotations
@@ -123,14 +123,19 @@ class A3UMotionAdapter:
         info = resp.data.get("info")
         if isinstance(info, dict):
             action = info.get("current_action")
-            return str(action) if action is not None else ""
+            return action.strip() if isinstance(action, str) else ""
         return ""
 
     def health_check(self) -> bool:
-        """检查 MDU 运控动作服务连通性（可选严格要求处于 MOTION 模式）。"""
+        """检查 MDU 运控与动作服务（56322 + 56444）连通性，单测 stub 下不穿透裸 TCP。"""
         current_action = self.get_motion_control_action()
         if not current_action:
             return False
-        if self._require_motion_mode:
-            return current_action == MOTION_ACTION_NAME
+        if self._require_motion_mode and current_action != MOTION_ACTION_NAME:
+            return False
+        if not self._client.uses_custom_transport:
+            return self._client.check_tcp_reachable(
+                self._endpoints.mdu_ip,
+                self._endpoints.motion_rpc_port,
+            )
         return True

@@ -5,7 +5,7 @@
 - HDS 告警列表：MDU:50587 HDSService/GetAlertList，严格受 <= 0.2 Hz（>= 5.0 s）门控保护；
 - 显式识别 `alert_code == "A2000003"`（急停拍下，官方等级为 AlertLevel_H5_STATUS）与 `AlertLevel_H1_FATAL`；
 - 支持 ROS 2 `/hal_state/emergency/pb_3Aaimdk_2Eprotocol_2EEmergencyStateChannel` 实时状态注入；
-  在无 ROS 2 环境下自动基于软急停锁存状态与 HDS 活跃 `A2000003` 告警做安全降级推断。
+  对 ROS 载荷做严格布尔校验与 TTL 过期检查，过期后平滑交由 HDS 校验（HDS 离线时仍由 fail-closed 兜底）。
 """
 
 from __future__ import annotations
@@ -28,6 +28,13 @@ logger = logging.getLogger(__name__)
 
 COMMON_STATE_SUCCESS = "CommonState_SUCCESS"
 ALERT_STATE_ACTIVE = "AlertState_ACTIVE"
+ALERT_STATE_CLEARED = "AlertState_CLEARED"
+ALERT_STATE_UNDEFINED = "AlertState_UNDEFINED"
+_VALID_ALERT_STATES = (
+    ALERT_STATE_ACTIVE,
+    ALERT_STATE_CLEARED,
+    ALERT_STATE_UNDEFINED,
+)
 ESTOP_ALERT_CODE = "A2000003"
 REASON_SAFETY_MONITOR_UNAVAILABLE = "Reason_SAFETY_MONITOR_UNAVAILABLE"
 ROS_EMERGENCY_TOPIC = "/hal_state/emergency/pb_3Aaimdk_2Eprotocol_2EEmergencyStateChannel"
@@ -36,6 +43,13 @@ _REQUIRED_ROS_BOOL_FIELDS = (
     "wireless_emergency_stop",
     "software_emergency_stop",
 )
+
+
+def _as_clean_str(value: Any) -> str:
+    """安全将非 None 值转为去空白字符串，避免 JSON null 变成字面量 'None'。"""
+    if value is None:
+        return ""
+    return str(value).strip()
 
 
 class A3USafetyAdapter:
@@ -137,10 +151,11 @@ class A3USafetyAdapter:
         for field_name in _REQUIRED_ROS_BOOL_FIELDS:
             if not isinstance(data[field_name], bool):
                 raise ValueError(
-                    f"ROS 2 急停字段 {field_name} 必须为 bool，实际为 {type(data[field_name]).__name__}"
+                    f"ROS 2 急停字段 {field_name} 必须为 bool，"
+                    f"实际为 {type(data[field_name]).__name__}"
                 )
 
-        reason = str(data.get("reason", "")).strip() or "Reason_UNDEFINED"
+        reason = _as_clean_str(data.get("reason")) or "Reason_UNDEFINED"
         state = EmergencyState(
             reason=reason,
             wired_emergency_stop=data["wired_emergency_stop"],
@@ -153,41 +168,23 @@ class A3USafetyAdapter:
     def get_emergency_state(self) -> EmergencyState:
         """获取当前综合急停状态（遵循 fail-closed 故障导向安全原则）。
 
-        优先使用未过期的 ROS 2 实时状态（并始终保留本地软件急停锁存）；
-        若未接入 ROS 2 或 ROS 2 状态已超过有效期，则自动回退到受 <= 0.2 Hz 门控保护的 HDS 校验；
-        当过期的 ROS 2 状态本身已处于急停，或回退后 HDS 监测通道不可用时，保持急停保护绝不误判为安全。
+        优先使用未过期的 ROS 2 状态。没有新鲜状态时查询 HDS，
+        查询完成后再次检查 ROS 2 急停和软件急停锁存。
         """
-        now = self._monotonic()
         with self._lock:
-            ros_state = self._ros_emergency_state
-            ros_ts = self._ros_state_updated_at
-            sw_latched = self._software_estop_latched
+            ros_state = self._fresh_ros_state_locked()
+            if ros_state is not None:
+                return ros_state
 
-        ros_fresh = (
-            ros_state is not None
-            and ros_ts is not None
-            and 0.0 <= (now - ros_ts) <= self._ros_state_ttl_sec
-        )
-        if ros_fresh and ros_state is not None:
-            if sw_latched and not ros_state.software_emergency_stop:
-                return ros_state.model_copy(
-                    update={
-                        "software_emergency_stop": True,
-                        "reason": ros_state.reason
-                        if ros_state.reason != "Reason_UNDEFINED"
-                        else "Reason_SOFTWARE_ESTOP",
-                    }
-                )
-            return ros_state
-
-        # ROS 2 未接入或已过期：若过期前已记录急停态则保守保持急停，否则回退 HDS 通道校验
-        if ros_state is not None and ros_state.is_triggered:
-            return ros_state
-
-        alerts = self.get_active_alerts()
-        has_estop_alert = any(a.alert_code == ESTOP_ALERT_CODE for a in alerts)
+        self.get_active_alerts()
         with self._lock:
+            # HDS 请求期间可能收到 ROS 急停。正常 ROS 帧不覆盖本次 HDS 告警或失联。
+            ros_state = self._fresh_ros_state_locked()
+            if ros_state is not None and ros_state.is_triggered:
+                return ros_state
+            has_estop_alert = any(a.alert_code == ESTOP_ALERT_CODE for a in self._cached_alerts)
             hds_ok = self._hds_available
+            sw_latched = self._software_estop_latched
 
         if self._fail_closed_on_hds_error and hds_ok is not True:
             return EmergencyState(
@@ -205,6 +202,25 @@ class A3USafetyAdapter:
                 software_emergency_stop=sw_latched,
             )
         return EmergencyState()
+
+    def _fresh_ros_state_locked(self) -> EmergencyState | None:
+        """读取未过期的 ROS 状态并合并软件急停锁存。调用方需持有 _lock。"""
+        state = self._ros_emergency_state
+        updated_at = self._ros_state_updated_at
+        if state is None or updated_at is None:
+            return None
+        if not 0.0 <= self._monotonic() - updated_at <= self._ros_state_ttl_sec:
+            return None
+        if self._software_estop_latched and not state.software_emergency_stop:
+            return state.model_copy(
+                update={
+                    "software_emergency_stop": True,
+                    "reason": state.reason
+                    if state.reason != "Reason_UNDEFINED"
+                    else "Reason_SOFTWARE_ESTOP",
+                }
+            )
+        return state
 
     def get_active_alerts(self) -> list[HDSAlert]:
         """获取 MDU 当前活跃告警列表（严格受 <= 0.2 Hz 频控保护）。"""
@@ -226,7 +242,7 @@ class A3USafetyAdapter:
         return list(parsed)
 
     def health_check(self) -> bool:
-        """检查 HDS 服务是否可达（不突破 0.2 Hz 限流，间隔内直接检测 TCP 端口）。"""
+        """检查 HDS 服务是否健康（冷却期内直接复用 _hds_available，严禁回退裸 TCP 探测）。"""
         if self._hds_gate.try_acquire():
             resp = self._client.post_json(self._hds_url, {})
             parsed = self._parse_hds_alerts_strict(resp.data) if resp.ok else None
@@ -238,14 +254,13 @@ class A3USafetyAdapter:
             with self._lock:
                 self._hds_available = False
             return False
-        return self._client.check_tcp_reachable(
-            self._endpoints.mdu_ip,
-            self._endpoints.hds_rpc_port,
-        )
+
+        with self._lock:
+            return self._hds_available is True
 
     @classmethod
     def _parse_hds_alerts_strict(cls, payload: dict[str, Any]) -> list[HDSAlert] | None:
-        """严格校验并解析 AimDK HDSService/GetAlertList 响应，结构缺失返回 None。"""
+        """校验整批告警。任一条目格式不合法时返回 None，调用方保留上次告警。"""
         data = payload.get("data")
         if not isinstance(data, dict):
             return None
@@ -256,22 +271,29 @@ class A3USafetyAdapter:
         active: list[HDSAlert] = []
         for item in raw_alerts:
             if not isinstance(item, dict):
-                continue
-            state = str(item.get("state", ""))
+                return None
+            state = item.get("state")
+            if state not in _VALID_ALERT_STATES:
+                return None
+            alert_code = item.get("alert_code")
+            if not isinstance(alert_code, str) or not alert_code.strip():
+                return None
+            try:
+                level = AlertLevel(item.get("level"))
+            except ValueError:
+                return None
             if state != ALERT_STATE_ACTIVE:
                 continue
 
-            alert_id = str(item.get("id", "")).strip() or str(
-                item.get("appeared_timestamp", "")
+            alert_id = _as_clean_str(item.get("id")) or _as_clean_str(
+                item.get("appeared_timestamp")
             )
-            alert_code = str(item.get("alert_code", "")).strip()
-            level = cls._parse_alert_level(str(item.get("level", "")))
             description = cls._extract_description(item)
 
             active.append(
                 HDSAlert(
                     alert_id=alert_id or "unknown",
-                    alert_code=alert_code,
+                    alert_code=alert_code.strip(),
                     level=level,
                     state=state,
                     description=description,
@@ -280,21 +302,14 @@ class A3USafetyAdapter:
         return active
 
     @staticmethod
-    def _parse_alert_level(raw: str) -> AlertLevel:
-        for member in AlertLevel:
-            if member.value == raw:
-                return member
-        return AlertLevel.UNDEFINED
-
-    @staticmethod
     def _extract_description(item: dict[str, Any]) -> str:
         """优先提取中文告警文案，无中文文案时回退到英文 description。"""
         alert_text = item.get("alert_text")
         if isinstance(alert_text, dict):
-            zh = str(alert_text.get("zh_CN", "")).strip()
+            zh = _as_clean_str(alert_text.get("zh_CN"))
             if zh:
                 return zh
-        return str(item.get("description", "")).strip()
+        return _as_clean_str(item.get("description"))
 
 
 class Ros2EmergencySubscriber:

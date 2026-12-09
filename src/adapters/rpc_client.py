@@ -2,13 +2,14 @@
 
 设计要点：
 1. 默认仅依赖 Python 标准库（urllib.request），确保在未安装 httpx 的最小 CI 环境中 100% 可用；
-2. 禁用系统 HTTP 代理直连机器人内网（10.42.10.x），规避工控机系统代理导致的连接超时；
+2. 禁用系统 HTTP 代理与一切 3xx 自动重定向，直连机器人内网（10.42.10.x）并防范 SSRF 绕过；
 3. 支持通过 transport 回调或可选外部客户端注入，方便离线单元测试与长连接复用；
-4. 所有方法均为同步调用，并严格控制超时时间，避免拖累动作/语音同步 P95 时延。
+4. 限制响应体最大字节数、捕获 http.client 异常，并将非 JSON 对象的 2xx 响应严格判为 ok=False。
 """
 
 from __future__ import annotations
 
+import http.client
 import json
 import logging
 import socket
@@ -20,6 +21,23 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_MAX_RESPONSE_BYTES = 1024 * 1024  # 1 MiB
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """显式禁止所有 HTTP 3xx 自动重定向，防止局域网测试地址跳转到公网服务。"""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> None:
+        return None
 
 
 @dataclass(frozen=True)
@@ -75,6 +93,7 @@ class AimDKRpcClient:
         timeout_sec: float = 1.5,
         transport: RpcTransport | None = None,
         httpx_client: Any | None = None,
+        max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
     ) -> None:
         """初始化同步 RPC 客户端。
 
@@ -82,18 +101,30 @@ class AimDKRpcClient:
             timeout_sec: 默认单次请求超时时间（秒），建议保持在 1.0~2.0s 以保障同步时延。
             transport: 可选自定义传输函数，便于单元测试零网络依赖注入。
             httpx_client: 可选的外部 httpx.Client 实例（不强制要求环境安装 httpx）。
+            max_response_bytes: 单次 HTTP 响应体读取字节上限（默认 1 MiB）。
         """
         if timeout_sec <= 0:
             raise ValueError("timeout_sec 必须大于 0")
+        if max_response_bytes <= 0:
+            raise ValueError("max_response_bytes 必须大于 0")
         self._timeout_sec = float(timeout_sec)
         self._transport = transport
         self._httpx_client = httpx_client
-        # 显式禁用系统代理，防止机载局域网 10.42.10.x 请求被本机代理劫持
-        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        self._max_response_bytes = int(max_response_bytes)
+        # 显式禁用系统代理与 3xx 自动重定向
+        self._opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            _NoRedirectHandler(),
+        )
 
     @property
     def timeout_sec(self) -> float:
         return self._timeout_sec
+
+    @property
+    def uses_custom_transport(self) -> bool:
+        """当前客户端是否注入了自定义传输层（单测桩等）。"""
+        return self._transport is not None
 
     def post_json(
         self,
@@ -158,12 +189,29 @@ class AimDKRpcClient:
             kwargs: dict[str, Any] = {
                 "headers": {"Content-Type": "application/json"},
                 "timeout": timeout,
+                "follow_redirects": False,
             }
             if payload is not None:
                 kwargs["json"] = payload
             resp = self._httpx_client.request(method, url, **kwargs)
             status_code = int(resp.status_code)
-            raw_text = resp.text or ""
+            raw_bytes = getattr(resp, "content", None)
+            if isinstance(raw_bytes, (bytes, bytearray)):
+                if len(raw_bytes) > self._max_response_bytes:
+                    return RpcResponse(
+                        ok=False,
+                        status_code=status_code,
+                        error=f"响应体超过 {self._max_response_bytes} 字节上限",
+                    )
+                raw_text = bytes(raw_bytes).decode("utf-8", errors="replace")
+            else:
+                raw_text = str(getattr(resp, "text", "") or "")
+                if len(raw_text.encode("utf-8")) > self._max_response_bytes:
+                    return RpcResponse(
+                        ok=False,
+                        status_code=status_code,
+                        error=f"响应体超过 {self._max_response_bytes} 字节上限",
+                    )
             return self._parse_http_result(status_code, raw_text, url)
         except Exception as exc:  # noqa: BLE001
             logger.warning("httpx RPC 请求失败 (%s %s): %s", method, url, exc)
@@ -178,20 +226,37 @@ class AimDKRpcClient:
     ) -> RpcResponse:
         body: bytes | None = None
         headers = {"Accept": "application/json"}
-        if payload is not None:
-            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-            headers["Content-Type"] = "application/json"
+        try:
+            if payload is not None:
+                body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                headers["Content-Type"] = "application/json"
+            req = urllib.request.Request(url=url, data=body, headers=headers, method=method)
+        except (ValueError, TypeError) as exc:
+            logger.warning("构造 HTTP RPC 请求失败 (%s %s): %s", method, url, exc)
+            return RpcResponse(ok=False, status_code=0, error=str(exc))
 
-        req = urllib.request.Request(url=url, data=body, headers=headers, method=method)
         try:
             with self._opener.open(req, timeout=timeout) as resp:
                 status_code = int(getattr(resp, "status", 200))
-                raw_text = resp.read().decode("utf-8", errors="replace")
+                expected_bytes = getattr(resp, "length", None)
+                raw_bytes = resp.read(self._max_response_bytes + 1)
+                if len(raw_bytes) > self._max_response_bytes:
+                    logger.warning("HTTP RPC 响应体超限 (%s %s)", method, url)
+                    return RpcResponse(
+                        ok=False,
+                        status_code=status_code,
+                        error=f"响应体超过 {self._max_response_bytes} 字节上限",
+                    )
+                # 有界 read() 在服务端提前断开时可能只返回部分数据。
+                if expected_bytes is not None and len(raw_bytes) < expected_bytes:
+                    raise http.client.IncompleteRead(raw_bytes, expected_bytes - len(raw_bytes))
+                raw_text = raw_bytes.decode("utf-8", errors="replace")
                 return self._parse_http_result(status_code, raw_text, url)
         except urllib.error.HTTPError as exc:
             raw_text = ""
             try:
-                raw_text = exc.read().decode("utf-8", errors="replace")
+                raw_bytes = exc.read(self._max_response_bytes)
+                raw_text = raw_bytes.decode("utf-8", errors="replace")
             except Exception:  # noqa: BLE001
                 pass
             logger.warning("HTTP RPC 返回非 2xx (%s %s -> %s)", method, url, exc.code)
@@ -199,26 +264,33 @@ class AimDKRpcClient:
             return RpcResponse(
                 ok=False,
                 status_code=int(exc.code),
-                data=parsed,
+                data=parsed or {},
                 error=f"HTTP {exc.code}: {exc.reason}",
             )
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            logger.warning("HTTP RPC 网络异常 (%s %s): %s", method, url, exc)
+        except (
+            urllib.error.URLError,
+            http.client.HTTPException,
+            TimeoutError,
+            OSError,
+            ValueError,
+        ) as exc:
+            logger.warning("HTTP RPC 网络/协议异常 (%s %s): %s", method, url, exc)
             return RpcResponse(ok=False, status_code=0, error=str(exc))
 
     def _parse_http_result(self, status_code: int, raw_text: str, url: str) -> RpcResponse:
         is_2xx = 200 <= status_code < 300
-        if not raw_text.strip():
+        stripped = raw_text.strip()
+        if not stripped:
             return RpcResponse(ok=is_2xx, status_code=status_code, data={})
 
-        parsed = self._safe_json_loads(raw_text)
-        if not parsed and raw_text.strip() not in ("{}", "null"):
-            logger.warning("HTTP RPC 响应非有效 JSON 对象 (%s): %s", url, raw_text[:160])
+        parsed = self._safe_json_loads(stripped)
+        if parsed is None:
+            logger.warning("HTTP RPC 响应非有效 JSON 对象 (%s): %s", url, stripped[:160])
             return RpcResponse(
-                ok=is_2xx,
+                ok=False,
                 status_code=status_code,
                 data={},
-                error="" if is_2xx else f"非 JSON 响应 (HTTP {status_code})",
+                error=f"非 JSON 对象响应 (HTTP {status_code})",
             )
         return RpcResponse(
             ok=is_2xx,
@@ -228,11 +300,11 @@ class AimDKRpcClient:
         )
 
     @staticmethod
-    def _safe_json_loads(raw_text: str) -> dict[str, Any]:
+    def _safe_json_loads(raw_text: str) -> dict[str, Any] | None:
         if not raw_text.strip():
             return {}
         try:
             value = json.loads(raw_text)
         except json.JSONDecodeError:
-            return {}
-        return value if isinstance(value, dict) else {}
+            return None
+        return value if isinstance(value, dict) else None

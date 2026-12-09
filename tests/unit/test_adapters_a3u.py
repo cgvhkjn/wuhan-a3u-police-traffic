@@ -5,8 +5,11 @@
 
 from __future__ import annotations
 
+import http.client
 import json
+import sys
 import threading
+import types
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -21,6 +24,7 @@ from adapters import (
     AimDKRpcClient,
     HttpTestSignalSourceAdapter,
     MockSignalSourceAdapter,
+    Ros2EmergencySubscriber,
     RpcResponse,
     SimAudioAdapter,
     SimMotionAdapter,
@@ -273,6 +277,12 @@ def test_a3u_nav_adapter_task_id_conversion_and_rate_limit():
                 status_code=200,
                 data={"task_id": "9820900024371944167", "state": "CommonState_SUCCESS"},
             )
+        if url.endswith("/rpc/aimdk.protocol.TTSService/GetAudioStatus"):
+            return RpcResponse(
+                ok=True,
+                status_code=200,
+                data={"tts_status": {"tts_status": "TTSStatusType_NOTInQue"}},
+            )
         if url.endswith("/rpc/aimdk.protocol.PncService/ActionGetState"):
             state_calls += 1
             assert isinstance(payload["task_id"], int)
@@ -508,6 +518,12 @@ def test_hardware_adapters_end_to_end_with_mission_orchestrator():
                 status_code=200,
                 data={"configs": {"key": "SystemVolume", "value": "70"}},
             )
+        if url.endswith("/rpc/aimdk.protocol.TTSService/GetAudioStatus"):
+            return RpcResponse(
+                ok=True,
+                status_code=200,
+                data={"tts_status": {"tts_status": "TTSStatusType_NOTInQue"}},
+            )
         if url.endswith("/rpc/aimdk.protocol.TTSService/PlayMediaFile"):
             return RpcResponse(
                 ok=True,
@@ -518,6 +534,12 @@ def test_hardware_adapters_end_to_end_with_mission_orchestrator():
             return RpcResponse(ok=True, status_code=200, data={"state": "CommonState_UNKNOWN"})
         if url.endswith("/rpc/aimdk.protocol.HalAudioService/StopPlay"):
             return RpcResponse(ok=True, status_code=200, data={"is_success": True})
+        if url.endswith("/rpc/aimdk.protocol.TTSService/GetAudioStatus"):
+            return RpcResponse(
+                ok=True,
+                status_code=200,
+                data={"tts_status": {"tts_status": "TTSStatusType_NOTInQue"}},
+            )
         if url.endswith("/rpc/aimdk.protocol.PncService/ActionGetState"):
             return RpcResponse(
                 ok=True,
@@ -675,6 +697,12 @@ def test_a3u_safety_fail_closed_on_hds_disconnect_blocks_self_check():
                 status_code=200,
                 data={"configs": {"key": "SystemVolume", "value": "70"}},
             )
+        if url.endswith("/rpc/aimdk.protocol.TTSService/GetAudioStatus"):
+            return RpcResponse(
+                ok=True,
+                status_code=200,
+                data={"tts_status": {"tts_status": "TTSStatusType_NOTInQue"}},
+            )
         if url.endswith("/rpc/aimdk.protocol.PncService/ActionGetState"):
             return RpcResponse(
                 ok=True,
@@ -817,6 +845,490 @@ def test_a3u_safety_stale_ros_state_falls_back_to_hds_and_fail_closed():
     hds_online = True
     clock.advance(5.1)
     assert safety.get_emergency_state().is_triggered is False
+
+
+def test_signal_source_hard_ssrf_guard_and_strict_response_parsing():
+    """验证移除后门参数、拦截各类公网/特殊 IP 与畸形 .local，以及严格校验灯态响应字段。"""
+    # 1) 不再存在 allow_non_private_host 后门参数
+    with pytest.raises(TypeError):
+        HttpTestSignalSourceAdapter(  # type: ignore[call-arg]
+            "http://8.8.8.8/lamp",
+            allow_non_private_host=True,
+        )
+
+    # 2) 严格拦截公网、IPv4-mapped IPv6、0.0.0.0、169.254.169.254 与畸形 .local
+    blocked_urls = [
+        "https://real-traffic-control.example.com/api/lamp",
+        "http://8.8.8.8:8080/lamp",
+        "http://[::ffff:8.8.8.8]:8080/lamp",
+        "http://0.0.0.0:8080/lamp",
+        "http://169.254.169.254/latest/meta-data",
+        "http://[fe80::1]/lamp",
+        "http://..local/lamp",
+        "http://-.local/lamp",
+        "http://a..b.local/lamp",
+        "http://.local/lamp",
+    ]
+    for bad_url in blocked_urls:
+        with pytest.raises(ValueError):
+            HttpTestSignalSourceAdapter(bad_url)
+
+    # 合法私有/回环/mDNS 地址应允许创建
+    for good_url in [
+        "http://10.42.10.99:8090/lamp",
+        "http://172.16.1.10:8090/lamp",
+        "http://192.168.1.50:8090/lamp",
+        "http://127.0.0.1:8090/lamp",
+        "http://[::1]:8090/lamp",
+        "http://localhost:8090/lamp",
+        "http://lamp-sim-01.local:8090/lamp",
+    ]:
+        assert HttpTestSignalSourceAdapter(good_url) is not None
+
+    # 3) 响应字段严格解析：缺 timestamp_ms、布尔 timestamp、ANY、"false" 字符串一律判无效
+    bad_payloads = [
+        {"phase": "RED", "is_valid": True},  # 缺 timestamp_ms，不得静默填 now_ms
+        {"phase": "RED", "timestamp_ms": True, "is_valid": True},  # 布尔非整型
+        {"phase": "RED", "timestamp_ms": "12345", "is_valid": True},  # 字符串非整型
+        {"phase": "ANY", "timestamp_ms": 12_345, "is_valid": True},  # 拒绝 ANY
+        {"phase": "UNKNOWN", "timestamp_ms": 12_345, "is_valid": True},
+        {"phase": "RED", "timestamp_ms": 12_345, "is_valid": "false"},  # 字符串不得判 True
+        {"phase": "RED", "timestamp_ms": 12_345, "is_valid": 1},
+        {"phase": None, "timestamp_ms": 12_345, "is_valid": True},
+    ]
+    for payload in bad_payloads:
+        sig = HttpTestSignalSourceAdapter(
+            "http://192.168.1.50:8090/lamp",
+            rpc_client=AimDKRpcClient(
+                transport=_StubTransport(
+                    lambda _m, _u, _p, data=payload: RpcResponse(
+                        ok=True, status_code=200, data=data
+                    )
+                )
+            ),
+        )
+        state = sig.get_latest_lamp_state()
+        assert state.phase == LampPhase.UNKNOWN and state.is_valid is False
+
+    # 合法 YELLOW 灯态正常放行
+    sig_ok = HttpTestSignalSourceAdapter(
+        "http://192.168.1.50:8090/lamp",
+        rpc_client=AimDKRpcClient(
+            transport=_StubTransport(
+                lambda _m, _u, _p: RpcResponse(
+                    ok=True,
+                    status_code=200,
+                    data={"phase": "YELLOW", "timestamp_ms": 20_000, "is_valid": True},
+                )
+            )
+        ),
+    )
+    lamp_ok = sig_ok.get_latest_lamp_state()
+    assert lamp_ok.phase == LampPhase.YELLOW and lamp_ok.is_valid is True
+
+
+def test_rpc_client_blocks_redirects_non_json_200_oversize_and_incomplete_read(monkeypatch):
+    """验证禁止 302 重定向、非 JSON HTTP 200 置 ok=False、响应体大小上限与 IncompleteRead 捕获。"""
+
+    class _EdgeHttpHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path == "/redirect":
+                self.send_response(302)
+                self.send_header("Location", "http://8.8.8.8/real-signal")
+                self.end_headers()
+            elif self.path == "/html200":
+                body = b"<html>not json</html>"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path == "/big":
+                body = b'{"pad":"' + (b"a" * 2048) + b'"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            if length > 0:
+                self.rfile.read(length)
+            if self.path == "/rpc/aimdk.protocol.TTSService/StopTTSTraceId":
+                body = b"plain-ok-text"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _EdgeHttpHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        client = AimDKRpcClient(timeout_sec=1.5, max_response_bytes=1024)
+
+        # 1) 302 重定向必须被拦截，不得跟随到公网
+        r_redir = client.get_json(f"http://127.0.0.1:{port}/redirect")
+        assert r_redir.ok is False and r_redir.status_code == 302
+
+        # 2) 非 JSON 对象的 HTTP 200 置 ok=False，但保留 status_code=200
+        r_html = client.get_json(f"http://127.0.0.1:{port}/html200")
+        assert r_html.ok is False and r_html.status_code == 200
+
+        # 3) StopTTSTraceId 仍可按 status_code == 200 判定成功
+        audio = A3UAudioAdapter(
+            endpoints=AimDKEndpointsConfig(hdu_ip="127.0.0.1", tts_rpc_port=port),
+            rpc_client=client,
+        )
+        assert audio.stop_tts("trace_01") is True
+
+        # 4) 超出 max_response_bytes 上限返回 ok=False
+        r_big = client.get_json(f"http://127.0.0.1:{port}/big")
+        assert r_big.ok is False and "上限" in r_big.error
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+    # 5) 模拟 http.client.IncompleteRead 异常被安全捕获不逃逸
+    client_err = AimDKRpcClient(timeout_sec=1.0)
+
+    def _raise_incomplete(*_args: Any, **_kwargs: Any) -> Any:
+        raise http.client.IncompleteRead(b"partial")
+
+    monkeypatch.setattr(client_err._opener, "open", _raise_incomplete)
+    r_inc = client_err.post_json("http://127.0.0.1:59301/test", {})
+    assert r_inc.ok is False and r_inc.status_code == 0
+
+    # 6) httpx 路径显式传 follow_redirects=False
+    captured_kwargs: dict[str, Any] = {}
+
+    class _FakeHttpxResp:
+        status_code = 200
+        content = b'{"ok": true}'
+
+    class _FakeHttpxClient:
+        def request(self, method: str, url: str, **kwargs: Any) -> Any:
+            captured_kwargs.update(kwargs)
+            return _FakeHttpxResp()
+
+    httpx_rpc = AimDKRpcClient(httpx_client=_FakeHttpxClient())
+    assert httpx_rpc.get_json("http://127.0.0.1:8080/ping").ok is True
+    assert captured_kwargs.get("follow_redirects") is False
+
+
+def test_safety_expired_ros_estop_hands_off_to_hds_and_health_check_no_tcp_leak(monkeypatch):
+    """验证过期 ROS 急停不死锁恢复、HDS 畸形 JSON fail-closed、以及 health_check 不穿透裸 TCP。"""
+    clock = _FakeClock(200.0)
+    hds_mode = "malformed"  # malformed | healthy | offline
+
+    def handler(method: str, url: str, payload: dict[str, Any] | None) -> RpcResponse:
+        if url.endswith("/rpc/aimdk.protocol.HalEmergencyService/SetEmergencyCommand"):
+            return RpcResponse(ok=True, status_code=200, data={"state": "CommonState_SUCCESS"})
+        if url.endswith("/rpc/aimdk.protocol.HDSService/GetAlertList"):
+            if hds_mode == "malformed":
+                return RpcResponse(ok=True, status_code=200, data={"unexpected": 1})
+            if hds_mode == "offline":
+                return RpcResponse(ok=False, status_code=0, error="down")
+            return RpcResponse(ok=True, status_code=200, data={"data": {"alerts": []}})
+        return RpcResponse(ok=False, status_code=404)
+
+    client = AimDKRpcClient(transport=_StubTransport(handler))
+
+    def _forbid_tcp(*_args: Any, **_kwargs: Any) -> bool:
+        raise AssertionError("冷却期内禁止穿透真实 TCP 探测")
+
+    monkeypatch.setattr(client, "check_tcp_reachable", _forbid_tcp)
+
+    safety = A3USafetyAdapter(
+        endpoints=AimDKEndpointsConfig(),
+        polling_guard=PollingGuardConfig(alert_poll_interval_sec=5.0),
+        rpc_client=client,
+        monotonic_fn=clock,
+        ros_state_ttl_sec=5.0,
+    )
+
+    # 1) HDS 返回畸形 JSON 必须 fail-closed，且冷却期内 health_check 不穿透 TCP 直接返回 False
+    assert safety.health_check() is False
+    clock.advance(1.0)
+    assert safety.health_check() is False
+    assert safety.get_emergency_state().reason == "Reason_SAFETY_MONITOR_UNAVAILABLE"
+
+    # 2) ROS 曾报硬件急停后断链超过 TTL：HDS 健康在线且无 A2000003 时交由 HDS 校验，不再死锁
+    safety.update_ros_emergency_payload(
+        {
+            "reason": "Reason_WIRED",
+            "wired_emergency_stop": True,
+            "wireless_emergency_stop": False,
+            "software_emergency_stop": False,
+        }
+    )
+    assert safety.get_emergency_state().wired_emergency_stop is True
+
+    hds_mode = "healthy"
+    clock.advance(6.0)
+    assert safety.get_emergency_state().is_triggered is False
+    assert safety.health_check() is True
+
+    # 3) 若同时存在软件急停锁存，ROS 过期交接给健康 HDS 后仍须保留软急停锁存
+    assert safety.trigger_software_estop() is True
+    assert safety.get_emergency_state().software_emergency_stop is True
+    assert safety.release_software_estop() is True
+    assert safety.get_emergency_state().is_triggered is False
+
+
+def test_nav_and_audio_health_check_rate_limit_ascii_task_id_and_cache_cap(monkeypatch):
+    """验证导航/音频 health_check 频控、不穿透裸 TCP、ASCII task_id 与缓存上限。"""
+    clock = _FakeClock(300.0)
+    nav_calls = 0
+    audio_calls = 0
+
+    def handler(method: str, url: str, payload: dict[str, Any] | None) -> RpcResponse:
+        nonlocal nav_calls, audio_calls
+        if url.endswith("/rpc/aimdk.protocol.PncService/ActionGetState"):
+            nav_calls += 1
+            return RpcResponse(
+                ok=True,
+                status_code=200,
+                data={"task_id": "0", "state": "PncServiceState_IDLE"},
+            )
+        if url.endswith("/rpc/aimdk.protocol.TTSService/GetAudioStatus"):
+            audio_calls += 1
+            assert ":59301/" in url
+            return RpcResponse(
+                ok=True,
+                status_code=200,
+                data={"tts_status": {"tts_status": "TTSStatusType_NOTInQue"}},
+            )
+        if url.endswith("/rpc/aimdk.protocol.PncService/PlanningNaviToGoal"):
+            return RpcResponse(
+                ok=True,
+                status_code=200,
+                data={"task_id": str(payload["task_id"]), "state": "CommonState_SUCCESS"},
+            )
+        return RpcResponse(ok=False, status_code=404)
+
+    client = AimDKRpcClient(transport=_StubTransport(handler))
+    monkeypatch.setattr(
+        client,
+        "check_tcp_reachable",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("单测 stub 不得穿透 TCP")),
+    )
+
+    nav = A3UNavAdapter(
+        endpoints=AimDKEndpointsConfig(),
+        polling_guard=PollingGuardConfig(nav_poll_interval_sec=1.25),
+        rpc_client=client,
+        monotonic_fn=clock,
+        max_cached_tasks=2,
+    )
+    assert nav.health_check() is True
+    clock.advance(0.5)  # 冷却期内复用健康状态，不发第二次 RPC
+    assert nav.health_check() is True
+    assert nav_calls == 1
+    clock.advance(1.0)
+    assert nav.health_check() is True
+    assert nav_calls == 2
+
+    # ASCII 数字转 int，非 ASCII Unicode 数字保留原字符串
+    assert nav._encode_task_id("12345") == 12345
+    assert nav._encode_task_id("١٢٣") == "١٢٣"
+
+    # 缓存容量上限验证（max_cached_tasks=2）
+    assert nav.navigate_to_goal(1, 1, task_id=101) == (True, "101")
+    assert nav.navigate_to_goal(1, 2, task_id=102) == (True, "102")
+    assert nav.navigate_to_goal(1, 3, task_id=103) == (True, "103")
+    assert list(nav._cached_states.keys()) == ["102", "103"]
+
+    # A3UAudioAdapter.health_check 实际校验 59301 且受 < 1 Hz 门控保护
+    audio = A3UAudioAdapter(
+        endpoints=AimDKEndpointsConfig(),
+        polling_guard=PollingGuardConfig(audio_poll_interval_sec=1.25),
+        rpc_client=client,
+        monotonic_fn=clock,
+    )
+    assert audio.health_check() is True
+    clock.advance(0.4)
+    assert audio.health_check() is True
+    assert audio_calls == 1
+
+
+def test_ros2_emergency_subscriber_normal_error_and_attach_paths(monkeypatch):
+    """验证 Ros2EmergencySubscriber 正常解码、异常隔离与 QoS 挂载。"""
+    clock = _FakeClock(400.0)
+    safety = A3USafetyAdapter(
+        endpoints=AimDKEndpointsConfig(),
+        rpc_client=AimDKRpcClient(
+            transport=_StubTransport(
+                lambda _m, _u, _p: RpcResponse(
+                    ok=True, status_code=200, data={"data": {"alerts": []}}
+                )
+            )
+        ),
+        monotonic_fn=clock,
+    )
+
+    # 1) 正常消息更新急停状态
+    sub = Ros2EmergencySubscriber(
+        safety,
+        decoder=lambda msg: msg if isinstance(msg, dict) else None,
+    )
+    sub._on_message(
+        {
+            "reason": "Reason_WIRELESS",
+            "wired_emergency_stop": False,
+            "wireless_emergency_stop": True,
+            "software_emergency_stop": False,
+        }
+    )
+    assert safety.get_emergency_state().wireless_emergency_stop is True
+
+    # 2) 畸形消息与 decoder 异常均被安全吞掉，不崩溃且不清除现有状态
+    sub._on_message({})
+    sub_err = Ros2EmergencySubscriber(
+        safety,
+        decoder=lambda _msg: (_ for _ in ()).throw(RuntimeError("pb decode failed")),
+    )
+    sub_err._on_message(object())
+    assert safety.get_emergency_state().wireless_emergency_stop is True
+
+    # 3) 注入假 rclpy.qos 验证 QoS 配置为 KEEP_LAST(10) + BEST_EFFORT
+    created: dict[str, Any] = {}
+
+    class _FakeNode:
+        def create_subscription(self, msg_type: Any, topic: str, cb: Any, qos: Any) -> str:
+            created["msg_type"] = msg_type
+            created["topic"] = topic
+            created["cb"] = cb
+            created["qos"] = qos
+            return "sub_handle"
+
+    fake_rclpy = types.ModuleType("rclpy")
+    fake_qos = types.ModuleType("rclpy.qos")
+
+    class _HistoryPolicy:
+        KEEP_LAST = "KEEP_LAST"
+
+    class _ReliabilityPolicy:
+        BEST_EFFORT = "BEST_EFFORT"
+
+    class _QoSProfile:
+        def __init__(self, **kwargs: Any) -> None:
+            self.kwargs = kwargs
+
+    fake_qos.HistoryPolicy = _HistoryPolicy  # type: ignore[attr-defined]
+    fake_qos.ReliabilityPolicy = _ReliabilityPolicy  # type: ignore[attr-defined]
+    fake_qos.QoSProfile = _QoSProfile  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "rclpy", fake_rclpy)
+    monkeypatch.setitem(sys.modules, "rclpy.qos", fake_qos)
+
+    assert sub.attach_to_node(_FakeNode(), "RosMsgWrapper") is True
+    assert created["qos"].kwargs == {
+        "history": "KEEP_LAST",
+        "depth": 10,
+        "reliability": "BEST_EFFORT",
+    }
+
+
+def test_hds_alert_state_undefined_compatible_and_truncated_http_body_rejected(monkeypatch):
+    """验证官方 AlertState_UNDEFINED 合法跳过、非法条目仍 fail-closed，及截断响应体被拒。"""
+    clock = _FakeClock(500.0)
+    payload_holder: list[dict[str, Any]] = [
+        {
+            "data": {
+                "alerts": [
+                    {
+                        "id": "201",
+                        "alert_code": "A1000099",
+                        "state": "AlertState_UNDEFINED",
+                        "level": "AlertLevel_UNDEFINED",
+                        "description": "legacy undefined record",
+                    },
+                    {
+                        "id": "202",
+                        "alert_code": "A2000003",
+                        "state": "AlertState_ACTIVE",
+                        "level": "AlertLevel_H5_STATUS",
+                        "alert_text": {"zh_CN": "急停拍下"},
+                    },
+                ]
+            }
+        }
+    ]
+
+    safety = A3USafetyAdapter(
+        endpoints=AimDKEndpointsConfig(),
+        polling_guard=PollingGuardConfig(alert_poll_interval_sec=5.0),
+        rpc_client=AimDKRpcClient(
+            transport=_StubTransport(
+                lambda _m, _u, _p: RpcResponse(ok=True, status_code=200, data=payload_holder[0])
+            )
+        ),
+        monotonic_fn=clock,
+    )
+
+    # 1) 含官方 AlertState_UNDEFINED 时不误判整批畸形，且正常保留 ACTIVE 告警
+    alerts = safety.get_active_alerts()
+    assert safety.hds_available is True
+    assert len(alerts) == 1 and alerts[0].alert_code == "A2000003"
+
+    # 2) 含非法 state / 缺 alert_code / 非法 level 时整批拒绝并走 fail-closed
+    for bad_item in [
+        {
+            "id": "301",
+            "alert_code": "A1",
+            "state": "AlertState_BOGUS",
+            "level": "AlertLevel_H3_ERROR",
+        },
+        {
+            "id": "302",
+            "alert_code": "",
+            "state": "AlertState_ACTIVE",
+            "level": "AlertLevel_H3_ERROR",
+        },
+        {
+            "id": "303",
+            "alert_code": "A1",
+            "state": "AlertState_ACTIVE",
+            "level": "AlertLevel_BOGUS",
+        },
+    ]:
+        clock.advance(5.1)
+        payload_holder[0] = {"data": {"alerts": [bad_item]}}
+        assert safety.health_check() is False
+        assert safety.hds_available is False
+
+    # 3) 有界 read() 返回少于 Content-Length 的截断字节时按 IncompleteRead 安全拒收
+    class _TruncatedResp:
+        status = 200
+        length = 20
+
+        def __enter__(self) -> "_TruncatedResp":
+            return self
+
+        def __exit__(self, *_args: Any) -> None:
+            return None
+
+        def read(self, _amt: int) -> bytes:
+            return b'{"ok":'
+
+    client = AimDKRpcClient(timeout_sec=1.0)
+    monkeypatch.setattr(client._opener, "open", lambda *_a, **_kw: _TruncatedResp())
+    resp = client.get_json("http://127.0.0.1:59301/truncated")
+    assert resp.ok is False and resp.status_code == 0
+
+
 
 
 
