@@ -11,9 +11,12 @@ from contracts.models import (
     VisionEvent,
 )
 
-# 防御性拦截：禁止匿名 track_id 被误填入疑似中国大陆车牌号或身份证号
-_PLATE_PATTERN = re.compile(r"[京津沪渝冀豫云辽黑湘皖鲁新苏浙赣鄂桂甘晋蒙陕吉闽贵粤青藏川宁琼][A-Z][A-Z0-9]{4,6}")
-_ID_CARD_PATTERN = re.compile(r"\b\d{17}[\dXx]\b")
+# 防御性拦截：禁止匿名字段被误填入疑似中国大陆车牌号或身份证号（含大小写与下划线紧贴边界）
+_PLATE_PATTERN = re.compile(
+    r"[京津沪渝冀豫云辽黑湘皖鲁新苏浙赣鄂桂甘晋蒙陕吉闽贵粤青藏川宁琼][A-Z][A-Z0-9]{4,6}",
+    re.IGNORECASE,
+)
+_ID_CARD_PATTERN = re.compile(r"(?<!\d)\d{17}[\dXx](?!\d)")
 
 
 class ComplianceViolationError(RuntimeError):
@@ -31,9 +34,18 @@ def verify_compliance_config(cfg: ComplianceConfig) -> None:
         raise ComplianceViolationError("站点配置违反武汉赛区合规红线")
 
 
+def _contains_identity_pattern(text: str) -> bool:
+    return bool(_PLATE_PATTERN.search(text) or _ID_CARD_PATTERN.search(text))
+
+
 def verify_vision_event_anonymous(event: VisionEvent) -> None:
-    if _PLATE_PATTERN.search(event.track_id) or _ID_CARD_PATTERN.search(event.track_id):
-        raise ComplianceViolationError(f"禁止身份识别：track_id 疑似包含身份/车牌信息 ({event.track_id})")
+    for field_name, value in (
+        ("track_id", event.track_id),
+        ("snapshot_ref", event.snapshot_ref),
+        ("description", event.description),
+    ):
+        if value and _contains_identity_pattern(value):
+            raise ComplianceViolationError(f"禁止身份识别：{field_name} 疑似包含身份/车牌信息 ({value})")
 
 
 def verify_authorized_command(cmd: AuthorizedCommand) -> None:

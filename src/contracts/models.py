@@ -273,6 +273,7 @@ class TimingPlanOption(BaseModel):
     main_green_sec: int = Field(gt=0)
     branch_green_sec: int = Field(gt=0)
     pedestrian_green_sec: int = Field(gt=0)
+    trigger_conditions: dict[str, Any] = Field(default_factory=dict)
     rationale: str = ""
 
 
