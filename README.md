@@ -63,7 +63,7 @@ wuhan-a3u-police-traffic/
 │   ├── adapters/        # 【吴鑫】A3U开发版 AimDK V3.3 SDK、双源叫号与测试信号灯适配
 │   ├── hall_service/    # 【汪佩琦】审核知识库受控检索（BM25+向量）与双源叫号
 │   ├── perception/      # 【尹文卓】视觉事件检测跟踪（违规/障碍/拥堵/压线）与模拟配时研判
-│   └── dashboard/       # 【汪佩琦】FastAPI 服务、HTML5 复核/探班看板、SQLite 断网补传
+│   └── dashboard/       # 【简浩】FastAPI 服务、HTML5 复核/探班看板、SQLite 断网补传
 ├── tests/               # 单元测试、故障注入、分场景验收与 8 小时压测脚本
 └── pyproject.toml       # Python 3.10+ 项目元数据与依赖清单
 ```
