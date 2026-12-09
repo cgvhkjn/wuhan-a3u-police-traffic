@@ -1,0 +1,85 @@
+# 跨点位声明式站点配置 2：武汉市江岸区交警大队一层门洞坡道模拟路口与巡逻点位（任务 04-12）
+# 对应场地条件：室外水泥路、花坛红圈区、外圈环道及一层门洞转弯模拟路口（明确存在坡度与水渍反光，锥桶围设安全隔离区）
+# 校验命令：
+#   PYTHONPATH=src python -m orchestrator.cli validate-config configs/sites/jiangan_1f_ramp_junction_sim.yaml \
+#       --actions configs/approved_actions.yaml \
+#       --timing-plans configs/traffic_timing_plans_template.yaml
+
+site:
+  site_id: "wuhan_jiangan_1f_ramp_junction_sim"
+  site_name: "武汉市江岸区交警大队一层门洞坡道模拟路口点位"
+  robot_model: "远征A3 Ultra（开发版）"
+  mode: "simulation"  # simulation | hardware（江岸大队室外真机时段复测切换为 hardware）
+  network_mode: "offline_lan"  # 室外无现成 Wi-Fi，采用便携 AP/局域网与边缘主机联调
+  indoor_floor_protection_required: false  # 室外水泥地面，无需铺设木地板保护毯
+  outdoor_slope_present: true  # 一层门洞转弯处明确存在坡度，上坡/定点站立须双人旁护并手持无线急停
+
+compliance:
+  allow_real_traffic_command: false
+  allow_identity_recognition: false
+  allow_auto_enforcement: false
+  allow_real_signal_control: false
+  allow_police_intranet_link: false
+  require_human_review: true
+
+aimdk:
+  hdu_ip: "10.42.10.10"
+  adu_ip: "10.42.10.11"
+  mdu_ip: "10.42.10.12"
+  tts_rpc_port: 59301
+  hal_audio_rpc_port: 56666
+  volume_rpc_port: 51048
+  pnc_rpc_port: 53176
+  estop_rpc_port: 56422
+  motion_rpc_port: 56444
+  hds_rpc_port: 50587
+  skill_rpc_port: 52893
+  ros_domain_id: 232
+  ros_discovery_server: "10.42.10.10:11811;10.42.10.12:11811"
+
+polling_guard:
+  # 严格遵守 AimDK V3.3 二次开发安全红线：状态轮询 <= 0.2Hz，播报/导航查询 < 1Hz
+  alert_poll_interval_sec: 5.0
+  audio_poll_interval_sec: 1.25
+  nav_poll_interval_sec: 1.25
+
+hall_service:
+  knowledge_base_path: "configs/hall_kb_approved.yaml"
+  fallback_threshold: 0.65
+  queue_source: "manual"
+  windows:
+    - window_id: "W01"
+      label: "一层门洞安全咨询岗"
+      direction_hint: "如需办理车驾管窗口业务，请沿大厅入口指示前往业务大厅1号窗口"
+    - window_id: "W02"
+      label: "室外大院人工复核岗"
+      direction_hint: "请前往锥桶安全区外侧执勤工作人员处进行人工确认"
+
+traffic_publicity:
+  signal_source: "mock"  # 仅对接隔离区模拟/测试信号灯源，绝不接入真实信控
+  signal_ttl_sec: 3.0
+  prefer_offline_audio: true  # 室外无网环境优先 PlayMediaFile 播放 16kHz 单声道 .pcm
+  action_script_path: "configs/approved_actions.yaml"
+
+perception:
+  camera_topic: "/hal/head_stereo_left_fisheye_camera/rgb"
+  dedup_window_sec: 10.0
+  roi_polygons:
+    # 约 180° 锥桶模拟丁字路口 ROI 初始标定（现场 10 分钟内结合锥桶微调）
+    stop_line: [[80, 390], [560, 390], [560, 440], [80, 440]]
+    helmet_zone: [[60, 100], [580, 100], [580, 390], [60, 390]]
+    no_parking_zone: [[380, 220], [600, 220], [600, 460], [380, 460]]
+
+patrol:
+  map_id: 2
+  route_id: "jiangan_1f_ramp_courtyard_loop_01"
+  waypoints:
+    - {target_id: 201, name: "一层门洞转弯模拟路口站位", x: 0.0, y: 0.0, angle: 0.0}
+    - {target_id: 202, name: "花坛红圈西侧巡逻点", x: 4.5, y: 0.5, angle: 0.78}
+    - {target_id: 203, name: "大院外圈环道北侧巡逻点", x: 8.0, y: 4.0, angle: 1.57}
+    - {target_id: 204, name: "隔离区安全返航待命点", x: 1.0, y: 1.0, angle: 3.14}
+  fixed_camera_uris: []
+
+traffic_timing:
+  offline_plans_path: "configs/traffic_timing_plans_template.yaml"
+  simulation_only: true
