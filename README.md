@@ -23,11 +23,11 @@
 
 | 成员 | GitHub 账号 | 职责域 | 核心模块目录 |
 | :--- | :--- | :--- | :--- |
-| 任玉印 | `@cgvhkjn` | 总体规划、契约冻结、赛区接口对接、状态机仲裁与集成 | `src/contracts/`、`src/orchestrator/`、`docs/` |
+| 任玉印 | `@cgvhkjn` | 总体规划、契约冻结、赛区接口对接、状态机仲裁与集成 | `src/contracts/`、`src/orchestrator/`、`docs/architecture/`、`docs/manual/`、`docs/compliance/` |
 | 吴鑫 | `@YunXin-199` | `A3U开发版` AimDK V3.3 SDK 适配、动作/语音同步、巡逻避障与急停联调 | `src/adapters/` |
 | 尹文卓 | `@rijindoujing` | 约 180° 路口与巡逻区视觉感知、多目标跟踪、离线红绿灯配时研判 | `src/perception/` |
 | 汪佩琦 | `@Aurora0x1` | 审核知识库受控检索、双源叫号、FastAPI 后端、HTML5 看板与 SQLite 补传 | `src/hall_service/`、`src/dashboard/` |
-| 简浩 | `@xuchuanKing` | 分场景测试用例、异常注入、8 小时连续压测、跨点位配置迁移与交付 | `configs/sites/`、`tests/scenarios/`、`tests/soak/` |
+| 简浩 | `@xuchuanKing` | 分场景测试用例、异常注入、8 小时连续压测、跨点位配置迁移与交付 | `configs/sites/`、`tests/scenarios/`、`tests/soak/`、`docs/acceptance/` |
 
 ---
 
@@ -54,17 +54,23 @@
 
 ```text
 wuhan-a3u-police-traffic/
-├── .github/             # CODEOWNERS 目录所有权隔离与 PR 合规自查模板
-├── configs/             # 跨点位声明式配置、审核动作话术表、交警离线红绿灯方案模板
-├── docs/                # 开发手册摘要、AimDK V3.3 协议规范、团队开工指南
+├── .github/             # 【任玉印】CODEOWNERS 目录隔离、PR 自查模板与 GitHub Actions CI
+├── configs/             # 声明式站点模板、审核动作表、离线红绿灯方案模板
+│   └── sites/           # 【简浩】江岸交警大队跨点位声明式配置文件（04-12）
+├── docs/                # 【任玉印】开发手册摘要、AimDK V3.3 协议规范、合规登记与开工指南
+│   └── acceptance/      # 【简浩】跨点位迁移记录、无剪辑视频标注 SOP 与进场检查单
 ├── src/
-│   ├── contracts/       # 【队长冻结】全局 Pydantic 数据模型、合规红线与模块 Protocol 契约
-│   ├── orchestrator/    # 【队长实现】多场景状态机、灯态/指令仲裁、动作语音同步与急停恢复
-│   ├── adapters/        # 【吴鑫】A3U开发版 AimDK V3.3 SDK、双源叫号与测试信号灯适配
+│   ├── contracts/       # 【任玉印】全局 Pydantic 数据模型、合规红线与模块 Protocol 契约
+│   ├── orchestrator/    # 【任玉印】多场景状态机、灯态/指令仲裁、动作语音同步与急停恢复
+│   ├── adapters/        # 【吴鑫】A3U开发版 AimDK V3.3 SDK、动作/语音/导航/急停与测试信号灯适配
 │   ├── hall_service/    # 【汪佩琦】审核知识库受控检索（BM25+向量）与双源叫号
-│   ├── perception/      # 【尹文卓】视觉事件检测跟踪（违规/障碍/拥堵/压线）与模拟配时研判
-│   └── dashboard/       # 【简浩】FastAPI 服务、HTML5 复核/探班看板、SQLite 断网补传
-├── tests/               # 单元测试、故障注入、分场景验收与 8 小时压测脚本
+│   ├── perception/      # 【尹文卓】视觉事件检测跟踪（违规/障碍/拥堵/压线）与离线红绿灯配时研判
+│   └── dashboard/       # 【汪佩琦】FastAPI 服务、HTML5 复核/探班看板、SQLite 断网补传
+├── tests/
+│   ├── unit/            # 各模块单元测试（对应各自源码目录负责人）
+│   ├── fault_injection/ # 【任玉印】编排层故障注入测试
+│   ├── scenarios/       # 【简浩】分场景标准验收测试集（大厅问答/叫号/动作同步/违规/配时）
+│   └── soak/            # 【简浩】8 小时连续运行压测脚本与 worken 指标回归
 └── pyproject.toml       # Python 3.10+ 项目元数据与依赖清单
 ```
 
