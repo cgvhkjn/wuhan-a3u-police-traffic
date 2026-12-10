@@ -10,12 +10,14 @@
 
 from __future__ import annotations
 
+import json
 import re
 import threading
 import time
 from collections import deque
 from collections.abc import Callable, Iterable
 from typing import Any
+from urllib.request import Request, urlopen
 
 from contracts.models import QueueCallRecord, QueueSource
 
@@ -125,18 +127,11 @@ class DualSourceQueueService:
     def _fetch_from_api(self) -> QueueCallRecord | None:
         if not self._api_url:
             return None
+        # 用标准库发请求：赛题环境只需 pydantic + pyyaml 即可运行，不额外引入 HTTP 客户端依赖。
+        request = Request(self._api_url, headers={"Accept": "application/json"})
         try:
-            import httpx
-        except ImportError:  # pragma: no cover - httpx 缺失时静默降级
-            self.last_error = "httpx 未安装，授权接口不可用，已降级人工叫号"
-            self._api_ok = False
-            return None
-
-        try:
-            with httpx.Client(timeout=self._timeout_s) as client:
-                resp = client.get(self._api_url)
-                resp.raise_for_status()
-                payload: Any = resp.json()
+            with urlopen(request, timeout=self._timeout_s) as response:
+                payload: Any = json.loads(response.read().decode("utf-8"))
         except Exception as exc:  # noqa: BLE001 - 任何网络异常都必须降级而非中断作业
             self._api_ok = False
             self.last_error = f"授权叫号接口不可达：{type(exc).__name__}"

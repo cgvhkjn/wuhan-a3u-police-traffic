@@ -12,6 +12,10 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+
+pytest.importorskip("fastapi", reason="看板后端测试需要 fastapi")
+pytest.importorskip("httpx", reason="FastAPI TestClient 依赖 httpx")
+
 from fastapi.testclient import TestClient
 
 from contracts.models import HallQueryRequest, QueueSource, SceneMode
