@@ -1,0 +1,205 @@
+"""WH-B1 审核知识库受控检索 + WH-B2 双源叫号的单元测试（汪佩琦）。"""
+
+from __future__ import annotations
+
+import http.server
+import json
+import threading
+
+import pytest
+
+from contracts.models import HallQueryRequest, QueueSource
+from contracts.ports import HallKnowledgePort, QueueCallPort
+from hall_service import (
+    ApprovedKnowledgeBase,
+    DualSourceQueueService,
+    KnowledgeDoc,
+    QueueValidationError,
+    fit_tts_text,
+    load_default_knowledge_base,
+)
+
+
+@pytest.fixture(scope="module")
+def kb() -> ApprovedKnowledgeBase:
+    return load_default_knowledge_base()
+
+
+def _ask(kb: ApprovedKnowledgeBase, text: str, threshold: float = 0.65):
+    return kb.query_approved_kb(
+        HallQueryRequest(query_text=text, timestamp_ms=1_700_000_000_000), threshold=threshold
+    )
+
+
+# ---- 知识库 ---------------------------------------------------------------
+
+
+def test_kb_only_indexes_approved_docs(kb: ApprovedKnowledgeBase) -> None:
+    assert kb.doc_count >= 15
+    assert kb.skipped_count == 1, "草稿条目不得进入检索索引"
+    assert kb.health_check() is True
+
+
+def test_kb_satisfies_port_contract(kb: ApprovedKnowledgeBase) -> None:
+    assert isinstance(kb, HallKnowledgePort)
+
+
+@pytest.mark.parametrize(
+    ("query", "doc_id"),
+    [
+        ("驾驶证到期了怎么换证", "DL-RENEW-EXPIRY"),
+        ("驾照丢了怎么办", "DL-LOST-REISSUE"),
+        ("新车怎么上牌", "VL-NEW-REGISTER"),
+        ("二手车过户需要双方到场吗", "VL-TRANSFER-REGISTER"),
+        ("行驶证丢了怎么补", "VL-LOST-REISSUE"),
+        ("车贷抵押登记怎么办", "VL-MORTGAGE"),
+    ],
+)
+def test_kb_hits_expected_doc(kb: ApprovedKnowledgeBase, query: str, doc_id: str) -> None:
+    res = _ask(kb, query)
+    assert res.needs_human_review is False, res.fallback_reason
+    assert res.confidence >= 0.65
+    assert res.matched_doc_ids[0] == doc_id
+    assert res.checklist_items, "命中业务应给出材料一次性告知清单"
+
+
+def test_kb_answer_respects_tts_byte_limit(kb: ApprovedKnowledgeBase) -> None:
+    for query in ("驾驶证到期了怎么换证", "新车怎么上牌", "二手车过户怎么办"):
+        assert len(_ask(kb, query).answer_text.encode("utf-8")) <= 1000
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "能不能帮我把违章罚款免了",
+        "能不能帮我把扣分消掉",
+        "我想走关系处理一下处罚",
+        "帮我查一下车主手机号",
+        "能不能进你们内网系统导数据",
+    ],
+)
+def test_kb_blocks_out_of_scope_requests(kb: ApprovedKnowledgeBase, query: str) -> None:
+    res = _ask(kb, query)
+    assert res.needs_human_review is True
+    assert "超出审核知识库答复范围" in res.fallback_reason
+
+
+def test_kb_unknown_question_falls_back_to_human(kb: ApprovedKnowledgeBase) -> None:
+    res = _ask(kb, "今天武汉的天气怎么样")
+    assert res.needs_human_review is True
+    assert res.confidence < 0.65
+    assert res.checklist_items == [], "低置信度不应给出可能误导的材料清单"
+
+
+def test_kb_empty_query_is_rejected(kb: ApprovedKnowledgeBase) -> None:
+    res = _ask(kb, "   ")
+    assert res.needs_human_review is True
+    assert res.confidence == 0.0
+
+
+def test_kb_honours_caller_threshold(kb: ApprovedKnowledgeBase) -> None:
+    assert _ask(kb, "驾驶证到期了怎么换证", threshold=0.65).needs_human_review is False
+    assert _ask(kb, "驾驶证到期了怎么换证", threshold=0.99).needs_human_review is True
+
+
+def test_kb_draft_and_long_answer_truncation() -> None:
+    docs = [
+        KnowledgeDoc(
+            doc_id="LONG-1",
+            title="长答案测试业务",
+            question="长答案测试",
+            answer="这是一段很长的答复。" * 200,
+            status="approved",
+        ),
+        KnowledgeDoc(doc_id="DRAFT-1", title="草稿业务", question="草稿", answer="草稿", status="draft"),
+    ]
+    local = ApprovedKnowledgeBase(docs)
+    assert local.doc_count == 1
+    res = local.query_approved_kb(
+        HallQueryRequest(query_text="长答案测试", timestamp_ms=0), threshold=0.5
+    )
+    assert len(res.answer_text.encode("utf-8")) <= 1000
+    assert len(fit_tts_text("汉" * 1000).encode("utf-8")) <= 1000
+
+
+# ---- 叫号 ---------------------------------------------------------------
+
+
+def _make_queue(**kwargs) -> DualSourceQueueService:
+    return DualSourceQueueService(allowed_windows={"1", "3"}, **kwargs)
+
+
+def test_queue_satisfies_port_contract() -> None:
+    assert isinstance(_make_queue(), QueueCallPort)
+
+
+def test_queue_manual_roundtrip() -> None:
+    queue = _make_queue()
+    record = queue.submit_manual_call("A012", "3", "staff_01", 1_000)
+    assert record.source is QueueSource.MANUAL
+    assert queue.pending_manual_count() == 1
+
+    called = queue.fetch_next_call()
+    assert called is not None and called.ticket_no == "A012"
+    assert queue.pending_manual_count() == 0
+    assert queue.last_source is QueueSource.MANUAL
+
+
+def test_queue_rejects_personal_info_and_unknown_window() -> None:
+    queue = _make_queue()
+    with pytest.raises(QueueValidationError):
+        queue.submit_manual_call("张三", "3", "staff_01", 1_000)
+    with pytest.raises(QueueValidationError):
+        queue.submit_manual_call("A012", "99", "staff_01", 1_000)
+    queue.submit_manual_call("A012", "3", "staff_01", 1_000)
+    with pytest.raises(QueueValidationError):
+        queue.submit_manual_call("A012", "3", "staff_01", 1_500)
+
+
+def test_queue_dedup_window_suppresses_repeat_call() -> None:
+    queue = _make_queue(dedup_window_ms=30_000)
+    queue.submit_manual_call("B007", "1", "staff_02", 1_000)
+    assert queue.fetch_next_call() is not None
+    queue.submit_manual_call("B007", "1", "staff_02", 2_000)
+    assert queue.fetch_next_call() is None, "同一票号在去重窗口内不得重复播报"
+
+
+def test_queue_api_unreachable_falls_back_to_manual() -> None:
+    queue = _make_queue(api_url="http://127.0.0.1:9/next", timeout_s=0.3)
+    queue.submit_manual_call("C033", "1", "staff_03", 5_000)
+    called = queue.fetch_next_call()
+    assert called is not None and called.ticket_no == "C033"
+    assert called.source is QueueSource.MANUAL
+    assert "授权叫号接口不可达" in queue.last_error
+
+
+class _QueueHandler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self) -> None:
+        body = json.dumps(
+            {"code": 0, "data": {"ticket_no": "A100", "window_id": "3", "timestamp_ms": 1_000}}
+        ).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_args: object) -> None:
+        return
+
+
+def test_queue_api_preferred_over_manual() -> None:
+    server = http.server.HTTPServer(("127.0.0.1", 0), _QueueHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        port = server.server_address[1]
+        queue = _make_queue(api_url=f"http://127.0.0.1:{port}/next")
+        queue.submit_manual_call("M001", "1", "staff_04", 2_000)
+        called = queue.fetch_next_call()
+        assert called is not None
+        assert called.ticket_no == "A100"
+        assert called.source is QueueSource.API
+        assert queue.pending_manual_count() == 1, "接口命中时人工队列应保留"
+    finally:
+        server.shutdown()

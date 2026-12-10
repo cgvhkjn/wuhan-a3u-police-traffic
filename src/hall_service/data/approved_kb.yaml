@@ -1,0 +1,278 @@
+# 车管所窗口业务审核知识库（示例数据）
+#
+# 使用说明（重要）：
+# 1. 本文件为赛题演示用示例口径，正式比赛前须由武汉市江岸区车管所业务部门逐条审核，
+#    审核通过后将 approved_by / approved_at 补齐，status 置为 approved。
+# 2. status 非 approved 的条目不会被 ApprovedKnowledgeBase 建索引，机器人不会据此作答。
+# 3. answer 建议控制在 120 字内，与 checklist、window_hint 合计不超过 TTS 1024 字节上限。
+# 4. 严禁在本文件写入个人身份信息、内部系统口令或未经公开的执法裁量口径。
+
+documents:
+  - doc_id: DL-RENEW-EXPIRY
+    title: 驾驶证期满换证
+    question: 驾驶证到期了怎么换；驾照过期换证要带什么；驾驶证到期换新证流程；期满换证
+    answer: 驾驶证有效期满前90日内可申请换证，需先完成体检并处理完交通违法。受理后一般当场制证。
+    checklist:
+      - 身份证明原件
+      - 原机动车驾驶证
+      - 身体条件证明（联网医院体检信息已上传的可免交纸质）
+      - 一寸白底免冠彩照3张
+    tags: [驾驶证, 换证, 期满, 体检]
+    window_hint: 请到1-4号综合受理窗口办理。
+    approved_by: 示例数据（待江岸区车管所业务部门审核）
+    approved_at: "2026-12-08"
+    status: approved
+
+  - doc_id: DL-LOST-REISSUE
+    title: 驾驶证遗失补证
+    question: 驾照丢了怎么办；驾驶证遗失补办要多久；驾驶证找不到能补吗
+    answer: 驾驶证遗失可申请补证，需本人到场并提交书面遗失声明。补证期间不得驾驶机动车。
+    checklist:
+      - 身份证明原件
+      - 驾驶证遗失书面声明
+      - 一寸白底免冠彩照3张
+    tags: [驾驶证, 补证, 遗失]
+    window_hint: 请到1-4号综合受理窗口办理，现场填写遗失声明。
+    approved_by: 示例数据（待江岸区车管所业务部门审核）
+    approved_at: "2026-12-08"
+    status: approved
+
+  - doc_id: DL-DAMAGED-REISSUE
+    title: 驾驶证损毁换证
+    question: 驾驶证被水泡了看不清；驾驶证磨损换证；驾照损坏换新
+    answer: 驾驶证损毁影响辨认的，可申请换证，需交回原证。
+    checklist:
+      - 身份证明原件
+      - 原机动车驾驶证（损毁件需交回）
+      - 一寸白底免冠彩照3张
+    tags: [驾驶证, 换证, 损毁]
+    window_hint: 请到1-4号综合受理窗口办理。
+    approved_by: 示例数据（待江岸区车管所业务部门审核）
+    approved_at: "2026-12-08"
+    status: approved
+
+  - doc_id: DL-TRANSFER-IN
+    title: 外地驾驶证转入换证
+    question: 外地驾照转到武汉怎么弄；驾驶证异地迁入；外省驾驶证转入需要什么
+    answer: 外地驾驶证可申请转入换证，需核查驾驶证状态正常且无未处理违法。转入后核发本地驾驶证。
+    checklist:
+      - 身份证明原件
+      - 原机动车驾驶证
+      - 一寸白底免冠彩照3张
+      - 身体条件证明（校车、大中型客货车驾驶人必查）
+    tags: [驾驶证, 转入, 异地]
+    window_hint: 请到5号异地业务窗口办理。
+    approved_by: 示例数据（待江岸区车管所业务部门审核）
+    approved_at: "2026-12-08"
+    status: approved
+
+  - doc_id: DL-MEDICAL-CERT
+    title: 提交身体条件证明
+    question: 体检证明怎么提交；驾驶证年审体检；七十岁以上体检
+    answer: 身体条件证明由联网医院体检后自动上传，无需再到窗口提交纸质材料；上传失败时可持纸质证明到窗口补录。
+    checklist:
+      - 身份证明原件
+      - 医疗机构出具的身体条件证明（联网上传失败时）
+    tags: [体检, 身体条件证明, 年审]
+    window_hint: 请到6号体检信息核验窗口办理。
+    approved_by: 示例数据（待江岸区车管所业务部门审核）
+    approved_at: "2026-12-08"
+    status: approved
+
+  - doc_id: DL-SCORE-AUDIT
+    title: 驾驶证审验（记分审验）
+    question: 扣分了要审验吗；A证B证年审；驾驶证记分审验怎么办
+    answer: 持有大中型客货车驾驶证的驾驶人，一个记分周期内有记分的需参加审验教育。审验教育须本人参加，不能代为办理。
+    checklist:
+      - 身份证明原件
+      - 机动车驾驶证
+      - 参加审验教育记录
+    tags: [审验, 记分, 大中型客货车]
+    window_hint: 请到7号驾驶人审验窗口办理。
+    approved_by: 示例数据（待江岸区车管所业务部门审核）
+    approved_at: "2026-12-08"
+    status: approved
+
+  - doc_id: DL-EXAM-BOOK
+    title: 驾考考试预约
+    question: 科目一怎么约考；考试预约在哪里约；科二约不上怎么办
+    answer: 考试预约通过互联网交通安全综合服务平台或交管12123办理，按预约场次参加考试；预约结果以平台通知为准。
+    checklist:
+      - 身份证明原件
+      - 预约成功凭证
+    tags: [考试, 预约, 科目一, 科目二]
+    window_hint: 线上办理为主，遇到账号问题请到8号网办辅导窗口。
+    approved_by: 示例数据（待江岸区车管所业务部门审核）
+    approved_at: "2026-12-08"
+    status: approved
+
+  - doc_id: DL-FULL-SCORE
+    title: 满分学习与考试
+    question: 扣满12分怎么办；满分学习怎么报名；满分考试流程
+    answer: 一个记分周期内记满12分的，需参加满分学习并考试合格后清分。学习与考试均须本人到场。
+    checklist:
+      - 身份证明原件
+      - 机动车驾驶证（被扣留的除外）
+      - 满分学习报名凭证
+    tags: [满分, 12分, 学习, 考试]
+    window_hint: 请到7号驾驶人审验窗口登记后按场次参加学习。
+    approved_by: 示例数据（待江岸区车管所业务部门审核）
+    approved_at: "2026-12-08"
+    status: approved
+
+  - doc_id: VL-LOST-REISSUE
+    title: 行驶证补领换领
+    question: 行驶证丢了怎么补；行驶证损坏换新；补办行驶证要什么材料
+    answer: 行驶证灭失、丢失或损毁的可申请补领、换领，需交验机动车。补领期间车辆不得上道路行驶。
+    checklist:
+      - 机动车所有人身份证明原件
+      - 机动车登记证书
+      - 交验机动车
+      - 行驶证损毁件（换领时交回）
+    tags: [行驶证, 补领, 换领]
+    window_hint: 请到9-10号机动车业务窗口办理并验车。
+    approved_by: 示例数据（待江岸区车管所业务部门审核）
+    approved_at: "2026-12-08"
+    status: approved
+
+  - doc_id: VL-PLATE-REISSUE
+    title: 号牌补领换领
+    question: 车牌丢了怎么办；号牌被撞坏能换吗；补车牌要开车来吗
+    answer: 号牌灭失、丢失或损毁的可申请补领、换领，需交验机动车并交回原号牌（损毁情形）。
+    checklist:
+      - 机动车所有人身份证明原件
+      - 机动车登记证书
+      - 行驶证
+      - 交验机动车
+    tags: [号牌, 车牌, 补领]
+    window_hint: 请到9-10号机动车业务窗口办理并验车。
+    approved_by: 示例数据（待江岸区车管所业务部门审核）
+    approved_at: "2026-12-08"
+    status: approved
+
+  - doc_id: VL-NEW-REGISTER
+    title: 新车注册登记上牌
+    question: 新车怎么上牌；新车上户流程；买车后多久要上牌
+    answer: 新车需在购车发票有效期内办理注册登记，先缴纳车辆购置税与交强险，再交验机动车、选取号牌。
+    checklist:
+      - 机动车所有人身份证明原件
+      - 购车发票（注册登记联）
+      - 机动车整车出厂合格证
+      - 车辆购置税完税证明或免税凭证
+      - 交强险凭证
+      - 交验机动车
+    tags: [新车, 上牌, 注册登记]
+    window_hint: 请到9-12号机动车业务窗口办理，车辆停至查验区。
+    approved_by: 示例数据（待江岸区车管所业务部门审核）
+    approved_at: "2026-12-08"
+    status: approved
+
+  - doc_id: VL-TRANSFER-REGISTER
+    title: 二手车过户转移登记
+    question: 二手车过户怎么办；车辆过户需要双方到场吗；买卖车过户流程
+    answer: 已注册登记的机动车所有权转移的，现机动车所有人应申请转移登记。原车主与新车主人均需提供身份证明，车辆需交验。
+    checklist:
+      - 现机动车所有人身份证明原件
+      - 机动车所有权转移的证明凭证（二手车销售发票等）
+      - 机动车登记证书
+      - 行驶证
+      - 交验机动车
+    tags: [过户, 转移登记, 二手车]
+    window_hint: 请到13号转移登记窗口办理，车辆停至查验区。
+    approved_by: 示例数据（待江岸区车管所业务部门审核）
+    approved_at: "2026-12-08"
+    status: approved
+
+  - doc_id: VL-CHANGE-REGISTER
+    title: 变更登记（地址与车身颜色）
+    question: 换了住址要改行驶证吗；车身改色要不要备案；车辆信息变更怎么办理
+    answer: 机动车所有人住址、联系方式或车身颜色等登记事项变更的，应在变更后三十日内申请变更登记。改变车身颜色须先申请后施工。
+    checklist:
+      - 机动车所有人身份证明原件
+      - 机动车登记证书
+      - 行驶证
+      - 变更事项的证明凭证
+      - 交验机动车
+    tags: [变更登记, 改色, 地址变更]
+    window_hint: 请到14号变更登记窗口办理。
+    approved_by: 示例数据（待江岸区车管所业务部门审核）
+    approved_at: "2026-12-08"
+    status: approved
+
+  - doc_id: VL-MORTGAGE
+    title: 抵押与解除抵押登记
+    question: 车贷抵押登记怎么办；贷款还完了解押要什么；解除抵押需要银行人来吗
+    answer: 机动车作为抵押物的，机动车所有人应与抵押权人共同申请抵押登记；贷款结清后申请解除抵押，需抵押权人出具结清证明。
+    checklist:
+      - 机动车所有人身份证明原件
+      - 机动车登记证书
+      - 主合同与抵押合同（或结清证明）
+      - 抵押权人授权委托材料
+    tags: [抵押, 解押, 贷款, 登记证书]
+    window_hint: 请到14号变更登记窗口办理。
+    approved_by: 示例数据（待江岸区车管所业务部门审核）
+    approved_at: "2026-12-08"
+    status: approved
+
+  - doc_id: VL-INSPECTION-EXEMPT
+    title: 机动车年检与免检标志
+    question: 车几年一检；免检车还要年检吗；年检标志在哪里领
+    answer: 非营运小微型客车6年内免上线检验，每2年申领一次检验标志；超过6年按规定上线检验。检验标志已电子化，无需粘贴。
+    checklist:
+      - 行驶证或机动车所有人身份证明
+      - 交强险凭证
+      - 车船税纳税或免税证明
+    tags: [年检, 免检, 检验标志]
+    window_hint: 线上申领为主，需上线检验的请到检测站办理。
+    approved_by: 示例数据（待江岸区车管所业务部门审核）
+    approved_at: "2026-12-08"
+    status: approved
+
+  - doc_id: VL-TEMP-PLATE
+    title: 临时行驶车号牌申领
+    question: 临时牌照怎么办；新车没上牌能开吗；临牌可以办几次
+    answer: 未注册登记需临时上道路行驶的，可申领临时行驶车号牌，需交验机动车并提交交强险凭证。临牌有效期与申领次数按规定执行。
+    checklist:
+      - 机动车所有人身份证明原件
+      - 购车发票
+      - 整车出厂合格证
+      - 交强险凭证
+      - 交验机动车
+    tags: [临牌, 临时号牌, 新车]
+    window_hint: 请到9号机动车业务窗口办理。
+    approved_by: 示例数据（待江岸区车管所业务部门审核）
+    approved_at: "2026-12-08"
+    status: approved
+
+  - doc_id: HALL-MATERIAL-ONCE
+    title: 材料一次性告知与补正
+    question: 材料没带齐怎么办；能不能先受理后补材料；缺材料要跑几趟
+    answer: 窗口实行一次性告知，材料不齐的会当场出具补正清单，按清单补齐后无需重复取号排队。
+    checklist:
+      - 已受理的业务受理凭证
+      - 补正材料清单
+    tags: [材料, 一次性告知, 补正]
+    window_hint: 请回到原受理窗口提交补正材料。
+    approved_by: 示例数据（待江岸区车管所业务部门审核）
+    approved_at: "2026-12-08"
+    status: approved
+
+  - doc_id: HALL-GUIDE-WINDOW
+    title: 大厅窗口分布与导览
+    question: 几号窗口办什么；大厅怎么走；哪个窗口办驾驶证业务
+    answer: 1-4号综合受理（驾驶证业务），5号异地业务，6号体检核验，7号驾驶人审验，8号网办辅导，9-12号机动车业务，13号转移登记，14号变更登记。
+    checklist: []
+    tags: [导览, 窗口, 大厅]
+    window_hint: 取号后请留意叫号屏与语音播报。
+    approved_by: 示例数据（待江岸区车管所业务部门审核）
+    approved_at: "2026-12-08"
+    status: approved
+
+  - doc_id: HALL-COMPLAINT-DRAFT
+    title: 业务投诉与复议指引（草稿，未审核）
+    question: 对处罚有意见找谁；怎么办复议
+    answer: 本条目尚未通过业务部门审核，暂不对外答复。
+    checklist: []
+    tags: [投诉, 复议]
+    status: draft
+    requires_human_review: true
