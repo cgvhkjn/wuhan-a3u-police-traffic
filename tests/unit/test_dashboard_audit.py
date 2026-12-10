@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import base64
 from pathlib import Path
+from threading import Event, Thread
 
 import pytest
 
@@ -91,6 +93,76 @@ def test_sync_failure_keeps_records(tmp_path: Path) -> None:
         db.close()
 
 
+def test_concurrent_sync_sends_batch_once(tmp_path: Path) -> None:
+    entered, release = Event(), Event()
+    calls = []
+
+    def sender(payload):
+        calls.append([row["event_id"] for row in payload])
+        entered.set()
+        return release.wait(2)
+
+    with SQLiteAuditLogStore(tmp_path / "audit.db", syncer=sender) as db:
+        db.append_event(_entry("evt-1"))
+        worker = Thread(target=db.sync_pending)
+        worker.start()
+        try:
+            assert entered.wait(2)
+            assert db.sync_pending() == 0
+            assert db.append_event(_entry("evt-2"))
+        finally:
+            release.set()
+            worker.join(2)
+        assert calls == [["evt-1"]]
+        assert db.pending_count() == 1
+
+
+def test_dashboard_retries_after_disconnect(tmp_path: Path) -> None:
+    from time import monotonic, sleep
+
+    deliveries = []
+
+    def sender(payload):
+        deliveries.append([row["event_id"] for row in payload])
+        return len(deliveries) > 1
+
+    with SQLiteAuditLogStore(tmp_path / "audit.db", syncer=sender) as db:
+        db.append_event(_entry("evt-1"))
+        with TestClient(
+            create_app(audit_store=db, sync_interval_s=0.01),
+            base_url="http://localhost", client=("127.0.0.1", 50000),
+        ):
+            deadline = monotonic() + 2
+            while db.pending_count() and monotonic() < deadline:
+                sleep(0.01)
+        assert deliveries == [["evt-1"], ["evt-1"]]
+        assert db.pending_count() == 0
+
+
+def test_receiver_stays_idempotent_if_ack_is_lost_then_sender_restarts(tmp_path) -> None:
+    with SQLiteAuditLogStore(tmp_path / "receiver.db") as receiver:
+        attempts = []
+
+        def send(batch):
+            attempts.append([row["event_id"] for row in batch])
+            for row in batch:
+                receiver.append_event(AuditLogEntry.model_validate(row))
+            if len(attempts) == 1:
+                raise ConnectionError("接收端已落盘，但发送端未收到确认")
+            return True
+
+        local_db = tmp_path / "sender.db"
+        with SQLiteAuditLogStore(local_db, syncer=send) as sender:
+            sender.append_event(_entry("evt-1"))
+            assert sender.sync_pending() == 0
+            assert sender.pending_count() == 1
+        with SQLiteAuditLogStore(local_db, syncer=send) as sender:
+            assert sender.sync_pending() == 1
+            assert sender.pending_count() == 0
+        assert attempts == [["evt-1"], ["evt-1"]]
+        assert receiver.stats()["total"] == 1
+
+
 def test_sync_without_syncer_is_offline_noop(store: SQLiteAuditLogStore) -> None:
     store.append_event(_entry("evt-1"))
     assert store.sync_pending() == 0
@@ -125,7 +197,7 @@ def client(tmp_path: Path) -> TestClient:
         knowledge_base=load_default_knowledge_base(),
         queue_service=DualSourceQueueService(allowed_windows={"1", "3"}),
     )
-    with TestClient(app) as test_client:
+    with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50000)) as test_client:
         yield test_client
     db.close()
 
@@ -176,3 +248,66 @@ def test_snapshot_degrades_gracefully(client: TestClient) -> None:
     snap = client.get("/api/snapshot").json()
     assert snap["scene"] == "UNBOUND"
     assert snap["pending_audit_logs"] == 0
+
+
+def test_audit_ack_persists_once_and_omits_query_original(tmp_path) -> None:
+    db_path = tmp_path / "audit.db"
+    original = _entry("pending", summary="内部测试自由输入", human_review_required=True)
+    deliveries = []
+
+    def receive(batch):
+        deliveries.extend(batch)
+        return True
+
+    with SQLiteAuditLogStore(db_path) as db:
+        assert db.append_event(original)
+        assert db.query_recent(only_review=True)[0]["summary"] == "大厅咨询（已省略原文）"
+        assert db.acknowledge_review("pending", "staff_01", 2000) == "acknowledged"
+        assert db.acknowledge_review("pending", "staff_02", 3000) == "already_acknowledged"
+    with SQLiteAuditLogStore(db_path, syncer=receive) as db:
+        assert db.query_recent(only_review=True) == []
+        assert db.stats()["human_review"] == 0
+        assert db.sync_pending() == 2
+        assert [event["event_id"] for event in deliveries] == ["pending", "review_ack:pending"]
+        assert deliveries[1]["human_annotation"] == "staff_01"
+        assert "内部测试自由输入" not in str(deliveries)
+
+
+def test_remote_operator_requires_https_credentials_and_same_origin() -> None:
+    from starlette.websockets import WebSocketDisconnect
+
+    queue = DualSourceQueueService(allowed_windows={"W01"})
+    app = create_app(queue_service=queue, operator_credentials=("staff_01", "demo-test-key"))
+    with TestClient(app, base_url="https://dashboard.local") as client:
+        assert client.get("/").status_code == 401
+        assert client.get("/", auth=("staff_01", "invalid")).status_code == 401
+        assert client.get("http://dashboard.local/").status_code == 403
+        with pytest.raises(WebSocketDisconnect), client.websocket_connect(
+            "wss://dashboard.local/ws/live"
+        ):
+            pass
+        payload = {"ticket_no": "A012", "window_id": "W01", "operator_id": "staff_fake"}
+        auth = ("staff_01", "demo-test-key")
+        assert client.post(
+            "/api/queue/manual", json=payload, auth=auth,
+            headers={"Origin": "https://another.local"},
+        ).status_code == 403
+        accepted = client.post("/api/queue/manual", json=payload, auth=auth)
+        assert accepted.status_code == 200
+        assert accepted.json()["operator_id"] == "staff_01"
+        assert accepted.headers["cache-control"] == "no-store"
+        auth_header = "Basic " + base64.b64encode(b"staff_01:demo-test-key").decode()
+        with client.websocket_connect(
+            "wss://dashboard.local/ws/live",
+            headers={"Authorization": auth_header, "Origin": "https://dashboard.local"},
+        ) as live:
+            assert live.receive_json()["queue_pending"] == 1
+
+
+def test_unconfigured_dashboard_is_local_only() -> None:
+    with TestClient(create_app(), base_url="http://dashboard.local") as client:
+        assert client.get("/api/health").status_code == 403
+    with TestClient(
+        create_app(), base_url="http://not-loopback.local", client=("127.0.0.1", 50000)
+    ) as client:
+        assert client.get("/").status_code == 403

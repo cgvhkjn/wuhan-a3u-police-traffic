@@ -19,6 +19,7 @@ import re
 import unicodedata
 from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
+from datetime import date
 from pathlib import Path
 from typing import Literal
 
@@ -45,6 +46,14 @@ OUT_OF_SCOPE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(r"(处罚|违章|罚款|扣分|违法记录).{0,6}(免|销|撤|消|抹|改)"),
     ),
     ("涉及身份核验", re.compile(r"(查一下|查询).{0,10}(车主|身份证|手机号|住址|名下|档案)")),
+    (
+        "涉及个案资格或审批结果",
+        re.compile(r"(能不能|能否|可以|可不可以|会不会|能|给我).{0,8}(过审|审批通过|受理通过|直接批准|通过审核)"),
+    ),
+    (
+        "涉及身份核验",
+        re.compile(r"(查|核实|调取|核验).{0,10}(谁的车|个人信息|车主姓名|身份证号|手机号|住址)"),
+    ),
     ("涉及内部系统", re.compile(r"(内网|公安网|警务通|数据库|后台密码|账号密码|系统权限|导出数据)")),
     ("涉及行政复议/诉讼", re.compile(r"(行政复议|行政诉讼|申诉|复议|起诉|投诉举报)")),
 )
@@ -182,27 +191,75 @@ class HybridScorer:
         bm25: BM25Index,
         embedder: Callable[[str], Sequence[float]] | None = None,
         vector_weight: float = 0.3,
+        *,
+        use_faiss: bool = False,
     ) -> None:
         self._bm25 = bm25
         self._embedder = embedder
         self._vector_weight = min(max(vector_weight, 0.0), 1.0) if embedder else 0.0
         self._doc_vectors: dict[str, list[float]] = {}
+        self._faiss = FaissIndex() if use_faiss else None
+        self.query_prefix = ""
 
     def prepare_vectors(self, doc_texts: dict[str, str]) -> None:
         if self._embedder is None:
             return
-        for doc_id, text in doc_texts.items():
-            self._doc_vectors[doc_id] = list(self._embedder(text))
+        self._doc_vectors = {doc_id: list(self._embedder(text)) for doc_id, text in doc_texts.items()}
+        if self._faiss is not None:
+            self._faiss.build(self._doc_vectors)
 
-    def score(self, query: str, doc_id: str) -> float:
-        lexical = self._bm25.score(query, doc_id)
-        if self._embedder is None or doc_id not in self._doc_vectors:
+    def score_all(self, query: str, doc_ids: Iterable[str]) -> dict[str, float]:
+        lexical = {doc_id: self._bm25.score(query, doc_id) for doc_id in doc_ids}
+        if self._embedder is None or not self._doc_vectors:
             return lexical
-        query_vec = list(self._embedder(query))
-        doc_vec = self._doc_vectors[doc_id]
-        cosine = sum(a * b for a, b in zip(query_vec, doc_vec))
-        cosine = max(0.0, min(1.0, cosine))
-        return (1 - self._vector_weight) * lexical + self._vector_weight * cosine
+        query_vec = list(self._embedder(f"{self.query_prefix}{query}"))
+        if self._faiss is not None:
+            scores = self._faiss.search(query_vec)
+        else:
+            scores = {
+                doc_id: sum(a * b for a, b in zip(query_vec, vector, strict=True))
+                for doc_id, vector in self._doc_vectors.items()
+            }
+        for doc_id, score in lexical.items():
+            cosine = max(0.0, min(1.0, scores[doc_id]))
+            if score > 0:
+                lexical[doc_id] = (1 - self._vector_weight) * score + self._vector_weight * cosine
+        return lexical
+
+
+class FaissIndex:
+    """本地内存余弦索引。只在显式配置本地模型时加载可选依赖。"""
+
+    def __init__(self) -> None:
+        import faiss
+        import numpy
+
+        self._faiss = faiss
+        self._numpy = numpy
+        self._doc_ids: list[str] = []
+        self._index = None
+
+    def build(self, vectors: dict[str, list[float]]) -> None:
+        self._doc_ids = list(vectors)
+        if not self._doc_ids:
+            self._index = None
+            return
+        matrix = self._numpy.ascontiguousarray(list(vectors.values()), dtype="float32")
+        self._faiss.normalize_L2(matrix)
+        self._index = self._faiss.IndexFlatIP(matrix.shape[1])
+        self._index.add(matrix)
+
+    def search(self, vector: list[float]) -> dict[str, float]:
+        if self._index is None:
+            return {}
+        query = self._numpy.ascontiguousarray([vector], dtype="float32")
+        self._faiss.normalize_L2(query)
+        scores, positions = self._index.search(query, len(self._doc_ids))
+        return {
+            self._doc_ids[int(position)]: float(score)
+            for score, position in zip(scores[0], positions[0], strict=True)
+            if position >= 0
+        }
 
 
 class ApprovedKnowledgeBase:
@@ -216,6 +273,8 @@ class ApprovedKnowledgeBase:
         embedder: Callable[[str], Sequence[float]] | None = None,
         vector_weight: float = 0.3,
         max_matched_docs: int = 3,
+        use_faiss: bool = False,
+        query_prefix: str = "",
     ) -> None:
         approved = [d for d in docs if d.status == "approved"]
         self._docs = {d.doc_id: d for d in approved}
@@ -228,7 +287,10 @@ class ApprovedKnowledgeBase:
             (d.doc_id, {"title": d.title, "question": d.question, "tags": " ".join(d.tags)})
             for d in approved
         )
-        self._scorer = HybridScorer(self._index, embedder=embedder, vector_weight=vector_weight)
+        self._scorer = HybridScorer(
+            self._index, embedder=embedder, vector_weight=vector_weight, use_faiss=use_faiss
+        )
+        self._scorer.query_prefix = query_prefix
         if embedder is not None:
             self._scorer.prepare_vectors({d.doc_id: f"{d.title} {d.question}" for d in approved})
 
@@ -236,23 +298,36 @@ class ApprovedKnowledgeBase:
 
     @classmethod
     def from_yaml_file(
-        cls, path: str | Path, **kwargs: object
+        cls, path: str | Path, *, allow_demo: bool = False, **kwargs: object
     ) -> ApprovedKnowledgeBase:
-        data = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
-        raw_docs = data.get("documents", []) if isinstance(data, dict) else data
-        docs = [KnowledgeDoc.model_validate(item) for item in raw_docs]
-        return cls(docs, **kwargs)  # type: ignore[arg-type]
+        return cls(cls._read_yaml(Path(path), allow_demo), **kwargs)  # type: ignore[arg-type]
 
     @classmethod
-    def from_yaml_dir(cls, path: str | Path, **kwargs: object) -> ApprovedKnowledgeBase:
+    def from_yaml_dir(
+        cls, path: str | Path, *, allow_demo: bool = False, **kwargs: object
+    ) -> ApprovedKnowledgeBase:
         docs: list[KnowledgeDoc] = []
-        for file in sorted(Path(path).glob("*.y*ml")):
-            data = yaml.safe_load(file.read_text(encoding="utf-8")) or {}
-            raw_docs = data.get("documents", []) if isinstance(data, dict) else data
-            docs.extend(KnowledgeDoc.model_validate(item) for item in raw_docs)
-        if not docs:
-            raise FileNotFoundError(f"未在 {path} 找到任何知识条目")
+        files = sorted(Path(path).glob("*.y*ml"))
+        if not files:
+            raise FileNotFoundError(f"未在 {path} 找到知识库 YAML 文件")
+        for file in files:
+            docs.extend(cls._read_yaml(file, allow_demo))
         return cls(docs, **kwargs)  # type: ignore[arg-type]
+
+    @staticmethod
+    def _read_yaml(path: Path, allow_demo: bool) -> list[KnowledgeDoc]:
+        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        if isinstance(data, dict) and data.get("demo_only") and not allow_demo:
+            return []
+        raw_docs = data.get("documents", []) if isinstance(data, dict) else data
+        documents = [KnowledgeDoc.model_validate(item) for item in raw_docs]
+        if allow_demo:
+            return documents
+        return [
+            doc.model_copy(update={"status": "draft"})
+            if doc.status == "approved" and not _has_review_record(doc) else doc
+            for doc in documents
+        ]
 
     # ---- 只读属性 ---------------------------------------------------------
 
@@ -280,8 +355,11 @@ class ApprovedKnowledgeBase:
             if pattern.search(normalize_text(query).replace(" ", "")):
                 return self._fallback(f"{reason}，超出审核知识库答复范围", confidence=0.0)
 
+        if not self._docs:
+            return self._fallback("当前没有已审核的知识条目", confidence=0.0)
+
         scored = sorted(
-            ((self._scorer.score(query, doc_id), doc_id) for doc_id in self._docs),
+            ((score, doc_id) for doc_id, score in self._scorer.score_all(query, self._docs).items()),
             reverse=True,
         )
         best_score, best_id = scored[0]
@@ -295,7 +373,6 @@ class ApprovedKnowledgeBase:
                 "未在审核知识库中检索到足够匹配的口径",
                 confidence=confidence,
                 matched=matched,
-                checklist=doc.checklist if confidence >= 0.35 else [],
             )
         if doc.requires_human_review:
             return self._fallback(
@@ -310,7 +387,6 @@ class ApprovedKnowledgeBase:
                 "问题同时指向多项业务，需工作人员确认具体事项",
                 confidence=confidence,
                 matched=matched,
-                checklist=doc.checklist,
             )
 
         return HallQueryResult(
@@ -363,12 +439,50 @@ def fit_tts_text(text: str, limit_bytes: int = TTS_TEXT_LIMIT_BYTES) -> str:
     encoded = text.encode("utf-8")
     if len(encoded) <= limit_bytes:
         return text
+    if limit_bytes < 3:
+        return encoded[: max(0, limit_bytes)].decode("utf-8", errors="ignore")
     # 预留句号（3 字节）的位置，避免截断后追加标点反而越过上限。
     truncated = encoded[: max(0, limit_bytes - 3)].decode("utf-8", errors="ignore")
     return truncated.rstrip("、，。； ") + "。"
 
 
-def load_default_knowledge_base(data_dir: str | Path | None = None) -> ApprovedKnowledgeBase:
-    """加载包内自带的审核知识库示例数据（`src/hall_service/data/`）。"""
+def load_default_knowledge_base(
+    data_dir: str | Path | None = None,
+    *,
+    allow_demo: bool | None = None,
+    model_dir: str | Path | None = None,
+) -> ApprovedKnowledgeBase:
+    """显式启用演示数据；既有无参装配保留包内演示库行为。"""
     root = Path(data_dir) if data_dir else Path(__file__).parent / "data"
-    return ApprovedKnowledgeBase.from_yaml_dir(root)
+    if allow_demo is None:
+        allow_demo = data_dir is None
+    if model_dir is None:
+        return ApprovedKnowledgeBase.from_yaml_dir(root, allow_demo=allow_demo)
+    path = Path(model_dir).resolve()
+    if not path.is_dir():
+        raise FileNotFoundError(f"未找到本地 BGE 模型目录：{path}")
+    from sentence_transformers import SentenceTransformer
+
+    model = SentenceTransformer(
+        str(path), device="cpu", local_files_only=True, trust_remote_code=False,
+        model_kwargs={"use_safetensors": True},
+    )
+
+    def embed(text: str) -> Sequence[float]:
+        return model.encode(text, normalize_embeddings=True).tolist()
+
+    return ApprovedKnowledgeBase.from_yaml_dir(
+        root, allow_demo=allow_demo, embedder=embed, use_faiss=True,
+        query_prefix="为这个句子生成表示以用于检索相关文章：",
+    )
+
+
+def _has_review_record(doc: KnowledgeDoc) -> bool:
+    reviewer = doc.approved_by.strip()
+    if not reviewer or re.search(r"示例|(?:待|未).{0,12}审", reviewer):
+        return False
+    try:
+        reviewed_on = date.fromisoformat(doc.approved_at)
+    except ValueError:
+        return False
+    return reviewed_on <= date.today()

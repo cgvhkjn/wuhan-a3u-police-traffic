@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import http.server
 import json
+import os
+import subprocess
+import sys
 import threading
+from pathlib import Path
 
 import pytest
 
@@ -91,6 +95,94 @@ def test_kb_unknown_question_falls_back_to_human(kb: ApprovedKnowledgeBase) -> N
     assert res.checklist_items == [], "低置信度不应给出可能误导的材料清单"
 
 
+def test_public_runtime_excludes_demo_and_empty_index_falls_back() -> None:
+    kb = load_default_knowledge_base(allow_demo=False)
+    result = _ask(kb, "驾驶证到期了怎么换证")
+    assert kb.doc_count == 0
+    assert result.needs_human_review and not result.matched_doc_ids
+
+
+def test_formal_kb_requires_review_record(tmp_path) -> None:
+    import yaml
+
+    documents = [
+        {"doc_id": "valid", "title": "大厅导览", "question": "服务大厅怎么走", "answer": "到咨询台。",
+         "status": "approved", "approved_by": "演练审核员", "approved_at": "2026-01-01"},
+        {"doc_id": "draft", "title": "待审核口径", "question": "特殊业务", "answer": "测试。",
+         "status": "approved", "approved_by": "待业务审核", "approved_at": "2026-01-01"},
+    ]
+    data = tmp_path / "kb.yaml"
+    data.write_text(yaml.safe_dump({"documents": documents}), encoding="utf-8")
+    kb = ApprovedKnowledgeBase.from_yaml_file(data)
+    assert kb.doc_count == 1 and kb.skipped_count == 1
+    assert _ask(kb, "服务大厅怎么走").matched_doc_ids == ["valid"]
+    assert _ask(kb, "特殊业务").needs_human_review
+
+
+def test_case_specific_approval_reports_to_human(kb) -> None:
+    result = _ask(kb, "驾驶证期满换证，我这个情况能通过审核吗")
+    assert result.needs_human_review and not result.checklist_items
+
+
+def test_faiss_hybrid_matches_cosine_and_encodes_each_query_once() -> None:
+    pytest.importorskip("faiss")
+    from hall_service.knowledge_base import BM25Index, HybridScorer
+
+    inputs = []
+
+    def embed(text):
+        inputs.append(text)
+        return {"甲": [2.0, 0.0], "乙": [0.0, 3.0]}[text]
+
+    bm25 = BM25Index()
+    bm25.build([("a", {"title": "甲"}), ("b", {"title": "乙"})])
+    scorer = HybridScorer(bm25, embed, vector_weight=1, use_faiss=True)
+    scorer.prepare_vectors({"a": "甲", "b": "乙"})
+    assert scorer.score_all("乙", ["a", "b"]) == pytest.approx({"a": 0, "b": 1})
+    assert inputs == ["甲", "乙", "乙"]
+
+
+def test_real_local_bge_with_network_disabled() -> None:
+    model_dir = os.getenv("HALL_TEST_BGE_DIR")
+    if not model_dir:
+        pytest.skip("需要已准备的 BGE 模型目录")
+    # 独立进程复现服务的初始化顺序，避免其他用例预加载的 OpenMP 影响模型测试。
+    code = """
+import socket
+import sys
+from contracts.models import HallQueryRequest
+from hall_service import load_default_knowledge_base
+
+def offline(*_args, **_kwargs):
+    raise AssertionError("知识库离线测试不得尝试联网")
+
+socket.socket.connect = offline
+kb = load_default_knowledge_base(allow_demo=True, model_dir=sys.argv[1])
+
+def ask(text):
+    return kb.query_approved_kb(HallQueryRequest(query_text=text, timestamp_ms=0), 0.65)
+
+assert ask("驾驶证到期了怎么换证").matched_doc_ids[0] == "DL-RENEW-EXPIRY"
+assert not ask("新车怎么上牌").needs_human_review
+assert ask("今天的天气怎么样").needs_human_review
+assert ask("帮我查一下车主手机号").needs_human_review
+"""
+    repo_src = Path(__file__).resolve().parents[2] / "src"
+    run = subprocess.run(
+        [sys.executable, "-c", code, str(Path(model_dir).resolve())],
+        env={
+            **os.environ, "PYTHONPATH": str(repo_src), "HF_HUB_OFFLINE": "1",
+            "TRANSFORMERS_OFFLINE": "1", "HF_HUB_DISABLE_TELEMETRY": "1",
+            "OMP_NUM_THREADS": "1",
+        },
+        capture_output=True,
+        text=True,
+        timeout=90,
+        check=False,
+    )
+    assert run.returncode == 0, run.stderr
+
+
 def test_kb_empty_query_is_rejected(kb: ApprovedKnowledgeBase) -> None:
     res = _ask(kb, "   ")
     assert res.needs_human_review is True
@@ -171,6 +263,33 @@ def test_queue_api_unreachable_falls_back_to_manual() -> None:
     assert called is not None and called.ticket_no == "C033"
     assert called.source is QueueSource.MANUAL
     assert "授权叫号接口不可达" in queue.last_error
+
+
+def test_queue_api_invalid_timestamp_falls_back_to_manual(monkeypatch) -> None:
+    from io import BytesIO
+
+    response = BytesIO(b'{"ticket_no":"A100","window_id":"3","timestamp_ms":"bad"}')
+    monkeypatch.setattr("hall_service.queue_service._open_queue_endpoint", lambda *_a, **_kw: response)
+    queue = _make_queue(api_url="http://127.0.0.1:9000/next")
+    queue.submit_manual_call("C033", "1", "staff_03", 5_000)
+    called = queue.fetch_next_call()
+    assert called is not None and called.source is QueueSource.MANUAL
+    assert called.ticket_no == "C033"
+    assert "无效时间戳" in queue.last_error
+
+
+def test_queue_deduplicates_sources_with_different_event_clocks(monkeypatch) -> None:
+    from io import BytesIO
+
+    response = BytesIO(b'{"ticket_no":"A100","window_id":"3","timestamp_ms":1000}')
+    monkeypatch.setattr("hall_service.queue_service._open_queue_endpoint", lambda *_a, **_kw: response)
+    queue = _make_queue(api_url="http://127.0.0.1:9000/next")
+    queue.submit_manual_call("A100", "3", "staff_01", 5000000)
+    assert queue.fetch_next_call().source is QueueSource.API
+    monkeypatch.setattr(
+        "hall_service.queue_service._open_queue_endpoint", lambda *_a, **_kw: BytesIO(b"{}")
+    )
+    assert queue.fetch_next_call() is None
 
 
 class _QueueHandler(http.server.BaseHTTPRequestHandler):

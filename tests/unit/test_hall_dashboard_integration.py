@@ -116,7 +116,7 @@ def test_dashboard_drives_orchestrator_and_locks_on_estop(runtime) -> None:
         knowledge_base=load_default_knowledge_base(),
         queue_service=queue,
     )
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50000)) as client:
         answered = client.post("/api/hall/query", json={"query_text": "新车怎么上牌"})
         assert answered.status_code == 200
         assert answered.json()["needs_human_review"] is False
@@ -151,3 +151,60 @@ def test_dashboard_drives_orchestrator_and_locks_on_estop(runtime) -> None:
         )
         assert recovered.json()["recovered"] is True
         assert recovered.json()["scene"] == SceneMode.IDLE.value
+
+
+def test_dashboard_monitor_uses_orchestrator_and_local_frame(runtime, tmp_path) -> None:
+    orch, store, _queue, _safety = runtime
+    frame = tmp_path / "authorized.jpg"
+    frame.write_bytes(b"test-frame")
+    plans = tuple(load_offline_timing_plans(
+        REPO_ROOT / "configs" / "traffic_timing_plans_template.yaml"
+    ))
+    app = create_app(
+        orchestrator=orch, audit_store=store, frame_path=frame, timing_plans=plans
+    )
+    with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50000)) as client:
+        result = client.post("/api/monitor/timing", json={
+            "intersection_id": "sim-junction", "period_label": "09:30-16:30"
+        })
+        assert result.status_code == 200
+        plan = result.json()
+        assert plan["recommendation"]["simulation_only"]
+        selected = next(p for p in plans if p.plan_id == plan["recommendation"]["recommended_plan_id"])
+        assert sum(phase["seconds"] for phase in plan["phases"]) == selected.cycle_sec
+        assert client.get("/api/monitor/frame").content == b"test-frame"
+
+        with client.websocket_connect("ws://localhost/ws/live") as live:
+            snapshot = live.receive_json()
+        assert snapshot["frame_configured"]
+        assert snapshot["timing"] == plan
+        assert snapshot["review_items"][0]["category"] == "traffic_timing_recommendation"
+
+
+def test_demo_runs_offline_and_uses_isolated_simulation(tmp_path, monkeypatch) -> None:
+    from dashboard.app import build_default_app
+
+    monkeypatch.setenv("HALL_DASHBOARD_DEMO", "1")
+    monkeypatch.setenv("AUDIT_DB", str(tmp_path / "demo.db"))
+    app = build_default_app()
+    with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50000)) as client:
+        snapshot = client.get("/api/snapshot").json()
+        assert snapshot["orchestrator_bound"] and snapshot["synthetic_frame"]
+        assert "模拟" in snapshot["mode_label"]
+        response = client.post("/api/hall/query", json={"query_text": "驾驶证到期了怎么换证"})
+        assert response.status_code == 200 and not response.json()["needs_human_review"]
+        timing = client.post(
+            "/api/monitor/timing",
+            json={"intersection_id": "sim", "period_label": "09:30-16:30"},
+        ).json()
+        assert timing["recommendation"]["simulation_only"] and len(timing["phases"]) == 3
+        review = client.get("/api/snapshot").json()["review_items"][0]
+        ack = client.post(
+            f"/api/audit/review/{review['event_id']}/ack", json={"operator_id": "staff_01"},
+        )
+        assert ack.json() == {"status": "acknowledged"}
+        assert client.get("/api/snapshot").json()["review_items"] == []
+        assert client.post("/api/estop", json={}).json()["software_estop_accepted"] is True
+        assert client.post("/api/queue/next").status_code == 409
+        assert client.post("/api/recovery", json={}).json()["recovered"] is True
+    app.state.audit_store.close()

@@ -37,6 +37,11 @@ CREATE TABLE IF NOT EXISTS audit_log (
 );
 CREATE INDEX IF NOT EXISTS idx_audit_pending  ON audit_log (synced, timestamp_ms);
 CREATE INDEX IF NOT EXISTS idx_audit_category ON audit_log (category, timestamp_ms);
+CREATE TABLE IF NOT EXISTS review_ack (
+    event_id TEXT PRIMARY KEY,
+    operator_id TEXT NOT NULL,
+    acknowledged_at_ms INTEGER NOT NULL
+);
 """
 
 _COLUMNS = (
@@ -72,6 +77,7 @@ class SQLiteAuditLogStore:
         self._syncer = syncer
         self._batch_size = max(1, int(batch_size))
         self._lock = threading.Lock()
+        self._sync_lock = threading.Lock()
         self._conn = sqlite3.connect(
             str(self._path), check_same_thread=False, timeout=busy_timeout_ms / 1000
         )
@@ -86,13 +92,17 @@ class SQLiteAuditLogStore:
 
     def append_event(self, entry: AuditLogEntry) -> bool:
         """按 `event_id` 幂等写入，返回是否为新写入记录。"""
+        with self._lock, self._conn:
+            return self._insert_event(entry)
+
+    def _insert_event(self, entry: AuditLogEntry) -> bool:
         row = (
             entry.event_id,
             int(entry.timestamp_ms),
             entry.site_id,
             entry.scene.value,
             entry.category,
-            entry.summary,
+            _display_summary(entry.category, entry.summary),
             entry.result,
             entry.trace_id,
             entry.snapshot_ref,
@@ -107,9 +117,31 @@ class SQLiteAuditLogStore:
             f"INSERT OR IGNORE INTO audit_log ({', '.join(_COLUMNS)}, created_at_ms) "
             f"VALUES ({placeholders})"
         )
+        cursor = self._conn.execute(sql, (*row, created_at))
+        return cursor.rowcount > 0
+
+    def acknowledge_review(self, event_id: str, operator_id: str, now_ms: int) -> str:
+        """确认工作人员已查看，保留原始事件和可补传的确认记录。"""
         with self._lock, self._conn:
-            cursor = self._conn.execute(sql, (*row, created_at))
-            return cursor.rowcount > 0
+            event = self._conn.execute(
+                "SELECT site_id, scene FROM audit_log WHERE event_id = ? AND human_review_required = 1",
+                (event_id,),
+            ).fetchone()
+            if event is None:
+                return "not_found"
+            change = self._conn.execute(
+                "INSERT OR IGNORE INTO review_ack VALUES (?, ?, ?)",
+                (event_id, operator_id, now_ms),
+            )
+            if not change.rowcount:
+                return "already_acknowledged"
+            self._insert_event(AuditLogEntry(
+                event_id=f"review_ack:{event_id}", timestamp_ms=now_ms, site_id=event["site_id"],
+                scene=event["scene"], category="review_ack", summary="工作人员确认已查看待复核事项",
+                result="ACKNOWLEDGED", human_annotation=operator_id,
+                metadata={"reviewed_event_id": event_id},
+            ))
+            return "acknowledged"
 
     def pending_count(self) -> int:
         with self._lock:
@@ -124,18 +156,28 @@ class SQLiteAuditLogStore:
         未注入 `syncer`（纯离线运行）或补传抛异常时返回 0，记录继续留在本地，
         绝不删除——断网期间的作业留痕不能因为一次失败而上报"已同步"。
         """
-        if self._syncer is None:
+        if self._syncer is None or not self._sync_lock.acquire(blocking=False):
             return 0
+        try:
+            return self._send_pending(self._syncer)
+        finally:
+            self._sync_lock.release()
+
+    @property
+    def sync_enabled(self) -> bool:
+        return self._syncer is not None
+
+    def _send_pending(self, syncer: Callable[[list[dict[str, Any]]], bool]) -> int:
         with self._lock:
             rows = self._conn.execute(
-                "SELECT * FROM audit_log WHERE synced = 0 ORDER BY timestamp_ms ASC LIMIT ?",
+                "SELECT * FROM audit_log WHERE synced = 0 ORDER BY timestamp_ms, rowid LIMIT ?",
                 (self._batch_size,),
             ).fetchall()
         if not rows:
             return 0
         payload = [self._row_to_dict(row) for row in rows]
         try:
-            accepted = bool(self._syncer(payload))
+            accepted = bool(syncer(payload))
         except Exception:  # noqa: BLE001 - 补传失败属于可预期网络异常，静默留存
             return 0
         if not accepted:
@@ -159,13 +201,17 @@ class SQLiteAuditLogStore:
     # ---- 看板与压测用的只读查询 -------------------------------------------
 
     def query_recent(
-        self, limit: int = 50, *, only_pending: bool = False, category: str | None = None
+        self, limit: int = 50, *, only_pending: bool = False, category: str | None = None,
+        only_review: bool = False,
     ) -> list[dict[str, Any]]:
         sql = "SELECT * FROM audit_log"
         clauses: list[str] = []
         params: list[Any] = []
         if only_pending:
             clauses.append("synced = 0")
+        if only_review:
+            clauses.append("human_review_required = 1")
+            clauses.append("event_id NOT IN (SELECT event_id FROM review_ack)")
         if category:
             clauses.append("category = ?")
             params.append(category)
@@ -184,7 +230,8 @@ class SQLiteAuditLogStore:
                 "SELECT COUNT(*) FROM audit_log WHERE synced = 0"
             ).fetchone()[0]
             review = self._conn.execute(
-                "SELECT COUNT(*) FROM audit_log WHERE human_review_required = 1"
+                "SELECT COUNT(*) FROM audit_log WHERE human_review_required = 1 "
+                "AND event_id NOT IN (SELECT event_id FROM review_ack)"
             ).fetchone()[0]
         return {"total": int(total), "pending": int(pending), "human_review": int(review)}
 
@@ -206,6 +253,7 @@ class SQLiteAuditLogStore:
     @staticmethod
     def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
         data = dict(row)
+        data["summary"] = _display_summary(data["category"], data["summary"])
         try:
             data["metadata"] = json.loads(data.get("metadata") or "{}")
         except json.JSONDecodeError:
@@ -224,10 +272,15 @@ def replay_entries(entries: Iterable[AuditLogEntry]) -> list[dict[str, Any]]:
             "site_id": e.site_id,
             "scene": e.scene.value,
             "category": e.category,
-            "summary": e.summary,
+            "summary": _display_summary(e.category, e.summary),
             "result": e.result,
             "trace_id": e.trace_id,
             "metadata": e.metadata,
         }
         for e in entries
     ]
+
+
+def _display_summary(category: str, summary: str) -> str:
+    # 编排层可能把咨询原文写入摘要。保留类别和结果，防止用户误输信息上屏或补传。
+    return "大厅咨询（已省略原文）" if category == "hall_query" else summary

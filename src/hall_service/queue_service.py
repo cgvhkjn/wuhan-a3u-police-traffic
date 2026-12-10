@@ -17,12 +17,27 @@ import time
 from collections import deque
 from collections.abc import Callable, Iterable
 from typing import Any
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from contracts.models import QueueCallRecord, QueueSource
 
 _TICKET_PATTERN = re.compile(r"^[A-Za-z0-9\-_]{1,16}$")
 _WINDOW_PATTERN = re.compile(r"^[A-Za-z0-9\-_]{1,16}$")
+_STAFF_PATTERN = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,31}")
+_MAX_RESPONSE_BYTES = 8192
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
+_open_queue_endpoint = build_opener(ProxyHandler({}), _NoRedirect()).open
+
+
+def _is_ticket(value: str) -> bool:
+    # 票号可为数字，拒绝可能是手机号/证件号的长纯数字。
+    return bool(_TICKET_PATTERN.fullmatch(value)) and not (value.isdigit() and len(value) >= 11)
 
 
 class QueueValidationError(ValueError):
@@ -53,7 +68,8 @@ class DualSourceQueueService:
         self._max_manual = max(1, int(max_manual_pending))
         self._clock = clock or _default_clock
         self._manual: deque[QueueCallRecord] = deque()
-        self._recent: dict[str, int] = {}
+        # 保存原始事件时间和本机接收时间，异源时钟偏差不影响去重。
+        self._recent: dict[str, tuple[int, int]] = {}
         self._lock = threading.RLock()
         self.last_source: QueueSource | None = None
         self.last_error: str = ""
@@ -63,14 +79,23 @@ class DualSourceQueueService:
 
     def fetch_next_call(self) -> QueueCallRecord | None:
         """优先拉取授权接口的下一位，失败则从人工录入队列出队。"""
-        record = self._fetch_from_api()
-        if record is None:
-            record = self._pop_manual()
-        if record is None:
-            return None
+        api_record = self._fetch_from_api()
         with self._lock:
+            now = time.monotonic_ns() // 1_000_000
+            cutoff = now - self._dedup_window_ms
+            while self._recent:
+                oldest = next(iter(self._recent))
+                if self._recent[oldest][1] >= cutoff:
+                    break
+                self._recent.pop(oldest)
+            record = api_record
+            if record is None or record.ticket_no in self._recent:
+                record = self._pop_manual()
+            if record is None:
+                return None
             self.last_source = record.source
-            self._recent[record.ticket_no] = record.timestamp_ms
+            if self._dedup_window_ms:
+                self._recent[record.ticket_no] = (record.timestamp_ms, now)
         return record
 
     def submit_manual_call(
@@ -80,14 +105,16 @@ class DualSourceQueueService:
         ticket = (ticket_no or "").strip()
         window = (window_id or "").strip()
         operator = (operator_id or "").strip() or "unknown_operator"
-        if not _TICKET_PATTERN.match(ticket):
+        if not _is_ticket(ticket):
             raise QueueValidationError(
                 "票号仅允许 1-16 位字母、数字、短横线或下划线；请勿录入姓名、身份证或手机号"
             )
-        if not _WINDOW_PATTERN.match(window):
+        if not _WINDOW_PATTERN.fullmatch(window):
             raise QueueValidationError("窗口号仅允许 1-16 位字母、数字、短横线或下划线")
         if self._allowed_windows is not None and window not in self._allowed_windows:
             raise QueueValidationError(f"窗口号 {window} 不在本站点配置的窗口列表内")
+        if not _STAFF_PATTERN.fullmatch(operator):
+            raise QueueValidationError("操作员请输入字母开头的工作代号")
 
         record = QueueCallRecord(
             ticket_no=ticket,
@@ -112,7 +139,7 @@ class DualSourceQueueService:
 
     def recent_calls(self) -> dict[str, int]:
         with self._lock:
-            return dict(self._recent)
+            return {ticket: timestamp for ticket, (timestamp, _) in self._recent.items()}
 
     def health_check(self) -> bool:
         """人工通道始终可用；授权接口只作附加能力，不可达不算故障。"""
@@ -128,10 +155,14 @@ class DualSourceQueueService:
         if not self._api_url:
             return None
         # 用标准库发请求：赛题环境只需 pydantic + pyyaml 即可运行，不额外引入 HTTP 客户端依赖。
-        request = Request(self._api_url, headers={"Accept": "application/json"})
         try:
-            with urlopen(request, timeout=self._timeout_s) as response:
-                payload: Any = json.loads(response.read().decode("utf-8"))
+            request = Request(self._api_url, headers={"Accept": "application/json"})
+            with _open_queue_endpoint(request, timeout=self._timeout_s) as response:
+                raw = response.read(_MAX_RESPONSE_BYTES + 1)
+                if len(raw) > _MAX_RESPONSE_BYTES:
+                    self.last_error = "授权接口返回数据过长，已丢弃"
+                    return None
+                payload: Any = json.loads(raw.decode("utf-8"))
         except Exception as exc:  # noqa: BLE001 - 任何网络异常都必须降级而非中断作业
             self._api_ok = False
             self.last_error = f"授权叫号接口不可达：{type(exc).__name__}"
@@ -139,8 +170,6 @@ class DualSourceQueueService:
 
         record = self._parse_payload(payload)
         if record is None:
-            return None
-        if self._is_duplicate(record.ticket_no, record.timestamp_ms):
             return None
         self._api_ok = True
         self.last_error = ""
@@ -154,31 +183,36 @@ class DualSourceQueueService:
         window = str(body.get("window_id") or body.get("windowId") or "").strip()
         if not ticket or not window:
             return None
-        if not _TICKET_PATTERN.match(ticket) or not _WINDOW_PATTERN.match(window):
+        if not _is_ticket(ticket) or not _WINDOW_PATTERN.fullmatch(window):
             self.last_error = "授权接口返回的票号/窗口号格式不合规，已丢弃"
             return None
         if self._allowed_windows is not None and window not in self._allowed_windows:
             self.last_error = f"授权接口返回未知窗口 {window}，已丢弃"
             return None
+        raw_timestamp = body.get("timestamp_ms")
+        try:
+            if raw_timestamp is None:
+                timestamp = self._clock()
+            elif isinstance(raw_timestamp, bool) or not isinstance(raw_timestamp, (int, str)):
+                raise ValueError("时间戳必须为整数")
+            else:
+                timestamp = int(raw_timestamp)
+            if timestamp < 0:
+                raise ValueError("时间戳不能为负数")
+        except ValueError:
+            self.last_error = "授权接口返回无效时间戳，已丢弃"
+            return None
         return QueueCallRecord(
             ticket_no=ticket,
             window_id=window,
             source=QueueSource.API,
-            timestamp_ms=int(body.get("timestamp_ms") or self._clock()),
-            operator_id=str(body.get("operator_id") or ""),
+            timestamp_ms=timestamp,
         )
 
     def _pop_manual(self) -> QueueCallRecord | None:
         with self._lock:
             while self._manual:
                 record = self._manual.popleft()
-                if not self._is_duplicate(record.ticket_no, record.timestamp_ms):
+                if record.ticket_no not in self._recent:
                     return record
         return None
-
-    def _is_duplicate(self, ticket_no: str, timestamp_ms: int) -> bool:
-        with self._lock:
-            last = self._recent.get(ticket_no)
-        if last is None:
-            return False
-        return abs(timestamp_ms - last) <= self._dedup_window_ms

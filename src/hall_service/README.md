@@ -25,14 +25,35 @@ queue = DualSourceQueueService(
 ## 行为约定
 
 - **只答有据可依**：`status != approved` 的条目不建索引，机器人不会据此作答。
-- **越界即转人工**：审批裁量、处罚免除、身份核验、内部系统类问题直接 `needs_human_review=True`，
-  并给出 `fallback_reason`；置信度 ≥0.35 时仍返回材料清单，避免群众白跑。
+- **越界即转人工**：审批裁量、处罚免除、身份核验、内部系统类问题直接 `needs_human_review=True`。
+  低置信度与多事项歧义只返回转人工提示。仅在明确命中需人工核验的已审事项时附已审清单。
 - **TTS 字节上限**：答复在出口处按 UTF-8 截断到 1000 字节以内（AimDK `PlayTTS` 限 1024）。
-- **叫号不承载个人信息**：票号/窗口号只允许字母数字与 `-`、`_`，录入中文姓名会直接拒绝。
+- **叫号不承载个人信息**：票号/窗口号只允许字母数字与 `-`、`_`，票号拒绝长纯数字。
+  操作员只填工作代号，接口提供的操作员字段不进入记录。
 - **接口故障不阻塞作业**：授权接口超时或返回脏数据时自动降级到人工队列，原因记录在 `last_error`。
 
 ## 知识库维护
 
-`data/approved_kb.yaml` 为演示用示例口径（`approved_by` 标注为待业务部门审核）。
-正式上场前请把 30 条标准问 + 10 条越界问对应的条目补齐审核人、日期，并把 `status` 置为 `approved`。
+`data/approved_kb.yaml` 标有 `demo_only: true`。无参调用 `load_default_knowledge_base()`
+只用于演示与单测。正式装配请用 `load_default_knowledge_base("/path/to/approved")`。
+将业务部门审核通过的条目放到独立目录，补齐审核人、ISO 日期并把各条目的 `status` 置为 `approved`。
+缺少有效审核记录与仍标待审的口径不会入索引。
+没有正式条目时统一转人工。
 `answer` 建议 ≤120 字，与 `checklist`、`window_hint` 合计控制在 1000 字节内。
+
+## 离线向量检索
+
+在连网准备机预装 `sentence-transformers`、`faiss-cpu`，准备完整的本地
+[BGE-small-zh-v1.5](https://huggingface.co/BAAI/bge-small-zh-v1.5) 模型目录（含 safetensors 权重），
+联机准备完成后把依赖和模型复制至现场机器。生产装配示例：
+
+```python
+kb = load_default_knowledge_base(
+    "/path/to/approved", model_dir="/path/to/bge-small-zh"
+)
+```
+
+模型从本地目录加载，向量在 FAISS 内存索引中做余弦检索，与 BM25 分数融合。
+未配置模型目录时可用纯 BM25。看板默认应用对应 `HALL_KB_DIR` 和 `HALL_BGE_MODEL_DIR`。
+服务应使用一个应用进程，按本入口初始化本地模型及索引。验收时设 `HALL_TEST_BGE_DIR` 指向模型目录；
+测试会在独立进程禁用网络连接，检查样例命中和人工兜底。

@@ -7,6 +7,7 @@
 # 3. answer 建议控制在 120 字内，与 checklist、window_hint 合计不超过 TTS 1024 字节上限。
 # 4. 严禁在本文件写入个人身份信息、内部系统口令或未经公开的执法裁量口径。
 
+demo_only: true
 documents:
   - doc_id: DL-RENEW-EXPIRY
     title: 驾驶证期满换证
