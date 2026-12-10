@@ -64,6 +64,8 @@ class ROS2TopicFrameSource:
     - rclpy 仅在实例化/使用时导入，避免无机器人环境报错；
     - rclpy.init() 先判 rclpy.ok()，避免与 src/adapters/ 同进程重复初始化抛 RuntimeError；
     - next_frame() 消费后清空引用，不重复返回旧帧；
+    - health_check() 先做一次非阻塞 spin 尝试收帧，并区分启动宽限期与收帧后断流，
+      避免默认 auto_step_on_poll=True 下编排层因首帧前健康检查恒 False 而永久不 poll；
     - 记录最近收帧时间，断流超过阈值时 health_check() 返回 False 触发编排层降级。
     """
 
@@ -73,17 +75,20 @@ class ROS2TopicFrameSource:
         node_name: str = "perception_vision",
         qos_depth: int = 10,
         stream_timeout_sec: float = 2.5,
+        startup_grace_sec: float = 3.0,
     ) -> None:
         self.topic = topic
         self.node_name = node_name
         self.qos_depth = qos_depth
         self.stream_timeout_sec = stream_timeout_sec
+        self.startup_grace_sec = startup_grace_sec
         self._node = None
         self._subscription = None
         self._rclpy = None
         self._owns_context = False
         self._latest: Frame | None = None
         self._last_rx_monotonic: float | None = None
+        self._ready_since_monotonic: float | None = None
         self._lock = threading.Lock()
 
     def _ensure_node(self) -> None:
@@ -107,6 +112,10 @@ class ROS2TopicFrameSource:
         self._subscription = self._node.create_subscription(
             Image, self.topic, self._on_image, qos
         )
+        # 记录订阅建立时刻，作为启动宽限期起点（仅首次）。
+        with self._lock:
+            if self._ready_since_monotonic is None:
+                self._ready_since_monotonic = time.monotonic()
 
     def _on_image(self, msg) -> None:
         stamp = getattr(getattr(msg, "header", None), "stamp", None)
@@ -130,18 +139,36 @@ class ROS2TopicFrameSource:
             return frame
 
     def health_check(self) -> bool:
+        """非阻塞健康检查：驱动一次回调后再判断，避免默认自动步进下的启动死锁。
+
+        auto_step_on_poll=True 时编排层先判 health_check() 为真才 poll_events()，
+        而 spin_once 只在 next_frame() 里调用——若首帧前 health_check 恒 False，
+        就永远不会 poll、永远收不到首帧。这里做一次 timeout_sec=0 的 spin 尝试收帧，
+        并区分「启动宽限期」（订阅刚建立、尚无帧，允许通过）与「收帧后断流超时」。
+        """
+
         try:
             self._ensure_node()
         except Exception:
             return False
         if self._node is None or self._subscription is None:
             return False
+        # 无副作用地驱动一次回调：可能填充 _latest / _last_rx_monotonic，但不消费帧。
+        try:
+            self._rclpy.spin_once(self._node, timeout_sec=0.0)
+        except Exception:
+            return False
+        now = time.monotonic()
         with self._lock:
             last_rx = self._last_rx_monotonic
+            ready_since = self._ready_since_monotonic
         if last_rx is None:
-            # 尚未收到任何帧：节点可用但无数据，按降级处理。
-            return False
-        return (time.monotonic() - last_rx) <= self.stream_timeout_sec
+            # 尚未收到任何帧：处于启动宽限期内视为健康，放行编排层去 poll 收帧；
+            # 超过宽限期仍无帧则判降级，避免永久"未知健康"空转。
+            if ready_since is None:
+                return False
+            return (now - ready_since) <= self.startup_grace_sec
+        return (now - last_rx) <= self.stream_timeout_sec
 
     def close(self) -> None:
         """释放订阅与节点；仅销毁自己创建的 rclpy 上下文。"""
@@ -153,6 +180,7 @@ class ROS2TopicFrameSource:
             self._node = None
             self._latest = None
             self._last_rx_monotonic = None
+            self._ready_since_monotonic = None
         try:
             if node is not None and rclpy is not None:
                 node.destroy_node()

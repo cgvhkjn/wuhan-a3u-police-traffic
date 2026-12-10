@@ -30,6 +30,10 @@ from .types import (
     bbox_iou,
 )
 
+# 逆行判定取末尾滑动窗口：轨迹再长也只看最近若干点的净位移，
+# 避免固定上限导致长轨迹永久停止判定，也避免全程位移稀释掉当前逆行方向。
+_WRONG_WAY_WINDOW = 15
+
 _DESCRIPTIONS = {
     EventType.NO_HELMET: "疑似未戴头盔，请人工复核",
     EventType.RED_LIGHT_RUN: "疑似红灯期越停止线，请人工复核",
@@ -106,9 +110,12 @@ class EventJudger:
 
     def __init__(self, scene: SceneConfig, dedup_window_ms: int | None = None) -> None:
         self.scene = scene
-        self._dedup_window_ms = int(
-            (dedup_window_ms if dedup_window_ms is not None else scene.dedup_window_sec)
-            * 1000
+        # 显式传入的 dedup_window_ms 已是毫秒，不得再乘 1000；
+        # 只有 scene.dedup_window_sec 是秒，需要换算为毫秒。
+        self._dedup_window_ms = (
+            int(dedup_window_ms)
+            if dedup_window_ms is not None
+            else int(scene.dedup_window_sec * 1000)
         )
         self._last_emitted: dict[tuple[str, str, str], int] = {}
 
@@ -188,12 +195,16 @@ class EventJudger:
                     )
 
             # 3. 逆行：车道许可方向 + 方向余弦约束，限定车辆/骑手类别。
+            # 下限遵循 wrong_way_min_points，不设固定上限；取末尾滑动窗口判定，
+            # 防止长轨迹越过旧上限后永久停止判定、或全程位移稀释当前逆行方向。
             if (
                 det.label in VEHICLE_LABELS | RIDER_LABELS
                 and lane
-                and 2 <= len(state.trajectory) <= self.scene.wrong_way_min_points + 8
+                and len(state.trajectory) >= self.scene.wrong_way_min_points
                 and is_wrong_way(
-                    state.trajectory,
+                    list(state.trajectory)[
+                        -max(_WRONG_WAY_WINDOW, self.scene.wrong_way_min_points) :
+                    ],
                     lane.allowed_direction,
                     self.scene.wrong_way_min_distance_px,
                     self.scene.wrong_way_min_cos,

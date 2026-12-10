@@ -197,7 +197,7 @@ def point_in_polygon(point: Point, polygon: Sequence[Point]) -> bool:
 
 
 def _orient(a: Point, b: Point, c: Point) -> float:
-    return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[1])
+    return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
 
 
 def segments_intersect(s1: Segment, s2: Segment) -> bool:

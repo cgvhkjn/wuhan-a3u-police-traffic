@@ -49,6 +49,7 @@ from perception.calibration import (
     crossed_line,
     is_wrong_way,
     load_scene_config,
+    segments_intersect,
 )
 from perception.detection import filter_anonymous_detections
 from perception.types import TrackState, bbox_iou
@@ -251,6 +252,39 @@ def test_no_helmet_event_for_rider():
     assert any(e.event_type == EventType.NO_HELMET for e in events)
 
 
+# ---------- 几何叉积（二轮复审 Critical） ----------
+
+
+def test_orient_asymmetric_coordinates():
+    """_orient 叉积末项必须用 a[0]：a[0]!=a[1] 的非对称坐标回归。
+
+    旧写法 (c[0]-a[1]) 在 a=(100,90) 时会把正向定向误算为 0，
+    使 segments_intersect/crossed_line 漏判越线。
+    """
+
+    from perception.calibration import _orient
+
+    a, b, c = (100.0, 90.0), (100.0, 110.0), (90.0, 100.0)
+    assert a[0] != a[1]
+    assert _orient(a, b, c) > 0  # 正确值 200；旧写法为 0
+
+
+def test_segments_intersect_asymmetric_coordinates():
+    """非对称坐标：垂直轨迹穿过水平停止线必须判相交。"""
+
+    seg = ((100.0, 90.0), (100.0, 110.0))
+    line = ((90.0, 100.0), (110.0, 100.0))
+    assert segments_intersect(seg, line) is True
+
+
+def test_crossed_line_asymmetric_coordinates():
+    """非对称坐标：越线判定回归，避免 a[0]/a[1] 混淆导致漏报。"""
+
+    stop = ((90, 100), (110, 100))
+    traj = [(100, 90), (100, 110)]
+    assert crossed_line(traj, stop, latest_step_only=True) is True
+
+
 # ---------- 越线 / 闯红灯（Required） ----------
 
 
@@ -424,6 +458,60 @@ def test_event_dedup_window():
     assert second == []
 
 
+def test_explicit_dedup_window_ms_not_multiplied():
+    """二轮复审 Required：显式 dedup_window_ms 是毫秒，不得再乘 1000。
+
+    旧实现把 10_000 ms 放大成 10_000_000 ms（约 2.78 小时），
+    导致相隔 20 秒的事件仍被误判为重复而漏报。
+    """
+
+    scene = _scene(lanes=(_lane(),), obstruction_min_ms=0, dedup_window_sec=10.0)
+    cone = Detection("cone", (90, 90, 110, 110), 0.9, "T0030")
+    state = _state("T0030", "cone", [(100, 100), (100, 100)])
+    judger = EventJudger(scene, dedup_window_ms=10_000)
+    assert judger._dedup_window_ms == 10_000  # 不是 10_000_000
+
+    judger.judge(1000, [(state, cone)], [cone])
+    # 相隔 20 秒，远超 10 秒窗口，应重新产生事件（放大 1000 倍时会漏报）。
+    later = judger.judge(21_000, [(state, cone)], [cone])
+    assert len(later) == 1
+
+
+def test_scene_dedup_sec_still_converted_to_ms():
+    """未显式传毫秒时，scene.dedup_window_sec 仍按秒换算为毫秒。"""
+
+    scene = _scene(dedup_window_sec=2.5)
+    judger = EventJudger(scene)
+    assert judger._dedup_window_ms == 2500
+
+
+def test_wrong_way_long_trajectory_still_detected():
+    """二轮复审 Required：轨迹超过旧上限后仍须判定逆行，并尊重 min_points 下限。"""
+
+    scene = _scene(
+        lanes=(_lane(allowed=(0.0, -1.0)),),
+        wrong_way_min_points=3,
+    )
+    # 30+ 点持续向下(y增大)=逆行；旧上限 min_points+8=11 会永久停止判定。
+    traj = [(100, 10 + i * 5) for i in range(30)]
+    state = _state("T0031", "car", traj)
+    events = EventJudger(scene).judge(
+        1000,
+        [(state, Detection("car", (95, 155, 105, 165), 0.9, "T0031"))],
+        [],
+    )
+    assert any(e.event_type == EventType.WRONG_WAY for e in events)
+
+    # 点数不足下限时不得判定。
+    short = _state("T0032", "car", [(100, 10), (100, 15)])
+    short_events = EventJudger(scene).judge(
+        1000,
+        [(short, Detection("car", (95, 10, 105, 20), 0.9, "T0032"))],
+        [],
+    )
+    assert not any(e.event_type == EventType.WRONG_WAY for e in short_events)
+
+
 # ---------- 配时（Required） ----------
 
 
@@ -590,6 +678,52 @@ def test_ros2_frame_source_with_fake_rclpy(monkeypatch):
     source.close()
     assert ctx.nodes[0].destroyed is True
     assert ctx.initialized is False  # 自己创建的上下文被 shutdown
+
+
+def test_health_check_drives_spin_and_startup_grace(monkeypatch):
+    """二轮复审 Critical：health_check 必须自旋收帧且有启动宽限期，避免默认步进死锁。
+
+    auto_step_on_poll=True 时编排层先判 health_check() 再 poll_events()；若首帧前
+    health_check 恒 False，就永远不会 poll、永远收不到首帧。
+    """
+
+    rclpy, ctx = build_fake_rclpy()
+    sensor_msgs = build_fake_sensor_msgs()
+    monkeypatch.setitem(sys.modules, "rclpy", rclpy)
+    monkeypatch.setitem(sys.modules, "rclpy.qos", rclpy.qos)
+    monkeypatch.setitem(sys.modules, "sensor_msgs", sensor_msgs)
+    monkeypatch.setitem(sys.modules, "sensor_msgs.msg", sensor_msgs.msg)
+
+    source = ROS2TopicFrameSource(stream_timeout_sec=0.05, startup_grace_sec=0.3)
+    # 订阅刚建立、尚无帧：处于启动宽限期，必须放行，编排层才会去 poll。
+    assert source.health_check() is True
+    spins_before = ctx.spin_calls
+    assert spins_before >= 1  # health_check 内已驱动一次非阻塞 spin
+
+    # 消息到达后，仅靠 health_check（不显式调 next_frame）就能通过自旋收到帧。
+    ctx.pending.append(object())  # 无 header 的 msg，_on_image 走时间戳回退分支
+    assert source.health_check() is True
+    assert ctx.spin_calls > spins_before
+    # 帧被 health_check 的自旋收入但未被消费，next_frame 仍能取到。
+    assert source.next_frame() is not None
+    source.close()
+
+
+def test_health_check_grace_expires_without_frames(monkeypatch):
+    """启动宽限期耗尽仍无帧时必须判 False，避免永久空转。"""
+
+    rclpy, ctx = build_fake_rclpy()
+    sensor_msgs = build_fake_sensor_msgs()
+    monkeypatch.setitem(sys.modules, "rclpy", rclpy)
+    monkeypatch.setitem(sys.modules, "rclpy.qos", rclpy.qos)
+    monkeypatch.setitem(sys.modules, "sensor_msgs", sensor_msgs)
+    monkeypatch.setitem(sys.modules, "sensor_msgs.msg", sensor_msgs.msg)
+
+    source = ROS2TopicFrameSource(startup_grace_sec=0.03)
+    assert source.health_check() is True  # 宽限期内
+    time.sleep(0.06)
+    assert source.health_check() is False  # 宽限期耗尽且无帧 → 降级
+    source.close()
 
 
 def test_orchestrator_integration_with_real_perception_service():
