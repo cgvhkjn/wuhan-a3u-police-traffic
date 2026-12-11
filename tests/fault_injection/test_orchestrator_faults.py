@@ -1,6 +1,8 @@
 """队长核心模块故障注入测试（灯态超时、指令冲突、视觉失效、急停抢占、0.2Hz限流与人工确认恢复）。"""
 
 from pathlib import Path
+import threading
+import time
 
 import pytest
 
@@ -9,8 +11,12 @@ from contracts import (
     AuthorizedCommand,
     ControlOwner,
     EmergencyState,
+    HallQueryRequest,
+    HallQueryResult,
     HDSAlert,
     LampPhase,
+    QueueCallRecord,
+    QueueSource,
     SceneMode,
     SignalLampState,
 )
@@ -168,3 +174,189 @@ def test_manual_takeover_and_offline_log_retry_dedup():
     synced = ports["audit"].sync_pending()
     assert synced == pending_before
     assert ports["audit"].pending_count() == 0
+
+
+def test_concurrent_estop_preempts_slow_queue_fetch_without_blocking_or_override():
+    """慢速叫号接口拉取期间并发触发急停：急停不阻塞、ESTOP 不被覆写且零新增播报。"""
+    cfg = load_site_config(REPO_ROOT / "configs" / "scene_template.yaml")
+    actions = load_approved_actions(REPO_ROOT / "configs" / "approved_actions.yaml")
+    started = threading.Event()
+    release = threading.Event()
+
+    class SlowQueuePort:
+        def fetch_next_call(self):
+            started.set()
+            release.wait(timeout=2.0)
+            return QueueCallRecord(
+                ticket_no="A099",
+                window_id="W01",
+                source=QueueSource.MANUAL,
+                operator_id="op_desk",
+                timestamp_ms=30_000,
+            )
+
+        def submit_manual_call(self, record):
+            return True
+
+    audio = FakeAudioPort()
+    orch = MissionOrchestrator(
+        config=cfg,
+        approved_actions=actions,
+        motion_port=FakeMotionPort(),
+        audio_port=audio,
+        nav_port=FakeNavPort(),
+        safety_port=FakeSafetyPort(),
+        signal_port=FakeSignalSourcePort(SignalLampState(phase=LampPhase.RED, timestamp_ms=30_000)),
+        audit_port=FakeAuditLogPort(online=False),
+        queue_port=SlowQueuePort(),
+    )
+
+    errors: list[Exception] = []
+
+    def _worker():
+        try:
+            orch.handle_queue_call(now_ms=30_100)
+        except Exception as exc:
+            errors.append(exc)
+
+    t = threading.Thread(target=_worker)
+    t.start()
+    assert started.wait(timeout=1.0)
+
+    t0 = time.monotonic()
+    orch.trigger_estop(reason="大屏并发急停测试", now_ms=30_200, operator_id="op_ryy")
+    assert (time.monotonic() - t0) < 0.2
+    assert orch.scene == SceneMode.ESTOP
+
+    release.set()
+    t.join(timeout=2.0)
+    assert not t.is_alive()
+    assert len(errors) == 1 and isinstance(errors[0], RuntimeError)
+    assert orch.scene == SceneMode.ESTOP
+    assert orch.control_owner == ControlOwner.HUMAN
+    assert audio.tts_calls == [] and audio.media_calls == []
+
+
+def test_concurrent_estop_preempts_slow_hall_kb_and_patrol_dispatch():
+    """慢速知识库检索与巡逻导航下发期间触发急停：绝不覆写 ESTOP 并自动取消在途导航。"""
+    cfg = load_site_config(REPO_ROOT / "configs" / "scene_template.yaml")
+    actions = load_approved_actions(REPO_ROOT / "configs" / "approved_actions.yaml")
+
+    kb_started = threading.Event()
+    kb_release = threading.Event()
+
+    class SlowKBPort:
+        def query_approved_kb(self, request, threshold):
+            kb_started.set()
+            kb_release.wait(timeout=2.0)
+            return HallQueryResult(
+                answer_text="请携带身份证原件至1号窗口办理。",
+                confidence=0.95,
+                matched_doc_ids=["KB-001"],
+                needs_human_review=False,
+            )
+
+        def reload_kb(self):
+            return 1
+
+    nav_started = threading.Event()
+    nav_release = threading.Event()
+    nav_port = FakeNavPort()
+    orig_nav = nav_port.navigate_to_goal
+
+    def _slow_nav(map_id: int, target_id: int, task_id: int = 0):
+        nav_started.set()
+        nav_release.wait(timeout=2.0)
+        return orig_nav(map_id=map_id, target_id=target_id, task_id=task_id)
+
+    nav_port.navigate_to_goal = _slow_nav  # type: ignore[method-assign]
+    audio = FakeAudioPort()
+    safety_port = FakeSafetyPort()
+
+    orch = MissionOrchestrator(
+        config=cfg,
+        approved_actions=actions,
+        motion_port=FakeMotionPort(),
+        audio_port=audio,
+        nav_port=nav_port,
+        safety_port=safety_port,
+        signal_port=FakeSignalSourcePort(SignalLampState(phase=LampPhase.RED, timestamp_ms=40_000)),
+        audit_port=FakeAuditLogPort(online=False),
+        hall_kb_port=SlowKBPort(),
+    )
+
+    kb_errors: list[Exception] = []
+
+    def _kb_worker():
+        try:
+            orch.handle_hall_query(
+                HallQueryRequest(query_text="期满换证需要什么材料", timestamp_ms=40_100)
+            )
+        except Exception as exc:
+            kb_errors.append(exc)
+
+    t1 = threading.Thread(target=_kb_worker)
+    t1.start()
+    assert kb_started.wait(timeout=1.0)
+    orch.trigger_estop(reason="大厅问答并发急停", now_ms=40_200, operator_id="op_ryy")
+    kb_release.set()
+    t1.join(timeout=2.0)
+    assert len(kb_errors) == 1 and isinstance(kb_errors[0], RuntimeError)
+    assert orch.scene == SceneMode.ESTOP
+    assert audio.tts_calls == [] and audio.media_calls == []
+
+    safety_port.emergency = EmergencyState()
+    assert orch.confirm_recovery(operator_id="op_ryy", note="复位恢复", now_ms=40_300) is True
+    nav_errors: list[Exception] = []
+
+    def _nav_worker():
+        try:
+            orch.dispatch_patrol_waypoint(map_id=1, target_id=2, operator_id="op_ryy", now_ms=40_400)
+        except Exception as exc:
+            nav_errors.append(exc)
+
+    t2 = threading.Thread(target=_nav_worker)
+    t2.start()
+    assert nav_started.wait(timeout=1.0)
+    orch.trigger_estop(reason="巡逻下发并发急停", now_ms=40_500, operator_id="op_ryy")
+    nav_release.set()
+    t2.join(timeout=2.0)
+    assert len(nav_errors) == 1 and isinstance(nav_errors[0], RuntimeError)
+    assert orch.scene == SceneMode.ESTOP
+    assert orch.active_nav_task_id is None
+    assert len(nav_port.cancelled_tasks) == 1
+
+
+def test_concurrent_estop_during_action_rpc_triggers_fallback_stop():
+    """动作/播报下发窗口内并发触发急停：执行返回后立即兜底补停且维持 ESTOP。"""
+    orch, ports = _make_orch()
+    rpc_started = threading.Event()
+    rpc_release = threading.Event()
+    orig_play = ports["motion"].play_motion
+
+    def _slow_play(motion_id: str, duration_ms: int, auto_reset: bool = True) -> bool:
+        rpc_started.set()
+        rpc_release.wait(timeout=2.0)
+        return orig_play(motion_id=motion_id, duration_ms=duration_ms, auto_reset=auto_reset)
+
+    ports["motion"].play_motion = _slow_play  # type: ignore[method-assign]
+    errors: list[Exception] = []
+
+    def _pub_worker():
+        try:
+            orch.handle_traffic_publicity_step(now_ms=10_500)
+        except Exception as exc:
+            errors.append(exc)
+
+    t = threading.Thread(target=_pub_worker)
+    t.start()
+    assert rpc_started.wait(timeout=1.0)
+    orch.trigger_estop(reason="动作下发瞬间急停", now_ms=10_600, operator_id="op_ryy")
+    rpc_release.set()
+    t.join(timeout=2.0)
+
+    assert len(errors) == 1 and isinstance(errors[0], RuntimeError)
+    assert orch.scene == SceneMode.ESTOP
+    assert orch.executor.active_trace_id is None
+    assert orch.executor.active_motion_id is None
+    assert ports["audio"].hal_stops >= 2  # trigger_estop 一次 + 兜底补停一次

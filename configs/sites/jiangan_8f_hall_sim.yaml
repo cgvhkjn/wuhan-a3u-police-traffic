@@ -1,0 +1,86 @@
+# 跨点位声明式站点配置 1：武汉市江岸区交警大队 8 楼室内大厅模拟点位（任务 04-12）
+# 对应场地条件：8 楼独立房间（约 45㎡，木地板，无现场 Wi-Fi，仅有有线网口，须铺设旧地毯）
+# 校验命令：
+#   PYTHONPATH=src python -m orchestrator.cli validate-config configs/sites/jiangan_8f_hall_sim.yaml \
+#       --actions configs/approved_actions.yaml \
+#       --timing-plans configs/traffic_timing_plans_template.yaml
+
+site:
+  site_id: "wuhan_jiangan_8f_hall_sim"
+  site_name: "武汉市江岸区交警大队8楼室内大厅模拟点位"
+  robot_model: "远征A3 Ultra（开发版）"
+  mode: "simulation"  # simulation | hardware（真机时段复测切换为 hardware）
+  network_mode: "offline_lan"  # 现场无 Wi-Fi，自备便携千兆路由器接 8 楼有线网口建离线局域网
+  indoor_floor_protection_required: true  # 8 楼木地板上电行走/执行动作前必须完整铺设旧地毯
+  outdoor_slope_present: false  # 室内平地面，避开不可移动办公桌，保留 >= 2m 无障碍半径
+
+compliance:
+  allow_real_traffic_command: false
+  allow_identity_recognition: false
+  allow_auto_enforcement: false
+  allow_real_signal_control: false
+  allow_police_intranet_link: false
+  require_human_review: true
+
+aimdk:
+  hdu_ip: "10.42.10.10"
+  adu_ip: "10.42.10.11"
+  mdu_ip: "10.42.10.12"
+  tts_rpc_port: 59301
+  hal_audio_rpc_port: 56666
+  volume_rpc_port: 51048
+  pnc_rpc_port: 53176
+  estop_rpc_port: 56422
+  motion_rpc_port: 56444
+  hds_rpc_port: 50587
+  skill_rpc_port: 52893
+  ros_domain_id: 232
+  ros_discovery_server: "10.42.10.10:11811;10.42.10.12:11811"
+
+polling_guard:
+  # 严格遵守 AimDK V3.3 二次开发安全红线：状态轮询 <= 0.2Hz，播报/导航查询 < 1Hz
+  alert_poll_interval_sec: 5.0
+  audio_poll_interval_sec: 1.25
+  nav_poll_interval_sec: 1.25
+
+hall_service:
+  knowledge_base_path: "configs/hall_kb_approved.yaml"
+  fallback_threshold: 0.65
+  queue_source: "manual"  # 优先支持授权测试接口(api) + 工作人员后台表单人工录入(manual)双源兜底
+  windows:
+    - window_id: "W01"
+      label: "1号综合业务窗口"
+      direction_hint: "请前往8楼模拟大厅前方左侧1号窗口等候办理"
+    - window_id: "W02"
+      label: "2号车驾管受理窗口"
+      direction_hint: "请前往8楼模拟大厅前方中间2号窗口等候办理"
+    - window_id: "W03"
+      label: "3号人工复核与导办专窗"
+      direction_hint: "涉及人工审核或材料核验，请前往前方右侧3号专窗由工作人员办理"
+
+traffic_publicity:
+  signal_source: "mock"  # 室内模拟信号源验证标准手势与离线语音同步
+  signal_ttl_sec: 3.0
+  prefer_offline_audio: true  # 离线局域网默认走 PlayMediaFile 播放 16kHz 单声道 .pcm
+  action_script_path: "configs/approved_actions.yaml"
+
+perception:
+  camera_topic: "/hal/head_stereo_left_fisheye_camera/rgb"
+  dedup_window_sec: 10.0
+  roi_polygons:
+    stop_line: [[120, 420], [520, 420], [520, 460], [120, 460]]
+    helmet_zone: [[100, 120], [540, 120], [540, 420], [100, 420]]
+    no_parking_zone: [[60, 260], [240, 260], [240, 440], [60, 440]]
+
+patrol:
+  map_id: 1
+  route_id: "jiangan_8f_hall_safe_zone_01"
+  waypoints:
+    - {target_id: 101, name: "大厅入口导览位", x: 0.0, y: 0.0, angle: 0.0}
+    - {target_id: 102, name: "窗口前排队疏导位", x: 1.5, y: 0.0, angle: 0.0}
+    - {target_id: 103, name: "人工复核台待命位", x: 1.5, y: 1.2, angle: 1.57}
+  fixed_camera_uris: []
+
+traffic_timing:
+  offline_plans_path: "configs/traffic_timing_plans_template.yaml"
+  simulation_only: true
