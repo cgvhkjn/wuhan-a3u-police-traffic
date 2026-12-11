@@ -3,20 +3,16 @@
 from __future__ import annotations
 
 import base64
+import json
+import sqlite3
 from pathlib import Path
 from threading import Event, Thread
 
 import pytest
 
-pytest.importorskip("fastapi", reason="看板后端测试需要 fastapi")
-pytest.importorskip("httpx", reason="FastAPI TestClient 依赖 httpx")
-
-from fastapi.testclient import TestClient
-
 from contracts.models import AuditLogEntry, SceneMode
 from contracts.ports import AuditLogPort
-from dashboard.app import create_app
-from dashboard.audit_store import SQLiteAuditLogStore
+from dashboard.audit_store import SQLiteAuditLogStore, replay_entries
 from hall_service import DualSourceQueueService, load_default_knowledge_base
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -42,6 +38,17 @@ def store(tmp_path: Path) -> SQLiteAuditLogStore:
     db = SQLiteAuditLogStore(tmp_path / "audit.db")
     yield db
     db.close()
+
+
+@pytest.fixture()
+def dashboard_api():
+    pytest.importorskip("fastapi", reason="HTTP 看板用例需要 FastAPI")
+    pytest.importorskip("httpx", reason="FastAPI TestClient 依赖 httpx")
+    from fastapi.testclient import TestClient
+
+    from dashboard.app import create_app
+
+    return create_app, TestClient
 
 
 # ---- SQLiteAuditLogStore -------------------------------------------------
@@ -117,9 +124,10 @@ def test_concurrent_sync_sends_batch_once(tmp_path: Path) -> None:
         assert db.pending_count() == 1
 
 
-def test_dashboard_retries_after_disconnect(tmp_path: Path) -> None:
+def test_dashboard_retries_after_disconnect(tmp_path: Path, dashboard_api) -> None:
     from time import monotonic, sleep
 
+    create_app, TestClient = dashboard_api
     deliveries = []
 
     def sender(payload):
@@ -137,6 +145,28 @@ def test_dashboard_retries_after_disconnect(tmp_path: Path) -> None:
                 sleep(0.01)
         assert deliveries == [["evt-1"], ["evt-1"]]
         assert db.pending_count() == 0
+
+
+def test_dashboard_retries_after_transient_sqlite_error(tmp_path, dashboard_api, monkeypatch, caplog):
+    create_app, TestClient = dashboard_api
+    retried = Event()
+    with SQLiteAuditLogStore(tmp_path / "audit.db", syncer=lambda _: True) as db:
+        db.append_event(_entry("evt-1"))
+        original = db.sync_pending
+        attempts = []
+
+        def flaky():
+            attempts.append(None)
+            if len(attempts) == 1:
+                raise sqlite3.OperationalError("database temporarily busy")
+            if original() == 1:
+                retried.set()
+
+        monkeypatch.setattr(db, "sync_pending", flaky)
+        with TestClient(create_app(audit_store=db, sync_interval_s=0.01)):
+            assert retried.wait(3)
+        assert db.pending_count() == 0
+        assert "后台审计补传失败" in caplog.text
 
 
 def test_receiver_stays_idempotent_if_ack_is_lost_then_sender_restarts(tmp_path) -> None:
@@ -186,23 +216,58 @@ def test_health_check_false_after_close(tmp_path: Path) -> None:
     assert db.health_check() is False
 
 
+def test_redaction_applies_to_storage_legacy_rows_and_replay(tmp_path: Path) -> None:
+    phone, plate, identity = "199-0000-0000", "鄂Ｚ·00000", "00000020000101000X"
+    db_path = tmp_path / "audit.db"
+    sent = []
+
+    def sender(batch):
+        sent.extend(batch)
+        return True
+
+    event = _entry(
+        "evt-privacy", category="estop", summary=f"请求 {plate} {phone}",
+        human_annotation=f"备注 {identity}", snapshot_ref=f"截图/{plate}",
+        metadata={"labels": [{phone: [plate, 19900000000]}], "flag": True},
+    )
+    with SQLiteAuditLogStore(db_path, syncer=sender) as db:
+        assert db.append_event(event)
+        with sqlite3.connect(db_path) as raw:
+            stored = raw.execute(
+                "SELECT summary, human_annotation, snapshot_ref, metadata FROM audit_log"
+            ).fetchone()
+            assert all(secret not in str(stored) for secret in (phone, plate, identity))
+            raw.execute(
+                "UPDATE audit_log SET summary = ?, human_annotation = ?, metadata = ?",
+                (f"旧记录 {plate}", phone, json.dumps({"id": identity})),
+            )
+        row = db.query_recent(limit=1)[0]
+        assert row["summary"] == "旧记录 [已脱敏]"
+        assert row["human_annotation"] == "[已脱敏]"
+        assert row["metadata"] == {"id": "[已脱敏]"}
+        assert db.sync_pending() == 1 and sent == [row]
+    replay, = replay_entries([event])
+    assert replay["metadata"] == {"labels": [{"[已脱敏]": ["[已脱敏]", "[已脱敏]"]}], "flag": True}
+    assert replay["event_id"] == "evt-privacy"
+
+
 # ---- 看板后端 -------------------------------------------------------------
 
 
 @pytest.fixture()
-def client(tmp_path: Path) -> TestClient:
-    db = SQLiteAuditLogStore(tmp_path / "audit.db")
-    app = create_app(
-        audit_store=db,
-        knowledge_base=load_default_knowledge_base(),
-        queue_service=DualSourceQueueService(allowed_windows={"1", "3"}),
-    )
-    with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50000)) as test_client:
-        yield test_client
-    db.close()
+def client(tmp_path: Path, dashboard_api):
+    create_app, TestClient = dashboard_api
+    with SQLiteAuditLogStore(tmp_path / "audit.db") as db:
+        app = create_app(
+            audit_store=db,
+            knowledge_base=load_default_knowledge_base(),
+            queue_service=DualSourceQueueService(allowed_windows={"1", "3"}),
+        )
+        with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50000)) as test_client:
+            yield test_client
 
 
-def test_dashboard_page_and_health(client: TestClient) -> None:
+def test_dashboard_page_and_health(client) -> None:
     page = client.get("/")
     assert page.status_code == 200
     assert "复核看板" in page.text
@@ -214,14 +279,14 @@ def test_dashboard_page_and_health(client: TestClient) -> None:
     assert health["kb_docs"] >= 15
 
 
-def test_readonly_mode_rejects_robot_actions(client: TestClient) -> None:
+def test_readonly_mode_rejects_robot_actions(client) -> None:
     resp = client.post("/api/hall/query", json={"query_text": "驾驶证到期了怎么换证"})
     assert resp.status_code == 503
     assert "编排器未装配" in resp.json()["detail"]
     assert client.post("/api/estop", json={}).status_code == 503
 
 
-def test_manual_queue_and_audit_endpoints(client: TestClient) -> None:
+def test_manual_queue_and_audit_endpoints(client) -> None:
     ok = client.post(
         "/api/queue/manual",
         json={"ticket_no": "A012", "window_id": "3", "operator_id": "staff_01"},
@@ -244,7 +309,12 @@ def test_manual_queue_and_audit_endpoints(client: TestClient) -> None:
     assert client.post("/api/audit/sync").json()["synced"] == 0
 
 
-def test_snapshot_degrades_gracefully(client: TestClient) -> None:
+@pytest.mark.parametrize(("limit", "status"), [(0, 422), (1, 200), (500, 200), (501, 422)])
+def test_audit_recent_validates_limit(client, limit, status) -> None:
+    assert client.get("/api/audit/recent", params={"limit": limit}).status_code == status
+
+
+def test_snapshot_degrades_gracefully(client) -> None:
     snap = client.get("/api/snapshot").json()
     assert snap["scene"] == "UNBOUND"
     assert snap["pending_audit_logs"] == 0
@@ -273,9 +343,10 @@ def test_audit_ack_persists_once_and_omits_query_original(tmp_path) -> None:
         assert "内部测试自由输入" not in str(deliveries)
 
 
-def test_remote_operator_requires_https_credentials_and_same_origin() -> None:
+def test_remote_operator_requires_https_credentials_and_same_origin(dashboard_api) -> None:
     from starlette.websockets import WebSocketDisconnect
 
+    create_app, TestClient = dashboard_api
     queue = DualSourceQueueService(allowed_windows={"W01"})
     app = create_app(queue_service=queue, operator_credentials=("staff_01", "demo-test-key"))
     with TestClient(app, base_url="https://dashboard.local") as client:
@@ -304,7 +375,8 @@ def test_remote_operator_requires_https_credentials_and_same_origin() -> None:
             assert live.receive_json()["queue_pending"] == 1
 
 
-def test_unconfigured_dashboard_is_local_only() -> None:
+def test_unconfigured_dashboard_is_local_only(dashboard_api) -> None:
+    create_app, TestClient = dashboard_api
     with TestClient(create_app(), base_url="http://dashboard.local") as client:
         assert client.get("/api/health").status_code == 403
     with TestClient(

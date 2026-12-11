@@ -17,6 +17,7 @@ import time
 from collections import deque
 from collections.abc import Callable, Iterable
 from typing import Any
+from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from contracts.models import QueueCallRecord, QueueSource
@@ -36,8 +37,8 @@ _open_queue_endpoint = build_opener(ProxyHandler({}), _NoRedirect()).open
 
 
 def _is_ticket(value: str) -> bool:
-    # 票号可为数字，拒绝可能是手机号/证件号的长纯数字。
-    return bool(_TICKET_PATTERN.fullmatch(value)) and not (value.isdigit() and len(value) >= 11)
+    # 统计数字总量，避免带分隔符的手机号被误当作票号。
+    return bool(_TICKET_PATTERN.fullmatch(value)) and sum(ch.isdigit() for ch in value) < 11
 
 
 class QueueValidationError(ValueError):
@@ -61,6 +62,19 @@ class DualSourceQueueService:
         max_manual_pending: int = 100,
         clock: Callable[[], int] | None = None,
     ) -> None:
+        if api_url:
+            try:
+                endpoint = urlsplit(api_url)
+                valid = (
+                    endpoint.scheme in {"http", "https"}
+                    and bool(endpoint.hostname)
+                    and endpoint.username is None
+                    and (endpoint.port is None or endpoint.port > 0)
+                )
+            except ValueError:
+                valid = False
+            if not valid:
+                raise ValueError("授权叫号接口必须是无内嵌凭据的有效 HTTP/HTTPS 地址")
         self._api_url = api_url or None
         self._timeout_s = max(0.2, float(timeout_s))
         self._dedup_window_ms = max(0, int(dedup_window_ms))

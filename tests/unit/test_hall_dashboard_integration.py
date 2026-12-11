@@ -9,19 +9,19 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from os import environ
 from pathlib import Path
+from subprocess import run
+from sys import executable
+from threading import Event
 
 import pytest
 
-pytest.importorskip("fastapi", reason="看板后端测试需要 fastapi")
-pytest.importorskip("httpx", reason="FastAPI TestClient 依赖 httpx")
-
-from fastapi.testclient import TestClient
-
 from contracts.models import HallQueryRequest, QueueSource, SceneMode
-from dashboard.app import create_app
+from contracts.ports import PerceptionPort
 from dashboard.audit_store import SQLiteAuditLogStore
-from hall_service import DualSourceQueueService, load_default_knowledge_base
+from hall_service import ApprovedKnowledgeBase, DualSourceQueueService, load_default_knowledge_base
 from orchestrator import (
     MissionOrchestrator,
     load_approved_actions,
@@ -39,6 +39,17 @@ from tests.fakes.in_memory_ports import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+@pytest.fixture()
+def dashboard_api():
+    pytest.importorskip("fastapi", reason="HTTP 看板用例需要 FastAPI")
+    pytest.importorskip("httpx", reason="FastAPI TestClient 依赖 httpx")
+    from fastapi.testclient import TestClient
+
+    from dashboard.app import create_app
+
+    return create_app, TestClient
 
 
 @pytest.fixture()
@@ -108,7 +119,8 @@ def test_manual_queue_call_flows_through_orchestrator(runtime) -> None:
     assert latest["metadata"]["source"] == "manual"
 
 
-def test_dashboard_drives_orchestrator_and_locks_on_estop(runtime) -> None:
+def test_dashboard_drives_orchestrator_and_locks_on_estop(runtime, dashboard_api) -> None:
+    create_app, TestClient = dashboard_api
     orch, store, queue, safety = runtime
     app = create_app(
         orchestrator=orch,
@@ -153,7 +165,65 @@ def test_dashboard_drives_orchestrator_and_locks_on_estop(runtime) -> None:
         assert recovered.json()["scene"] == SceneMode.IDLE.value
 
 
-def test_dashboard_monitor_uses_orchestrator_and_local_frame(runtime, tmp_path) -> None:
+@pytest.mark.parametrize("operation", ["queue", "hall"])
+def test_dashboard_estop_preempts_busy_http_worker(runtime, dashboard_api, monkeypatch, operation):
+    from anyio.to_thread import current_default_thread_limiter
+
+    create_app, TestClient = dashboard_api
+    orch, store, queue, _safety = runtime
+    started, release = Event(), Event()
+    speech_calls = []
+
+    def paused(fn):
+        def invoke(*args, **kwargs):
+            started.set()
+            assert release.wait(8), "测试未释放慢请求"
+            return fn(*args, **kwargs)
+        return invoke
+
+    def record_speech(**kwargs):
+        speech_calls.append(kwargs)
+        return True, "unexpected", "simulation"
+
+    monkeypatch.setattr(orch.executor, "speak_only", record_speech)
+    if operation == "queue":
+        queue.submit_manual_call("A012", "W01", "staff_01", 1_000)
+        monkeypatch.setattr(queue, "fetch_next_call", paused(queue.fetch_next_call))
+        endpoint, payload = "/api/queue/next", None
+    else:
+        method = ApprovedKnowledgeBase.query_approved_kb
+        monkeypatch.setattr(ApprovedKnowledgeBase, "query_approved_kb", paused(method))
+        endpoint, payload = "/api/hall/query", {"query_text": "新车怎么上牌"}
+
+    async def limit_normal_workers() -> None:
+        # 模拟普通线程池已满，且无需在测试中启动几十个线程。
+        current_default_thread_limiter().total_tokens = 1
+
+    app = create_app(orchestrator=orch, audit_store=store, queue_service=queue)
+    with (
+        TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50000)) as client,
+        ThreadPoolExecutor(max_workers=2) as callers,
+    ):
+        client.portal.call(limit_normal_workers)
+        ordinary = callers.submit(client.post, endpoint, json=payload)
+        try:
+            assert started.wait(3)
+            urgent = callers.submit(client.post, "/api/estop", json={})
+            stopped = urgent.result(timeout=3)
+            assert not ordinary.done(), "急停应先于等待中的请求完成"
+            assert stopped.status_code == 200
+            assert stopped.json()["scene"] == SceneMode.ESTOP.value
+        finally:
+            release.set()
+        assert ordinary.result(timeout=3).status_code == 409
+        assert client.get("/api/snapshot").json()["scene"] == SceneMode.ESTOP.value
+        assert speech_calls == []
+
+
+def test_dashboard_monitor_uses_orchestrator_and_local_frame(
+    runtime, tmp_path, dashboard_api
+) -> None:
+    create_app, TestClient = dashboard_api
     orch, store, _queue, _safety = runtime
     frame = tmp_path / "authorized.jpg"
     frame.write_bytes(b"test-frame")
@@ -181,7 +251,8 @@ def test_dashboard_monitor_uses_orchestrator_and_local_frame(runtime, tmp_path) 
         assert snapshot["review_items"][0]["category"] == "traffic_timing_recommendation"
 
 
-def test_demo_runs_offline_and_uses_isolated_simulation(tmp_path, monkeypatch) -> None:
+def test_demo_runs_offline_and_uses_isolated_simulation(tmp_path, monkeypatch, dashboard_api) -> None:
+    _, TestClient = dashboard_api
     from dashboard.app import build_default_app
 
     monkeypatch.setenv("HALL_DASHBOARD_DEMO", "1")
@@ -207,4 +278,27 @@ def test_demo_runs_offline_and_uses_isolated_simulation(tmp_path, monkeypatch) -
         assert client.post("/api/estop", json={}).json()["software_estop_accepted"] is True
         assert client.post("/api/queue/next").status_code == 409
         assert client.post("/api/recovery", json={}).json()["recovered"] is True
-    app.state.audit_store.close()
+    assert not app.state.audit_store.health_check(), "工厂拥有的数据库在应用退出后必须关闭"
+
+
+def test_dashboard_app_import_has_no_factory_side_effects(tmp_path, dashboard_api):
+    path = tmp_path / "import-must-not-create.db"
+    env = {**environ, "PYTHONPATH": str(REPO_ROOT / "src"), "AUDIT_DB": str(path)}
+    env["DASHBOARD_OPERATOR_ID"] = "test_operator"
+    env.pop("DASHBOARD_PASSWORD", None)
+    process = run(
+        [executable, "-c", "from dashboard.app import create_app"],
+        cwd=tmp_path, env=env, capture_output=True, text=True, timeout=10, check=False,
+    )
+    assert process.returncode == 0, process.stderr
+    assert not path.exists()
+
+
+def test_synthetic_traffic_contract_and_empty_plans():
+    from dashboard.demo import SyntheticTraffic
+
+    source = SyntheticTraffic()
+    assert isinstance(source, PerceptionPort)
+    assert source.health_check()
+    with pytest.raises(ValueError, match="没有可用"):
+        source.recommend_plan(source.get_flow_snapshot("sim", "test"), [])

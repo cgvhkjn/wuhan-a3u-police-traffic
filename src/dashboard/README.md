@@ -4,7 +4,7 @@
 | :--- | :--- |
 | `SQLiteAuditLogStore` | `AuditLogPort`：以 `event_id` 为主键幂等落盘，断网留存、复连去重补传 |
 | `create_app(...)` | FastAPI 应用工厂，可注入 `MissionOrchestrator`、日志库、知识库与叫号服务 |
-| `build_default_app()` | 按环境变量装配，供 `uvicorn dashboard.app:app` 直接启动 |
+| `build_default_app()` | 按环境变量装配，供 Uvicorn 以工厂模式启动 |
 
 ## 启动（只读看板模式）
 
@@ -12,7 +12,7 @@
 
 ```powershell
 $env:PYTHONPATH="src"
-python -m uvicorn dashboard.app:app --host 127.0.0.1 --port 8000
+python -m uvicorn dashboard.app:build_default_app --factory --host 127.0.0.1 --port 8000
 ```
 
 浏览器打开 `http://127.0.0.1:8000`。此模式下 `/api/hall/query`、`/api/queue/next`、
@@ -23,7 +23,7 @@ python -m uvicorn dashboard.app:app --host 127.0.0.1 --port 8000
 在仓库根目录启动。默认单独使用 `runtime/demo-audit.db`。
 
 ```sh
-HALL_DASHBOARD_DEMO=1 PYTHONPATH=src python -m uvicorn dashboard.app:app --host 127.0.0.1
+HALL_DASHBOARD_DEMO=1 PYTHONPATH=src python -m uvicorn dashboard.app:build_default_app --factory --host 127.0.0.1
 ```
 
 1. 试一条业务问答，再试一条要求个案审批的问题，观察转人工。
@@ -66,6 +66,8 @@ app = create_app(
 默认应用可通过运行时环境变量 `DASHBOARD_OPERATOR_ID`、`DASHBOARD_PASSWORD` 注入。
 如果由反向代理终结 TLS，只信任该代理转发的协议和地址。软件急停接口回显的是设备对命令的接收状态，
 现场须以设备原生急停状态为准。
+急停使用独立于普通 HTTP 工作线程的执行通道。编排器负责锁定状态和废弃在途结果，
+看板不会持有跨越叫号或知识库检索的共享锁。
 
 ## 接口一览
 
@@ -89,7 +91,8 @@ app = create_app(
 - **绝不直连硬件**：所有机器人动作只经 `MissionOrchestrator` 公开方法，避免绕过合规仲裁与急停联锁。
 - **状态机拒绝返回 409**：急停锁定、人工接管期间的自动请求会被翻译成 409 + 中文原因，不是 500。
 - **数据库不入库仓库**：`*.db` 已在 `.gitignore`，默认落在 `runtime/audit.db`。
-- **咨询原文不上屏、不补传**：新咨询记录只保存类别和结果等审计信息，旧库读取时也隐藏咨询原文。
+- **审计自由文本脱敏**：车牌、身份证号和手机号在写入、读取及补传时掩码。咨询原文不进入新记录，
+  旧记录读取时也会隐藏；旧数据库文件中的原始数据未就地改写。
 
 ## 合入与现场验收
 

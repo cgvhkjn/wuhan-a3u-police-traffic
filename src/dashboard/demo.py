@@ -29,6 +29,9 @@ class SyntheticTraffic:
     def poll_events(self) -> list[VisionEvent]:
         return []
 
+    def health_check(self) -> bool:
+        return True
+
     def get_flow_snapshot(self, intersection_id: str, period_label: str) -> TrafficFlowSnapshot:
         return TrafficFlowSnapshot(
             intersection_id=intersection_id, period_label=period_label,
@@ -39,6 +42,8 @@ class SyntheticTraffic:
     def recommend_plan(
         self, snapshot: TrafficFlowSnapshot, plans: list[TimingPlanOption],
     ) -> TimingRecommendation:
+        if not plans:
+            raise ValueError("没有可用的离线模拟配时方案")
         selected = next(
             (plan for plan in plans if snapshot.period_label in plan.applicable_periods),
             plans[0],

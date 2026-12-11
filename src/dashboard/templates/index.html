@@ -210,7 +210,13 @@ async function api(path, options) {
   const text = await resp.text();
   let data = {};
   try { data = text ? JSON.parse(text) : {}; } catch (e) { data = { detail: text }; }
-  if (!resp.ok) throw new Error(data.detail || ("HTTP " + resp.status));
+  if (!resp.ok) {
+    const detail = data?.detail;
+    const message = Array.isArray(detail)
+      ? detail.map((item) => item?.msg).filter(Boolean).join("；")
+      : typeof detail === "string" ? detail : "";
+    throw new Error(message || ("HTTP " + resp.status));
+  }
   return data;
 }
 
@@ -304,18 +310,19 @@ function renderPhase() {
     $("timingClock").textContent = timingKey ? "未装配有效的模拟相位时长" : "";
     return;
   }
-  let elapsed = ((performance.now() - cycleStart) / 1000) % cycle;
+  let elapsed = Math.max(0, (performance.now() - cycleStart) / 1000) % cycle;
   const current = timingPhases.find((phase) => {
     if (elapsed < phase.seconds) return true;
     elapsed -= phase.seconds;
     return false;
-  });
+  }) || timingPhases[timingPhases.length - 1];
   for (const [id, label] of [["mainLamp", "主路"], ["branchLamp", "支路"], ["pedLamp", "行人"]]) {
     const green = current.label === label + "通行";
     $(id).classList.toggle("go", green);
     $(id).textContent = label + (green ? " · 绿" : " · 红");
   }
-  $("timingClock").textContent = current.label + "｜剩余 " + Math.ceil(current.seconds - elapsed) + " 秒";
+  const remaining = Math.max(0, current.seconds - Math.max(0, elapsed));
+  $("timingClock").textContent = current.label + "｜剩余 " + Math.ceil(remaining) + " 秒";
 }
 
 async function requestTiming(event) {

@@ -10,7 +10,9 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
+import string
 import threading
 from collections.abc import Callable, Iterable
 from pathlib import Path
@@ -60,6 +62,19 @@ _COLUMNS = (
     "metadata",
 )
 
+_REDACTED = "[已脱敏]"
+_ASCII_EQUIVALENTS = {
+    ord(char) + 0xFEE0: char for char in string.ascii_letters + string.digits + "-+"
+}
+_ASCII_EQUIVALENTS.update(str.maketrans({"　": " ", "‐": "-", "‑": "-", "–": "-"}))
+_IDENTITY_PATTERN = re.compile(
+    r"(?<![0-9])(?:[0-9][ -]?){17}[0-9X](?![0-9])"
+    r"|(?<![0-9])(?:\+?86[ -]?)?1[3-9][ -]?[0-9](?:[ -]?[0-9]){8}(?![0-9])"
+    r"|[京津沪渝冀豫云辽黑湘皖鲁新苏浙赣鄂桂甘晋蒙陕吉闽贵粤青藏川宁琼]"
+    r"[ -]?[A-Z][ ·.-]?[A-Z0-9]{5,6}",
+    re.IGNORECASE | re.ASCII,
+)
+
 
 class SQLiteAuditLogStore:
     """`AuditLogPort` 实现：本地留存 + 断网去重补传。"""
@@ -96,32 +111,19 @@ class SQLiteAuditLogStore:
             return self._insert_event(entry)
 
     def _insert_event(self, entry: AuditLogEntry) -> bool:
-        row = (
-            entry.event_id,
-            int(entry.timestamp_ms),
-            entry.site_id,
-            entry.scene.value,
-            entry.category,
-            _display_summary(entry.category, entry.summary),
-            entry.result,
-            entry.trace_id,
-            entry.snapshot_ref,
-            int(entry.human_review_required),
-            entry.human_annotation,
-            int(entry.synced),
-            json.dumps(entry.metadata, ensure_ascii=False, sort_keys=True),
-        )
-        created_at = int(entry.timestamp_ms)
-        placeholders = ", ".join("?" for _ in range(len(row) + 1))
+        clean = _event_payload(entry)
+        clean["metadata"] = json.dumps(clean["metadata"], ensure_ascii=False, sort_keys=True)
+        columns = (*_COLUMNS, "created_at_ms")
+        placeholders = ", ".join("?" for _ in columns)
         sql = (
-            f"INSERT OR IGNORE INTO audit_log ({', '.join(_COLUMNS)}, created_at_ms) "
-            f"VALUES ({placeholders})"
+            f"INSERT OR IGNORE INTO audit_log ({', '.join(columns)}) VALUES ({placeholders})"
         )
-        cursor = self._conn.execute(sql, (*row, created_at))
+        cursor = self._conn.execute(sql, tuple(clean[column] for column in columns))
         return cursor.rowcount > 0
 
     def acknowledge_review(self, event_id: str, operator_id: str, now_ms: int) -> str:
         """确认工作人员已查看，保留原始事件和可补传的确认记录。"""
+        operator_id = _redact_text(operator_id)
         with self._lock, self._conn:
             event = self._conn.execute(
                 "SELECT site_id, scene FROM audit_log WHERE event_id = ? AND human_review_required = 1",
@@ -253,34 +255,53 @@ class SQLiteAuditLogStore:
     @staticmethod
     def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
         data = dict(row)
-        data["summary"] = _display_summary(data["category"], data["summary"])
         try:
             data["metadata"] = json.loads(data.get("metadata") or "{}")
         except json.JSONDecodeError:
             data["metadata"] = {}
         data["human_review_required"] = bool(data.get("human_review_required"))
         data["synced"] = bool(data.get("synced"))
-        return data
+        return _redact_event(data)
 
 
 def replay_entries(entries: Iterable[AuditLogEntry]) -> list[dict[str, Any]]:
     """把若干条目转成补传载荷（供压测与离线对账脚本复用）。"""
-    return [
-        {
-            "event_id": e.event_id,
-            "timestamp_ms": e.timestamp_ms,
-            "site_id": e.site_id,
-            "scene": e.scene.value,
-            "category": e.category,
-            "summary": _display_summary(e.category, e.summary),
-            "result": e.result,
-            "trace_id": e.trace_id,
-            "metadata": e.metadata,
-        }
-        for e in entries
-    ]
+    return [_event_payload(entry) for entry in entries]
 
 
-def _display_summary(category: str, summary: str) -> str:
-    # 编排层可能把咨询原文写入摘要。保留类别和结果，防止用户误输信息上屏或补传。
-    return "大厅咨询（已省略原文）" if category == "hall_query" else summary
+def _event_payload(entry: AuditLogEntry) -> dict[str, Any]:
+    data = entry.model_dump(mode="json")
+    data["created_at_ms"] = entry.timestamp_ms
+    return _redact_event(data)
+
+
+def _redact_event(data: dict[str, Any]) -> dict[str, Any]:
+    if data["category"] == "hall_query":
+        data["summary"] = "大厅咨询（已省略原文）"
+    for field in ("summary", "result", "trace_id", "snapshot_ref", "human_annotation"):
+        data[field] = _redact_text(data[field])
+    data["metadata"] = _redact_metadata(data["metadata"])
+    return data
+
+
+def _redact_metadata(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {_redact_text(key): _redact_metadata(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_redact_metadata(item) for item in value]
+    if isinstance(value, str):
+        return _redact_text(value)
+    if type(value) is int and _IDENTITY_PATTERN.fullmatch(str(value)):
+        return _REDACTED
+    return value
+
+
+def _redact_text(value: str) -> str:
+    # 仅按等长映射匹配全角字符，保留原文中未匹配的文字和标点。
+    parts = []
+    end = 0
+    for match in _IDENTITY_PATTERN.finditer(value.translate(_ASCII_EQUIVALENTS)):
+        parts.extend((value[end:match.start()], _REDACTED))
+        end = match.end()
+    parts.append(value[end:])
+    return "".join(parts)

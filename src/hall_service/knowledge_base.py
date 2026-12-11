@@ -64,6 +64,8 @@ _PUNCT = re.compile(r"[\s\u3000-\u303f\uff00-\uff0f\uff1a-\uff20\uff3b-\uff40\uf
 
 # 检索字段权重：标题最具区分度，其次问法，标签只做弱提示。
 _FIELD_WEIGHTS = {"title": 3.0, "question": 2.0, "tags": 1.0}
+_DEFAULT_SEMANTIC_THRESHOLD = 0.70
+_DEFAULT_SEMANTIC_MARGIN = 0.06
 
 
 class KnowledgeDoc(BaseModel):
@@ -197,34 +199,47 @@ class HybridScorer:
         self._bm25 = bm25
         self._embedder = embedder
         self._vector_weight = min(max(vector_weight, 0.0), 1.0) if embedder else 0.0
-        self._doc_vectors: dict[str, list[float]] = {}
+        self._doc_vectors: dict[tuple[str, int], list[float]] = {}
         self._faiss = FaissIndex() if use_faiss else None
         self.query_prefix = ""
 
-    def prepare_vectors(self, doc_texts: dict[str, str]) -> None:
+    def prepare_vectors(self, doc_texts: dict[str, str | Sequence[str]]) -> None:
         if self._embedder is None:
             return
-        self._doc_vectors = {doc_id: list(self._embedder(text)) for doc_id, text in doc_texts.items()}
+        self._doc_vectors = {
+            (doc_id, index): list(self._embedder(text))
+            for doc_id, variants in doc_texts.items()
+            for index, text in enumerate([variants] if isinstance(variants, str) else variants)
+        }
         if self._faiss is not None:
             self._faiss.build(self._doc_vectors)
 
-    def score_all(self, query: str, doc_ids: Iterable[str]) -> dict[str, float]:
+    def score_all(
+        self, query: str, doc_ids: Iterable[str]
+    ) -> tuple[dict[str, float], dict[str, float]]:
+        """返回词面主导的融合分和独立的语义分。"""
         lexical = {doc_id: self._bm25.score(query, doc_id) for doc_id in doc_ids}
-        if self._embedder is None or not self._doc_vectors:
-            return lexical
+        if self._embedder is None or not self._doc_vectors or self._vector_weight == 0:
+            return lexical, {}
         query_vec = list(self._embedder(f"{self.query_prefix}{query}"))
         if self._faiss is not None:
             scores = self._faiss.search(query_vec)
         else:
             scores = {
-                doc_id: sum(a * b for a, b in zip(query_vec, vector, strict=True))
-                for doc_id, vector in self._doc_vectors.items()
+                key: sum(a * b for a, b in zip(query_vec, vector, strict=True))
+                for key, vector in self._doc_vectors.items()
             }
+        semantic: dict[str, float] = {}
+        for (doc_id, _), score in scores.items():
+            cosine = max(0.0, min(1.0, score))
+            semantic[doc_id] = max(semantic.get(doc_id, 0.0), cosine)
         for doc_id, score in lexical.items():
-            cosine = max(0.0, min(1.0, scores[doc_id]))
             if score > 0:
-                lexical[doc_id] = (1 - self._vector_weight) * score + self._vector_weight * cosine
-        return lexical
+                lexical[doc_id] = (
+                    (1 - self._vector_weight) * score
+                    + self._vector_weight * semantic.get(doc_id, 0.0)
+                )
+        return lexical, semantic
 
 
 class FaissIndex:
@@ -236,10 +251,10 @@ class FaissIndex:
 
         self._faiss = faiss
         self._numpy = numpy
-        self._doc_ids: list[str] = []
+        self._doc_ids: list[tuple[str, int]] = []
         self._index = None
 
-    def build(self, vectors: dict[str, list[float]]) -> None:
+    def build(self, vectors: dict[tuple[str, int], list[float]]) -> None:
         self._doc_ids = list(vectors)
         if not self._doc_ids:
             self._index = None
@@ -249,7 +264,7 @@ class FaissIndex:
         self._index = self._faiss.IndexFlatIP(matrix.shape[1])
         self._index.add(matrix)
 
-    def search(self, vector: list[float]) -> dict[str, float]:
+    def search(self, vector: list[float]) -> dict[tuple[str, int], float]:
         if self._index is None:
             return {}
         query = self._numpy.ascontiguousarray([vector], dtype="float32")
@@ -275,10 +290,14 @@ class ApprovedKnowledgeBase:
         max_matched_docs: int = 3,
         use_faiss: bool = False,
         query_prefix: str = "",
+        semantic_threshold: float = _DEFAULT_SEMANTIC_THRESHOLD,
+        semantic_margin: float = _DEFAULT_SEMANTIC_MARGIN,
     ) -> None:
         approved = [d for d in docs if d.status == "approved"]
         self._docs = {d.doc_id: d for d in approved}
         self._threshold_default = threshold
+        self._semantic_threshold = semantic_threshold
+        self._semantic_margin = semantic_margin
         self._max_matched = max_matched_docs
         self._skipped = len(docs) - len(approved)
 
@@ -292,7 +311,10 @@ class ApprovedKnowledgeBase:
         )
         self._scorer.query_prefix = query_prefix
         if embedder is not None:
-            self._scorer.prepare_vectors({d.doc_id: f"{d.title} {d.question}" for d in approved})
+            self._scorer.prepare_vectors({
+                d.doc_id: list(dict.fromkeys([d.title, *d.question_variants]))
+                for d in approved
+            })
 
     # ---- 构造 -------------------------------------------------------------
 
@@ -345,7 +367,7 @@ class ApprovedKnowledgeBase:
 
     # ---- 检索 -------------------------------------------------------------
 
-    def query_approved_kb(self, req: HallQueryRequest, threshold: float) -> HallQueryResult:
+    def query_approved_kb(self, req: HallQueryRequest, threshold: float | None) -> HallQueryResult:
         """按契约返回问答结果；阈值取站点配置 `fallback_threshold`。"""
         query = req.query_text.strip()
         if not query:
@@ -358,17 +380,29 @@ class ApprovedKnowledgeBase:
         if not self._docs:
             return self._fallback("当前没有已审核的知识条目", confidence=0.0)
 
+        combined, semantic = self._scorer.score_all(query, self._docs)
         scored = sorted(
-            ((score, doc_id) for doc_id, score in self._scorer.score_all(query, self._docs).items()),
+            ((min(1.0, self._with_title_bonus(query, doc_id, score)), doc_id)
+             for doc_id, score in combined.items()),
             reverse=True,
         )
         best_score, best_id = scored[0]
-        confidence = round(min(1.0, self._with_title_bonus(query, best_id, best_score)), 4)
-        doc = self._docs[best_id]
         matched = [doc_id for score, doc_id in scored if score >= 0.30][: self._max_matched]
-        effective_threshold = max(0.0, min(1.0, threshold or self._threshold_default))
+        caller_threshold = self._threshold_default if threshold is None else float(threshold)
+        effective_threshold = max(0.0, min(1.0, caller_threshold))
+        runner_up = scored[1][0] if len(scored) > 1 else 0.0
 
-        if confidence < effective_threshold:
+        if best_score < effective_threshold or best_score <= 0.0:
+            semantic_match = self._clear_semantic_match(semantic, effective_threshold)
+            if semantic_match is not None:
+                best_score, best_id = semantic_match
+                matched = [best_id]
+                # 语义路径已按同一打分尺度比较第一和第二候选。
+                runner_up = 0.0
+
+        confidence = round(best_score, 4)
+        doc = self._docs[best_id]
+        if best_score < effective_threshold or best_score <= 0.0:
             return self._fallback(
                 "未在审核知识库中检索到足够匹配的口径",
                 confidence=confidence,
@@ -381,7 +415,6 @@ class ApprovedKnowledgeBase:
                 matched=matched,
                 checklist=doc.checklist,
             )
-        runner_up = scored[1][0] if len(scored) > 1 else 0.0
         if runner_up >= confidence - 0.03 and confidence < 0.85:
             return self._fallback(
                 "问题同时指向多项业务，需工作人员确认具体事项",
@@ -399,6 +432,23 @@ class ApprovedKnowledgeBase:
         )
 
     # ---- 内部工具 ---------------------------------------------------------
+
+    def _clear_semantic_match(
+        self, scores: dict[str, float], effective_threshold: float
+    ) -> tuple[float, str] | None:
+        ranked = sorted(
+            ((score, doc_id) for doc_id, score in scores.items()), reverse=True
+        )
+        if not ranked:
+            return None
+        best_score, _ = ranked[0]
+        next_score = ranked[1][0] if len(ranked) > 1 else 0.0
+        if (
+            best_score >= max(self._semantic_threshold, effective_threshold)
+            and best_score - next_score >= self._semantic_margin
+        ):
+            return ranked[0]
+        return None
 
     def _with_title_bonus(self, query: str, doc_id: str, score: float) -> float:
         """业务名称被完整命中时给一点加成，避免长问句稀释短标题的精确匹配。"""
@@ -473,7 +523,6 @@ def load_default_knowledge_base(
 
     return ApprovedKnowledgeBase.from_yaml_dir(
         root, allow_demo=allow_demo, embedder=embed, use_faiss=True,
-        query_prefix="为这个句子生成表示以用于检索相关文章：",
     )
 
 

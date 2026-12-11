@@ -138,8 +138,43 @@ def test_faiss_hybrid_matches_cosine_and_encodes_each_query_once() -> None:
     bm25.build([("a", {"title": "甲"}), ("b", {"title": "乙"})])
     scorer = HybridScorer(bm25, embed, vector_weight=1, use_faiss=True)
     scorer.prepare_vectors({"a": "甲", "b": "乙"})
-    assert scorer.score_all("乙", ["a", "b"]) == pytest.approx({"a": 0, "b": 1})
+    combined, semantic = scorer.score_all("乙", ["a", "b"])
+    assert combined == semantic == pytest.approx({"a": 0, "b": 1})
     assert inputs == ["甲", "乙", "乙"]
+
+
+def test_zero_caller_threshold_is_not_replaced_by_default() -> None:
+    kb = ApprovedKnowledgeBase([KnowledgeDoc(
+        doc_id="A", title="补办证件", question="驾驶本本找不着了",
+        answer="请向服务窗咨询。", status="approved",
+    )])
+    query = "驾驶本本丢了"
+    assert _ask(kb, query, threshold=0.65).needs_human_review
+    assert not _ask(kb, query, threshold=0.0).needs_human_review
+    assert _ask(kb, "天气", threshold=0.0).needs_human_review
+
+
+def test_semantic_match_requires_margin_and_respects_human_review() -> None:
+    docs = [
+        KnowledgeDoc(doc_id="A", title="甲项", question="甲类", answer="A", status="approved"),
+        KnowledgeDoc(
+            doc_id="B", title="乙项", question="乙类", answer="B", status="approved",
+            requires_human_review=True,
+        ),
+    ]
+    vectors = {
+        "甲项": [1.0, 0.0, 0.0], "甲类": [1.0, 0.0, 0.0],
+        "乙项": [0.0, 1.0, 0.0], "乙类": [0.0, 1.0, 0.0],
+        "近义问题": [1.0, 0.0, 0.0], "审批相关": [0.0, 1.0, 0.0],
+        "含混问题": [0.71, 0.71, 0.0], "无关问题": [0.0, 0.0, 1.0],
+    }
+    kb = ApprovedKnowledgeBase(docs, embedder=vectors.__getitem__)
+    assert _ask(kb, "近义问题").matched_doc_ids == ["A"]
+    assert not _ask(kb, "近义问题").needs_human_review
+    manual = _ask(kb, "审批相关")
+    assert manual.needs_human_review and manual.matched_doc_ids == ["B"]
+    for query in ("含混问题", "无关问题"):
+        assert _ask(kb, query).needs_human_review
 
 
 def test_real_local_bge_with_network_disabled() -> None:
@@ -166,6 +201,11 @@ assert ask("驾驶证到期了怎么换证").matched_doc_ids[0] == "DL-RENEW-EXP
 assert not ask("新车怎么上牌").needs_human_review
 assert ask("今天的天气怎么样").needs_human_review
 assert ask("帮我查一下车主手机号").needs_human_review
+assert kb._index.score("汽车的门牌掉了", "VL-PLATE-REISSUE") == 0.0
+paraphrase = ask("汽车的门牌掉了")
+assert not paraphrase.needs_human_review and paraphrase.matched_doc_ids == ["VL-PLATE-REISSUE"]
+assert ask("我家的狗丢了怎么办").needs_human_review
+assert ask("给手机换卡要准备什么").needs_human_review
 """
     repo_src = Path(__file__).resolve().parents[2] / "src"
     run = subprocess.run(
@@ -223,6 +263,19 @@ def _make_queue(**kwargs) -> DualSourceQueueService:
 
 def test_queue_satisfies_port_contract() -> None:
     assert isinstance(_make_queue(), QueueCallPort)
+
+
+@pytest.mark.parametrize("url", ["file:", "ftp://queue.invalid", "https:///next", "https://queue.invalid:invalid"])
+def test_queue_rejects_non_http_or_invalid_address_at_configuration(url) -> None:
+    with pytest.raises(ValueError, match="HTTP/HTTPS"):
+        _make_queue(api_url=url)
+
+
+def test_queue_rejects_ticket_with_eleven_digits_and_separators() -> None:
+    queue = _make_queue()
+    with pytest.raises(QueueValidationError):
+        queue.submit_manual_call("199-0000-0000", "3", "staff_01", 1000)
+    assert queue.submit_manual_call("A012-3", "3", "staff_01", 1000).ticket_no == "A012-3"
 
 
 def test_queue_manual_roundtrip() -> None:
