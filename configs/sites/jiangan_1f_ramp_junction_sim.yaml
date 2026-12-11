@@ -64,11 +64,31 @@ traffic_publicity:
 perception:
   camera_topic: "/hal/head_stereo_left_fisheye_camera/rgb"
   dedup_window_sec: 10.0
+  # 约 180° 锥桶模拟丁字路口 ROI 初始标定（640x480 图像像素坐标，现场 10 分钟内结合锥桶微调）
+  # 显式定义主道/支道多边形、两点线段停止线与多边形列表区域，直连 load_scene_config()
+  lanes:
+    - roi_id: "ramp_1f_main_lane"
+      polygon: [[60, 100], [580, 100], [580, 460], [60, 460]]
+      allowed_direction: [0.0, -1.0]
+      stop_line: [[80, 390], [560, 390]]
+      stop_line_kind: "signal_stop"
+      max_vehicles: 10
+      is_main: true
+    - roi_id: "ramp_1f_branch_lane"
+      polygon: [[380, 180], [620, 180], [620, 380], [380, 380]]
+      allowed_direction: [-1.0, 0.0]
+      stop_line: [[390, 190], [390, 370]]
+      stop_line_kind: "signal_stop"
+      max_vehicles: 6
+      is_main: false
   roi_polygons:
-    # 约 180° 锥桶模拟丁字路口 ROI 初始标定（现场 10 分钟内结合锥桶微调）
-    stop_line: [[80, 390], [560, 390], [560, 440], [80, 440]]
-    helmet_zone: [[60, 100], [580, 100], [580, 390], [60, 390]]
-    no_parking_zone: [[380, 220], [600, 220], [600, 460], [380, 460]]
+    stop_line: [[80, 390], [560, 390]]
+    helmet_zone:
+      - [[60, 100], [580, 100], [580, 390], [60, 390]]
+    no_parking_zone:
+      - [[380, 220], [600, 220], [600, 460], [380, 460]]
+    obstruction_zone:
+      - [[100, 180], [540, 180], [540, 420], [100, 420]]
 
 patrol:
   map_id: 2

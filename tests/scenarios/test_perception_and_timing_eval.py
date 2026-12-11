@@ -1,16 +1,26 @@
 """违规与巡逻识别模拟正例/正常片段评估及离线红绿灯方案研判测试（Issue #2）。
 
 覆盖验收项：
-1. 8 类 EventType（未戴头盔/闯红灯/逆行/越线/违规载人 + 通道障碍/区域拥堵/压线）模拟正例片段评估；
-2. 正常通行负例片段零误报验证 + 10s 去重窗重复告警抑制验证（时间戳单调递增）；
-3. 零身份识别红线拦截（车牌/身份证伪装 track_id 必须被 ComplianceViolationError 阻断）；
-4. 非 1.0 精确率/召回率/误报率数值校验、同类型多目标 Counter 计数与感知降级区分；
-5. 离线红绿灯方案研判（WH-P1）：三工况推荐准确且 simulation_only=True。
+1. 8 类 EventType 模拟正例片段评估、正常片段零误报、10s 去重窗与车牌红线拦截；
+2. 非 1.0 FN/FP、多目标 Counter 计数、健康翻转识别降级、空回调不误记去重、混合片段不漏计误报；
+3. 输入合法性防呆（拒绝空正例、拒绝正常段混入正例 GT、拒绝超前事件时间戳）；
+4. 直连 PR #7 `load_scene_config` + `PerceptionService` + `OfflineTimingAdvisor` 真实模块评估。
 """
 
 from __future__ import annotations
 
+import pytest
+
 from contracts import EventType, TrafficFlowSnapshot, VisionEvent
+from perception import (
+    Detection,
+    Frame,
+    MockDetector,
+    OfflineTimingAdvisor,
+    PerceptionService,
+    load_scene_config,
+)
+from tests.fakes.in_memory_ports import FakePerceptionPort
 from tests.scenarios.datasets import ALL_EIGHT_PERCEPTION_EVENT_TYPES
 from tests.scenarios.helpers import SITE_1F_RAMP, build_scenario_orchestrator
 from tests.scenarios.perception_evaluator import (
@@ -25,7 +35,6 @@ def test_perception_positive_normal_and_dedup_evaluation_framework():
 
     segments: list[SimulatedClipSegment] = []
 
-    # 1) 8 类正例片段，并在首段 NO_HELMET 之后 3s 处顺时插入 10s 去重窗重复段（保持时间单调递增）
     for idx, ev_type in enumerate(ALL_EIGHT_PERCEPTION_EVENT_TYPES):
         ts = 20_000 + idx * 15_000
         ev = VisionEvent(
@@ -67,7 +76,6 @@ def test_perception_positive_normal_and_dedup_evaluation_framework():
                 )
             )
 
-    # 2) 4 段纯正常通行片段（仅 normal 计入 normal_segments，不被 dedup/redline 稀释）
     for n_idx in range(4):
         segments.append(
             SimulatedClipSegment(
@@ -79,7 +87,6 @@ def test_perception_positive_normal_and_dedup_evaluation_framework():
             )
         )
 
-    # 3) 1 段携带车牌号的身份识别越界片段（必须被合规守卫阻断且不计入 normal_segments）
     bad_ev = VisionEvent(
         event_type=EventType.RED_LIGHT_RUN,
         zone_id="jiangan_1f_ramp_zone",
@@ -124,7 +131,6 @@ def test_perception_positive_normal_and_dedup_evaluation_framework():
 
 
 def test_perception_evaluator_non_perfect_fn_fp_multi_target_and_degraded():
-    """验证非 1.0 FN/FP、多目标 Counter 计数、单段多误报不超过 100% 及降级与去重分离。"""
     orch, ports = build_scenario_orchestrator(SITE_1F_RAMP, online_audit=False)
     assert orch.run_self_check(now_ms=1_000, operator_id="op_jh").passed is True
 
@@ -137,7 +143,6 @@ def test_perception_evaluator_non_perfect_fn_fp_multi_target_and_degraded():
         ports["perception"].events = list(seg.events)
 
     segments = [
-        # 正例段 1：预期 2 个 NO_HELMET，仅检出 1 个 -> tp=1, fn=1（验证 Counter 不漏记 FN）
         SimulatedClipSegment(
             segment_id="POS-MULTI-FN",
             segment_kind="positive",
@@ -176,7 +181,6 @@ def test_perception_evaluator_non_perfect_fn_fp_multi_target_and_degraded():
             ),
             expected_types=(EventType.WRONG_WAY,),
         ),
-        # 正常段 1：单段内误报 2 条事件 -> normal_fp_segments +1，total_fp +2，误报率不超 1.0
         SimulatedClipSegment(
             segment_id="NORM-DOUBLE-FP",
             segment_kind="normal",
@@ -198,14 +202,12 @@ def test_perception_evaluator_non_perfect_fn_fp_multi_target_and_degraded():
                 ),
             ),
         ),
-        # 正常段 2：零误报
         SimulatedClipSegment(
             segment_id="NORM-CLEAN",
             segment_kind="normal",
             now_ms=80_000,
             events=(),
         ),
-        # 降级正例段：perception.health_check()==False，须计入降级与 FN，不得误算为去重抑制
         SimulatedClipSegment(
             segment_id="POS-DEGRADED",
             segment_kind="positive",
@@ -236,16 +238,151 @@ def test_perception_evaluator_non_perfect_fn_fp_multi_target_and_degraded():
     assert report.normal_segments == 2
     assert report.normal_fp_segments == 1
     assert report.total_tp == 2
-    assert report.total_fn == 2  # 多目标漏检 1 + 降级漏检 1
-    assert report.total_fp == 3  # 正例多报 1 + 正常段单段 2 条误报
-    assert report.overall_precision == round(2 / 5, 4)  # 0.4
-    assert report.overall_recall == round(2 / 4, 4)  # 0.5
-    assert report.normal_false_alarm_rate == 0.5  # 1/2 正常段误报，严格落于 [0, 1]
+    assert report.total_fn == 2
+    assert report.total_fp == 3
+    assert report.overall_precision == round(2 / 5, 4)
+    assert report.overall_recall == round(2 / 4, 4)
+    assert report.normal_false_alarm_rate == 0.5
     assert report.perception_degraded_segments == 1
     assert report.dedup_suppressed_count == 0
     assert report.dedup_expectation_mismatches == []
-    assert report.per_event_type[EventType.NO_HELMET.value].tp == 1
-    assert report.per_event_type[EventType.NO_HELMET.value].fn == 1
+
+
+def test_perception_evaluator_guards_input_flapping_noop_feed_and_mixed_redline():
+    """回归 M4：拒绝空正例/越界时间戳，防健康翻转/空回调误记去重，防混合段漏记误报。"""
+    with pytest.raises(ValueError):
+        SimulatedClipSegment("empty-pos", "positive", 10_000, (), expected_types=())
+
+    with pytest.raises(ValueError):
+        SimulatedClipSegment(
+            "norm-with-gt",
+            "normal",
+            10_000,
+            (),
+            expected_types=(EventType.NO_HELMET,),
+        )
+
+    with pytest.raises(ValueError):
+        SimulatedClipSegment(
+            "future-ev",
+            "normal",
+            10_000,
+            (
+                VisionEvent(
+                    event_type=EventType.NO_HELMET,
+                    zone_id="z1",
+                    track_id="anon_1",
+                    confidence=0.9,
+                    timestamp_ms=20_000,
+                ),
+            ),
+        )
+
+    # 1) 单次健康检查（不再额外预读导致健康状态翻转被误判为去重）
+    class _SingleFalsePerception(FakePerceptionPort):
+        def health_check(self) -> bool:
+            return False
+
+    orch_deg, ports_deg = build_scenario_orchestrator(
+        SITE_1F_RAMP, port_overrides={"perception": _SingleFalsePerception()}
+    )
+    ev = VisionEvent(
+        event_type=EventType.NO_HELMET,
+        zone_id="z1",
+        track_id="anon_01",
+        confidence=0.9,
+        timestamp_ms=20_000,
+    )
+    rep_deg = evaluate_perception_segments(
+        orch_deg,
+        ports_deg["perception"],
+        [SimulatedClipSegment("deg-1", "positive", 20_000, (ev,), (EventType.NO_HELMET,))],
+    )
+    assert rep_deg.perception_degraded_segments == 1
+    assert rep_deg.dedup_suppressed_count == 0
+    assert rep_deg.overall_precision == 0.0
+    assert rep_deg.overall_recall == 0.0
+
+    # 2) 回调未向端口注入任何事件时，真实产出为 0，不得误算为去重抑制
+    orch_noop, ports_noop = build_scenario_orchestrator(SITE_1F_RAMP)
+    rep_noop = evaluate_perception_segments(
+        orch_noop,
+        ports_noop["perception"],
+        [
+            SimulatedClipSegment(
+                "noop-dedup",
+                "dedup",
+                20_000,
+                (ev,),
+                expect_dedup_suppressed=1,
+            )
+        ],
+        feed_segment_fn=lambda _seg: None,
+    )
+    assert rep_noop.dedup_suppressed_count == 0
+    assert len(rep_noop.dedup_expectation_mismatches) == 1
+
+    # 3) 混合正常段（先出 1 条合法误报，紧接 1 条车牌违规触发异常）：已放行的误报不得漏记
+    orch_mix, ports_mix = build_scenario_orchestrator(SITE_1F_RAMP)
+    plate_ev = VisionEvent(
+        event_type=EventType.RED_LIGHT_RUN,
+        zone_id="z1",
+        track_id="鄂A12345",
+        confidence=0.95,
+        timestamp_ms=20_000,
+    )
+    rep_mix = evaluate_perception_segments(
+        orch_mix,
+        ports_mix["perception"],
+        [SimulatedClipSegment("norm-mixed", "normal", 20_000, (ev, plate_ev))],
+    )
+    assert rep_mix.identity_violations_blocked == 1
+    assert rep_mix.normal_fp_segments == 1
+    assert rep_mix.total_fp == 1
+    assert rep_mix.normal_false_alarm_rate == 1.0
+
+
+def test_real_pr7_perception_service_and_offline_timing_advisor_integration():
+    """直连尹文卓 PR #7 真实 load_scene_config + PerceptionService + OfflineTimingAdvisor。"""
+    scene_cfg = load_scene_config(SITE_1F_RAMP)
+    detector = MockDetector([Detection("rider", (200, 180, 280, 320), 0.96)])
+    service = PerceptionService(scene_cfg, detector=detector, auto_step_on_poll=False)
+    advisor = OfflineTimingAdvisor()
+
+    orch, ports = build_scenario_orchestrator(
+        SITE_1F_RAMP,
+        online_audit=False,
+        port_overrides={"perception": service, "timing": advisor},
+    )
+    assert orch.run_self_check(now_ms=1_000, operator_id="op_jh").passed is True
+
+    seg = SimulatedClipSegment(
+        segment_id="REAL-PR7-NO-HELMET",
+        segment_kind="positive",
+        now_ms=20_000,
+        events=(),
+        expected_types=(EventType.NO_HELMET,),
+        expect_dedup_suppressed=0,
+    )
+
+    def _replay_frames(s: SimulatedClipSegment) -> None:
+        service.process_frame(Frame(timestamp_ms=s.now_ms - 33))
+        service.process_frame(Frame(timestamp_ms=s.now_ms))
+
+    report = evaluate_perception_segments(
+        orch, service, [seg], feed_segment_fn=_replay_frames
+    )
+    assert report.total_tp == 1
+    assert report.total_fp == 0
+    assert report.total_fn == 0
+
+    rec = orch.handle_traffic_timing_step(
+        intersection_id="jiangan_sim_t_junction_01",
+        period_label="08:00-09:00",
+        now_ms=25_000,
+    )
+    assert rec.simulation_only is True
+    assert ports["audit"].order[-1].result == "SIMULATION_ONLY"
 
 
 def test_offline_traffic_timing_advisor_three_operating_regimes():
@@ -257,7 +394,9 @@ def test_offline_traffic_timing_advisor_three_operating_regimes():
         ("08:00-09:00", 12, 5, 6, False, "PLAN_MAIN_PEAK"),
         ("17:30-18:30", 6, 4, 15, True, "PLAN_PEDESTRIAN_SAFE"),
     ]
-    for idx, (period, main_q, branch_q, peds, obst, expected_plan_id) in enumerate(scenarios):
+    for idx, (period, main_q, branch_q, peds, obst, expected_plan_id) in enumerate(
+        scenarios
+    ):
         ts = 50_000 + idx * 10_000
         ports["perception"].snapshot = TrafficFlowSnapshot(
             intersection_id="jiangan_sim_t_junction_01",

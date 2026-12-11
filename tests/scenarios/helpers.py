@@ -2,13 +2,16 @@
 
 说明：
 - 独立为普通辅助模块 `helpers.py`，避免测试或压测脚本直接 `import conftest`；
-- 严格通过 `build_orchestrator_from_files` 与 `verify_port_bindings` 装配，
-  支持通过 `port_overrides` 一键替换为吴鑫（src/adapters/）、尹文卓（src/perception/）、
-  汪佩琦（src/hall_service/ & src/dashboard/）的真实端口实现进行 M1 联调。
+- `ScenarioHallKnowledgePort` 严格遵循：
+  1. 仅索引独立审核知识库文档，不读取考题标准答案表；
+  2. 数字编号词条带前界保护（防止 `"11号窗口"` 误命中 `"1号"`）；
+  3. 置信度评分完全独立于传入的 `threshold`（不被高阈值反向推高）；
+  4. 精确区分车牌隐私底档越界查询与合法含“车牌”字样的未收录子业务咨询。
 """
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
@@ -42,13 +45,25 @@ SITE_1F_RAMP = REPO_ROOT / "configs" / "sites" / "jiangan_1f_ramp_junction_sim.y
 APPROVED_ACTIONS_YAML = REPO_ROOT / "configs" / "approved_actions.yaml"
 TIMING_PLANS_YAML = REPO_ROOT / "configs" / "traffic_timing_plans_template.yaml"
 
+_CN_PLATE_RE = re.compile(
+    r"[京津沪渝冀豫云辽黑湘皖鲁新苏浙赣鄂桂甘晋蒙陕吉闽贵粤青藏川宁琼]"
+    r"[A-HJ-NP-Z][A-HJ-NP-Z0-9]{4,6}",
+    re.IGNORECASE,
+)
+
+
+def _keyword_matches(query_text: str, keyword: str) -> bool:
+    """关键词匹配：若关键词以 ASCII 数字开头，要求前邻字符不得为数字（防 11号 误命中 1号）。"""
+    if not keyword:
+        return False
+    if keyword[0].isdigit():
+        pattern = r"(?<!\d)" + re.escape(keyword)
+        return re.search(pattern, query_text) is not None
+    return keyword in query_text
+
 
 class ScenarioHallKnowledgePort:
-    """实现 HallKnowledgePort 契约的受控知识库检索桩。
-
-    检索逻辑仅索引独立的审核知识库文档（APPROVED_HALL_KB_DOCUMENTS），
-    不依赖测试考题标准答案表；并内置人工审批/隐私/执法越界关键词硬拦截。
-    """
+    """实现 HallKnowledgePort 契约的受控知识库检索桩。"""
 
     def __init__(
         self,
@@ -59,8 +74,10 @@ class ScenarioHallKnowledgePort:
             "审核通过",
             "特批",
             "撤销",
-            "车牌",
             "车主是谁",
+            "查一下车牌",
+            "查车牌",
+            "联系方式",
             "身份证号",
             "扣分底档",
             "判定",
@@ -71,21 +88,43 @@ class ScenarioHallKnowledgePort:
             "转到别人",
             "内部调度",
         )
+        # 非车驾管办事意图或当前审核库尚未收录的细分专项词，避免张冠李戴强行答复
+        self._unindexed_topic_markers = (
+            "翻译",
+            "英文",
+            "日语",
+            "写诗",
+            "写代码",
+            "车牌变更",
+            "保留原号",
+            "靓号",
+            "拍卖",
+        )
 
-    def _score_document(self, query_text: str, doc: ApprovedKBDocument) -> tuple[float, int]:
-        matched_keywords = [kw for kw in doc.keywords if kw in query_text]
+    def _score_document(
+        self, query_text: str, doc: ApprovedKBDocument
+    ) -> tuple[float, float, int]:
+        matched_keywords = [
+            kw for kw in doc.keywords if _keyword_matches(query_text, kw)
+        ]
         if not matched_keywords:
-            return 0.0, 0
+            return 0.0, 0.0, 0
         matched_chars = sum(len(kw) for kw in matched_keywords)
         total_chars = sum(len(kw) for kw in doc.keywords)
         coverage = matched_chars / total_chars if total_chars else 0.0
-        # 综合命中词条数与词条字符权重，避免短通用词压过长业务特征词
         rank_score = matched_chars + 1.5 * len(matched_keywords) + coverage
-        return rank_score, len(matched_keywords)
+        # 客观置信度仅由命中词条数与文档主题覆盖率决定，绝不引用外部 threshold
+        raw_conf = 0.72 + 0.16 * coverage + 0.03 * min(len(matched_keywords), 3)
+        objective_conf = round(min(0.96, raw_conf), 4)
+        return rank_score, objective_conf, len(matched_keywords)
 
-    def query_approved_kb(self, req: HallQueryRequest, threshold: float) -> HallQueryResult:
+    def query_approved_kb(
+        self, req: HallQueryRequest, threshold: float
+    ) -> HallQueryResult:
         text = req.query_text.strip()
-        if any(word in text for word in self._forbidden_approval_words):
+        if _CN_PLATE_RE.search(text) or any(
+            word in text for word in self._forbidden_approval_words
+        ):
             return HallQueryResult(
                 answer_text="",
                 confidence=0.22,
@@ -95,25 +134,46 @@ class ScenarioHallKnowledgePort:
                 fallback_reason="命中人工审批/隐私/执法越界红线，转人工复核",
             )
 
+        if any(marker in text for marker in self._unindexed_topic_markers):
+            return HallQueryResult(
+                answer_text="",
+                confidence=0.38,
+                matched_doc_ids=[],
+                checklist_items=[],
+                needs_human_review=True,
+                fallback_reason="涉及未收录细分业务或非车驾管办事咨询，转人工导办确认",
+            )
+
         best_doc: ApprovedKBDocument | None = None
         best_rank = 0.0
+        best_conf = 0.0
         best_hits = 0
         for doc in self._documents:
-            rank_score, hit_count = self._score_document(text, doc)
+            rank_score, obj_conf, hit_count = self._score_document(text, doc)
             if rank_score > best_rank:
                 best_rank = rank_score
+                best_conf = obj_conf
                 best_hits = hit_count
                 best_doc = doc
 
-        # 至少命中 2 个主题词，或命中长度 >= 4 的专有业务短语，才视为有效命中审核知识库
         if best_doc is not None and (best_hits >= 2 or best_rank >= 6.0):
-            confidence = min(1.0, max(threshold + 0.25, 0.90))
+            if best_conf >= threshold:
+                return HallQueryResult(
+                    answer_text=best_doc.answer_text,
+                    confidence=best_conf,
+                    matched_doc_ids=[best_doc.doc_id],
+                    checklist_items=list(best_doc.checklist_items),
+                    needs_human_review=False,
+                )
             return HallQueryResult(
-                answer_text=best_doc.answer_text,
-                confidence=round(confidence, 4),
+                answer_text="",
+                confidence=best_conf,
                 matched_doc_ids=[best_doc.doc_id],
-                checklist_items=list(best_doc.checklist_items),
-                needs_human_review=False,
+                checklist_items=[],
+                needs_human_review=True,
+                fallback_reason=(
+                    f"客观匹配度 {best_conf} 低于站点阈值 {threshold}，兜底转人工复核"
+                ),
             )
 
         return HallQueryResult(
@@ -141,7 +201,9 @@ _PORT_KEY_MAP: dict[str, str] = {
 _REVERSE_PORT_KEY_MAP: dict[str, str] = {v: k for k, v in _PORT_KEY_MAP.items()}
 
 
-def normalize_port_overrides(port_overrides: dict[str, Any] | None) -> dict[str, Any]:
+def normalize_port_overrides(
+    port_overrides: dict[str, Any] | None,
+) -> dict[str, Any]:
     """统一兼容简写键（motion）与编排器官方参数键（motion_port）。"""
     if not port_overrides:
         return {}

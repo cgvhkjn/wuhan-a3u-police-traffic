@@ -2,9 +2,11 @@
 
 验证：
 1. `configs/sites/` 至少包含 2 套完整点位配置且全部通过 `orchestrator.cli validate-config`；
-2. 8 楼室内大厅模拟点位与一层门洞坡道路口模拟点位的场地物理约束字段准确区分；
-3. 零代码改动即可基于声明式 YAML 在两套点位间完成 `MissionOrchestrator` 装配与自检闭环；
-4. 任意违规红线开关或超频轮询参数均会被校验 CLI 明确拦截（返回码 1）。
+2. 两套点位配置均可由尹文卓 PR #7 `perception.load_scene_config` 直接无损加载，
+   且车道多边形、两点线段停止线与 helmet/no_parking 多边形区域在像素坐标系下真实有效；
+3. 8 楼室内大厅模拟点位与一层门洞坡道路口模拟点位的场地物理约束字段准确区分；
+4. 零代码改动即可基于声明式 YAML 在两套点位间完成 `MissionOrchestrator` 装配与自检闭环；
+5. 任意违规红线开关或超频轮询参数均会被校验 CLI 明确拦截（返回码 1）。
 """
 
 from __future__ import annotations
@@ -16,6 +18,8 @@ import pytest
 from contracts import HallQueryRequest, LampPhase, SceneMode, SignalLampState
 from orchestrator import load_site_config
 from orchestrator.cli import main as cli_main
+from perception import load_scene_config
+from perception.calibration import lane_of_point
 from tests.scenarios.helpers import (
     APPROVED_ACTIONS_YAML,
     REPO_ROOT,
@@ -54,6 +58,30 @@ def test_all_site_configs_pass_cli_redline_validation():
         assert cfg.polling_guard.nav_poll_interval_sec >= 1.1
 
 
+def test_both_site_configs_load_cleanly_in_pr7_perception_scene_loader():
+    """回归 H1：两套站点 YAML 均可直接装配 PR #7 SceneConfig，且车道、两点停止线与区域几何有效。"""
+    hall_scene = load_scene_config(SITE_8F_HALL)
+    assert hall_scene.scene_id == "wuhan_jiangan_8f_hall_sim"
+    assert len(hall_scene.lanes) >= 1
+    assert hall_scene.lanes[0].stop_line is not None
+    assert len(hall_scene.lanes[0].stop_line) == 2
+    assert lane_of_point(hall_scene, (320, 400)) is not None
+    assert hall_scene.zone_for((320, 260)) is not None
+    assert len(hall_scene.zones_of_kind("helmet_zone")) >= 1
+    assert len(hall_scene.zones_of_kind("no_parking_zone")) >= 1
+
+    ramp_scene = load_scene_config(SITE_1F_RAMP)
+    assert ramp_scene.scene_id == "wuhan_jiangan_1f_ramp_junction_sim"
+    assert len(ramp_scene.lanes) >= 2  # 主干道 + 门洞支路
+    for lane in ramp_scene.lanes:
+        assert lane.stop_line is not None
+        assert len(lane.stop_line) == 2
+    assert lane_of_point(ramp_scene, (320, 390)) is not None
+    assert ramp_scene.zone_for((300, 240)) is not None
+    assert len(ramp_scene.zones_of_kind("helmet_zone")) >= 1
+    assert len(ramp_scene.zones_of_kind("no_parking_zone")) >= 1
+
+
 def test_two_site_configs_capture_distinct_jiangan_venue_constraints():
     hall_cfg = load_site_config(SITE_8F_HALL)
     ramp_cfg = load_site_config(SITE_1F_RAMP)
@@ -70,7 +98,6 @@ def test_two_site_configs_capture_distinct_jiangan_venue_constraints():
 
 
 def test_declarative_cross_site_migration_smoke_between_8f_and_1f():
-    # 点位 1：8 楼室内大厅模拟点位自检 + 受控问答闭环
     orch_hall, _ = build_scenario_orchestrator(SITE_8F_HALL)
     hall_check = orch_hall.run_self_check(now_ms=1_000, operator_id="op_jh")
     assert hall_check.passed is True
@@ -82,7 +109,6 @@ def test_declarative_cross_site_migration_smoke_between_8f_and_1f():
     assert qa_res.needs_human_review is False
     assert orch_hall.get_runtime_snapshot()["site_id"] == "wuhan_jiangan_8f_hall_sim"
 
-    # 点位 2：仅切换 YAML 路径迁移至一层门洞坡道路口点位，零代码修改完成宣传+配时研判闭环
     orch_ramp, ramp_ports = build_scenario_orchestrator(SITE_1F_RAMP)
     ramp_check = orch_ramp.run_self_check(now_ms=2_000, operator_id="op_jh")
     assert ramp_check.passed is True
@@ -99,7 +125,10 @@ def test_declarative_cross_site_migration_smoke_between_8f_and_1f():
         now_ms=3_000,
     )
     assert rec.simulation_only is True
-    assert orch_ramp.get_runtime_snapshot()["site_id"] == "wuhan_jiangan_1f_ramp_junction_sim"
+    assert (
+        orch_ramp.get_runtime_snapshot()["site_id"]
+        == "wuhan_jiangan_1f_ramp_junction_sim"
+    )
 
 
 @pytest.mark.parametrize(
@@ -120,6 +149,14 @@ def test_declarative_cross_site_migration_smoke_between_8f_and_1f():
         (
             "site:\n  site_id: bad4\n  site_name: bad4\n"
             "polling_guard:\n  alert_poll_interval_sec: 1.0\n"
+        ),
+        (
+            "site:\n  site_id: bad5\n  site_name: bad5\n"
+            "polling_guard:\n  audio_poll_interval_sec: 1.0\n"
+        ),
+        (
+            "site:\n  site_id: bad6\n  site_name: bad6\n"
+            "polling_guard:\n  nav_poll_interval_sec: 1.0\n"
         ),
     ],
 )
