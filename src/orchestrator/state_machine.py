@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import uuid
 from dataclasses import dataclass
 
@@ -99,6 +100,8 @@ class MissionOrchestrator:
             prefer_offline_audio=config.prefer_offline_audio,
         )
 
+        self._lock = threading.RLock()
+        self._state_epoch: int = 0
         self._scene: SceneMode = SceneMode.IDLE
         self._owner: ControlOwner = ControlOwner.AUTO
         self._active_nav_task_id: str | None = None
@@ -109,14 +112,18 @@ class MissionOrchestrator:
 
     def get_runtime_snapshot(self) -> dict:
         """向看板（src/dashboard/）与 8 小时压测脚本提供统一运行态与 worken 指标快照。"""
+        with self._lock:
+            scene_val = self._scene.value
+            owner_val = self._owner.value
+            nav_task_id = self._active_nav_task_id
         snap: WorkenMetricsSnapshot = self.metrics.snapshot()
         return {
             "site_id": self.config.site_id,
             "robot_model": self.config.robot_model,
-            "scene": self._scene.value,
-            "control_owner": self._owner.value,
+            "scene": scene_val,
+            "control_owner": owner_val,
             "active_trace_id": self.executor.active_trace_id,
-            "active_nav_task_id": self._active_nav_task_id,
+            "active_nav_task_id": nav_task_id,
             "pending_audit_logs": self._audit.pending_count(),
             "metrics": {
                 "total_executions": snap.total_executions,
@@ -133,15 +140,18 @@ class MissionOrchestrator:
 
     @property
     def scene(self) -> SceneMode:
-        return self._scene
+        with self._lock:
+            return self._scene
 
     @property
     def control_owner(self) -> ControlOwner:
-        return self._owner
+        with self._lock:
+            return self._owner
 
     @property
     def active_nav_task_id(self) -> str | None:
-        return self._active_nav_task_id
+        with self._lock:
+            return self._active_nav_task_id
 
     def _log(
         self,
@@ -154,12 +164,15 @@ class MissionOrchestrator:
         human_review_required: bool = False,
         human_annotation: str = "",
         metadata: dict | None = None,
+        scene_override: SceneMode | None = None,
     ) -> AuditLogEntry:
+        with self._lock:
+            log_scene = scene_override if scene_override is not None else self._scene
         entry = AuditLogEntry(
             event_id=f"evt_{uuid.uuid4().hex[:12]}",
             timestamp_ms=now_ms,
             site_id=self.config.site_id,
-            scene=self._scene,
+            scene=log_scene,
             category=category,
             summary=summary,
             result=result,
@@ -174,7 +187,7 @@ class MissionOrchestrator:
             self.metrics.record_human_review_item()
         return entry
 
-    def _assert_auto_ready(self) -> None:
+    def _assert_auto_ready_locked(self) -> None:
         if self._scene == SceneMode.ESTOP:
             raise RuntimeError("系统处于急停锁定状态，须先清除异常并经人工确认后恢复")
         if self._owner == ControlOwner.HUMAN or self._scene == SceneMode.MANUAL_OVERRIDE:
@@ -182,17 +195,28 @@ class MissionOrchestrator:
         if self._scene == SceneMode.FAULT:
             raise RuntimeError("系统处于故障停机状态，须人工确认恢复")
 
+    def _assert_auto_ready(self) -> None:
+        with self._lock:
+            self._assert_auto_ready_locked()
+
+    def _assert_not_preempted_locked(self, expected_epoch: int) -> None:
+        """在慢外部 IO 返回后二次校验状态，防止并发急停、人工接管或手动停止被覆写。"""
+        self._assert_auto_ready_locked()
+        if self._state_epoch != expected_epoch and self._scene == SceneMode.PAUSED:
+            raise RuntimeError("执行期间收到手动停止指令，当前操作已中止")
+
     def run_self_check(self, now_ms: int, operator_id: str) -> SelfCheckReport:
         """启动前自检：核验硬件端口、感知、本地日志与急停状态。"""
-        prev_scene = self._scene
-        if prev_scene == SceneMode.ESTOP:
-            return SelfCheckReport(
-                passed=False,
-                checks={"estop_clear": False},
-                details={"estop_clear": "急停未解除"},
-            )
+        with self._lock:
+            if self._scene == SceneMode.ESTOP:
+                return SelfCheckReport(
+                    passed=False,
+                    checks={"estop_clear": False},
+                    details={"estop_clear": "急停未解除"},
+                )
+            self._scene = SceneMode.SELF_CHECK
+            epoch = self._state_epoch
 
-        self._scene = SceneMode.SELF_CHECK
         estop_state = self._safety.get_emergency_state()
         checks = {
             "compliance": True,
@@ -205,7 +229,13 @@ class MissionOrchestrator:
         }
         details = {k: ("OK" if v else "FAILED") for k, v in checks.items()}
         passed = all(checks.values())
-        self._scene = SceneMode.IDLE if passed else SceneMode.FAULT
+        with self._lock:
+            if self._state_epoch != epoch or self._scene == SceneMode.ESTOP:
+                checks["estop_clear"] = False
+                details["estop_clear"] = "自检期间触发急停或状态变更"
+                passed = False
+            else:
+                self._scene = SceneMode.IDLE if passed else SceneMode.FAULT
         self._log(
             now_ms=now_ms,
             category="self_check",
@@ -219,28 +249,36 @@ class MissionOrchestrator:
 
     def start_scene(self, target_scene: SceneMode, operator_id: str, now_ms: int) -> SceneMode:
         """由授权工作人员下发进入指定业务场景。"""
-        self._assert_auto_ready()
-        if target_scene in (SceneMode.ESTOP, SceneMode.FAULT, SceneMode.MANUAL_OVERRIDE):
-            raise ValueError("请通过专用安全/接管接口进入安全状态")
-        self._scene = target_scene
+        with self._lock:
+            self._assert_auto_ready_locked()
+            if target_scene in (SceneMode.ESTOP, SceneMode.FAULT, SceneMode.MANUAL_OVERRIDE):
+                raise ValueError("请通过专用安全/接管接口进入安全状态")
+            self._scene = target_scene
+            scene_after = self._scene
         self._log(
             now_ms=now_ms,
             category="scene_switch",
             summary=f"进入场景 {target_scene.value}",
             result="SUCCESS",
             human_annotation=f"操作员 {operator_id} 下发任务",
+            scene_override=scene_after,
         )
-        return self._scene
+        return scene_after
 
     def stop_current_execution(self, operator_id: str, now_ms: int, reason: str = "手动停止") -> None:
         """随时停止当前动作、语音与活跃导航（对应 04-01 与 04-03）。"""
+        with self._lock:
+            self._state_epoch += 1
+            nav_task_id = self._active_nav_task_id
+            self._active_nav_task_id = None
+            if self._scene not in (SceneMode.ESTOP, SceneMode.MANUAL_OVERRIDE):
+                self._scene = SceneMode.PAUSED
+            scene_after = self._scene
+
         stop_info = self.executor.stop_immediately()
         nav_cancelled = False
-        if self._active_nav_task_id:
-            nav_cancelled = self._nav.cancel_task(self._active_nav_task_id)
-            self._active_nav_task_id = None
-        if self._scene not in (SceneMode.ESTOP, SceneMode.MANUAL_OVERRIDE):
-            self._scene = SceneMode.PAUSED
+        if nav_task_id:
+            nav_cancelled = self._nav.cancel_task(nav_task_id)
         self._log(
             now_ms=now_ms,
             category="manual_stop",
@@ -248,6 +286,7 @@ class MissionOrchestrator:
             result="STOPPED",
             human_annotation=f"操作员 {operator_id} 执行随时停止",
             metadata={**stop_info, "nav_cancelled": nav_cancelled},
+            scene_override=scene_after,
         )
 
     def handle_traffic_publicity_step(
@@ -256,7 +295,9 @@ class MissionOrchestrator:
         command: AuthorizedCommand | None = None,
     ) -> ArbitrationDecision:
         """隔离区标准动作与文明劝导仲裁（灯态新鲜度校验 + 指令冲突检测）。"""
-        self._assert_auto_ready()
+        with self._lock:
+            self._assert_auto_ready_locked()
+            epoch = self._state_epoch
 
         # 1. 校验人工指令合法性
         if command is not None:
@@ -264,21 +305,30 @@ class MissionOrchestrator:
                 verify_authorized_command(command)
             except ComplianceViolationError as exc:
                 self.executor.stop_immediately()
-                self._scene = SceneMode.PAUSED
+                with self._lock:
+                    if self._scene not in (SceneMode.ESTOP, SceneMode.MANUAL_OVERRIDE):
+                        self._scene = SceneMode.PAUSED
+                        self._state_epoch += 1
+                    scene_after = self._scene
                 self._log(
                     now_ms=now_ms,
                     category="command_rejected",
                     summary=str(exc),
                     result="BLOCKED",
                     human_review_required=True,
+                    scene_override=scene_after,
                 )
-                return ArbitrationDecision(False, str(exc), self._scene)
+                return ArbitrationDecision(False, str(exc), scene_after)
 
-        # 2. 读取并校验测试灯态新鲜度
+        # 2. 锁外读取并校验测试灯态新鲜度
         lamp = self._signal.get_latest_lamp_state()
         if not lamp.is_fresh(now_ms, self.config.signal_ttl_sec):
             self.executor.stop_immediately()
-            self._scene = SceneMode.FAULT
+            with self._lock:
+                self._assert_not_preempted_locked(epoch)
+                self._scene = SceneMode.FAULT
+                self._state_epoch += 1
+                scene_after = self._scene
             self.metrics.record_fault()
             reason = f"测试信号灯态失效或超时（phase={lamp.phase.value}, age_ms={now_ms - lamp.timestamp_ms}）"
             self._log(
@@ -287,8 +337,9 @@ class MissionOrchestrator:
                 summary=reason,
                 result="STOPPED_AND_REPORTED",
                 human_review_required=True,
+                scene_override=scene_after,
             )
-            return ArbitrationDecision(False, reason, self._scene)
+            return ArbitrationDecision(False, reason, scene_after)
 
         # 3. 仲裁灯态与人工指令是否冲突
         if (
@@ -298,7 +349,11 @@ class MissionOrchestrator:
             and command.target_phase != lamp.phase
         ):
             self.executor.stop_immediately()
-            self._scene = SceneMode.PAUSED
+            with self._lock:
+                self._assert_not_preempted_locked(epoch)
+                self._scene = SceneMode.PAUSED
+                self._state_epoch += 1
+                scene_after = self._scene
             reason = (
                 f"灯态与人工指令冲突：测试灯态={lamp.phase.value}，指令目标={command.target_phase.value}，已停止错误引导"
             )
@@ -309,12 +364,16 @@ class MissionOrchestrator:
                 result="STOPPED_AND_REPORTED",
                 human_review_required=True,
                 human_annotation=f"指令来源：{command.operator_id}",
+                scene_override=scene_after,
             )
-            return ArbitrationDecision(False, reason, self._scene)
+            return ArbitrationDecision(False, reason, scene_after)
 
-        # 4. 匹配交警审核通过的动作话术单元并同步执行
+        # 4. 匹配交警审核通过的动作话术单元并在锁内二次校验后同步执行
         unit = self._resolve_action_unit(lamp.phase, command.action_id if command else None)
         if unit is None:
+            with self._lock:
+                self._assert_not_preempted_locked(epoch)
+                scene_after = self._scene
             reason = f"未找到与灯态 {lamp.phase.value} 匹配的审核动作单元"
             self._log(
                 now_ms=now_ms,
@@ -322,12 +381,23 @@ class MissionOrchestrator:
                 summary=reason,
                 result="SKIPPED",
                 human_review_required=True,
+                scene_override=scene_after,
             )
-            return ArbitrationDecision(False, reason, self._scene)
+            return ArbitrationDecision(False, reason, scene_after)
+
+        with self._lock:
+            self._assert_not_preempted_locked(epoch)
+            self._scene = SceneMode.TRAFFIC_PUBLICITY
 
         network_online = self.config.network_mode == "online_lan"
         receipt = self.executor.execute_unit(unit, network_online=network_online)
-        self._scene = SceneMode.TRAFFIC_PUBLICITY
+
+        with self._lock:
+            if self._state_epoch != epoch:
+                self.executor.stop_immediately()
+                self._assert_not_preempted_locked(epoch)
+            scene_after = self._scene
+
         self.metrics.record_execution(
             success=(receipt.motion_accepted and receipt.audio_accepted),
             duration_ms=unit.duration_ms,
@@ -345,8 +415,9 @@ class MissionOrchestrator:
                 "audio_mode": receipt.audio_mode,
                 "start_skew_ms": receipt.start_skew_ms,
             },
+            scene_override=scene_after,
         )
-        return ArbitrationDecision(True, "同步执行成功", self._scene, receipt=receipt)
+        return ArbitrationDecision(True, "同步执行成功", scene_after, receipt=receipt)
 
     def _resolve_action_unit(
         self, lamp_phase: LampPhase, requested_action_id: str | None
@@ -363,12 +434,15 @@ class MissionOrchestrator:
 
     def handle_hall_query(self, req: HallQueryRequest) -> HallQueryResult:
         """车管大厅窗口业务辅助办理（WH-B1）：仅依据审核知识库答复，越界必转人工。"""
-        self._assert_auto_ready()
-        if self._hall_kb is None:
-            raise RuntimeError("未注入 HallKnowledgePort（由汪佩琦 src/hall_service/ 实现）")
+        with self._lock:
+            self._assert_auto_ready_locked()
+            if self._hall_kb is None:
+                raise RuntimeError("未注入 HallKnowledgePort（由汪佩琦 src/hall_service/ 实现）")
+            hall_kb = self._hall_kb
+            epoch = self._state_epoch
 
-        self._scene = SceneMode.HALL_SERVICE
-        res = self._hall_kb.query_approved_kb(req, threshold=self.config.fallback_threshold)
+        # 慢检索/BGE 推理放在锁外，确保急停零阻塞
+        res = hall_kb.query_approved_kb(req, threshold=self.config.fallback_threshold)
         if res.needs_human_review or res.confidence < self.config.fallback_threshold:
             fallback_text = "该事项涉及人工审核或超出当前审核知识库范围，请前往咨询台由工作人员为您办理确认。"
             res = HallQueryResult(
@@ -380,11 +454,21 @@ class MissionOrchestrator:
                 fallback_reason=res.fallback_reason or "置信度低于阈值或涉及人工审核边界",
             )
 
+        with self._lock:
+            self._assert_not_preempted_locked(epoch)
+            self._scene = SceneMode.HALL_SERVICE
+
         ok, trace_id, audio_mode = self.executor.speak_only(
             text=res.answer_text,
             network_online=(self.config.network_mode == "online_lan"),
             trace_prefix="hall_qa",
         )
+        with self._lock:
+            if self._state_epoch != epoch:
+                self.executor.stop_immediately()
+                self._assert_not_preempted_locked(epoch)
+            scene_after = self._scene
+
         self._log(
             now_ms=req.timestamp_ms,
             category="hall_query",
@@ -393,6 +477,7 @@ class MissionOrchestrator:
             trace_id=trace_id,
             human_review_required=res.needs_human_review,
             metadata={"confidence": res.confidence, "audio_mode": audio_mode, "docs": res.matched_doc_ids},
+            scene_override=scene_after,
         )
         return res
 
@@ -400,16 +485,25 @@ class MissionOrchestrator:
         self, now_ms: int, manual_call: QueueCallRecord | None = None
     ) -> QueueCallRecord | None:
         """车管所双源叫号服务（WH-B2）：支持授权接口或工作人员后台录入。"""
-        self._assert_auto_ready()
+        with self._lock:
+            self._assert_auto_ready_locked()
+            epoch = self._state_epoch
+            queue_port = self._queue
+            if manual_call is None and queue_port is None:
+                raise RuntimeError("未注入 QueueCallPort（由汪佩琦 src/hall_service/ 实现）")
+
         record = manual_call
         if record is None:
-            if self._queue is None:
-                raise RuntimeError("未注入 QueueCallPort（由汪佩琦 src/hall_service/ 实现）")
-            record = self._queue.fetch_next_call()
+            # 外部叫号 HTTP 拉取放在锁外，避免阻塞急停
+            assert queue_port is not None
+            record = queue_port.fetch_next_call()
         if record is None:
             return None
 
-        self._scene = SceneMode.HALL_SERVICE
+        with self._lock:
+            self._assert_not_preempted_locked(epoch)
+            self._scene = SceneMode.HALL_SERVICE
+
         win = self._windows.get(record.window_id)
         hint = win.direction_hint if win else f"请前往 {record.window_id} 号窗口等候办理"
         win_label = win.label if win else f"{record.window_id}号窗口"
@@ -420,6 +514,12 @@ class MissionOrchestrator:
             network_online=(self.config.network_mode == "online_lan"),
             trace_prefix=f"queue_{record.ticket_no}",
         )
+        with self._lock:
+            if self._state_epoch != epoch:
+                self.executor.stop_immediately()
+                self._assert_not_preempted_locked(epoch)
+            scene_after = self._scene
+
         annotation = (
             f"工作人员 {record.operator_id} 后台录入测试叫号"
             if record.source == QueueSource.MANUAL
@@ -433,16 +533,20 @@ class MissionOrchestrator:
             trace_id=trace_id,
             human_annotation=annotation,
             metadata={"source": record.source.value, "window_id": record.window_id, "audio_mode": audio_mode},
+            scene_override=scene_after,
         )
         return record
 
     def handle_vision_events(self, now_ms: int) -> list[VisionEvent]:
         """处理隔离路口违规与巡逻感知事件（去重 + 合规校验 + 推人工复核）。"""
-        self._assert_auto_ready()
-        if self._perception is None:
+        with self._lock:
+            self._assert_auto_ready_locked()
+            perception = self._perception
+            epoch = self._state_epoch
+        if perception is None:
             return []
 
-        if not self._perception.health_check():
+        if not perception.health_check():
             self._log(
                 now_ms=now_ms,
                 category="perception_unavailable",
@@ -454,14 +558,17 @@ class MissionOrchestrator:
 
         dedup_ms = int(self.config.dedup_window_sec * 1000)
         accepted: list[VisionEvent] = []
-        for event in self._perception.poll_events():
+        raw_events = perception.poll_events()
+        for event in raw_events:
             verify_vision_event_anonymous(event)
             dedup_key = (event.event_type.value, event.zone_id, event.track_id)
-            prev_ts = self._recent_vision_keys.get(dedup_key)
-            if prev_ts is not None and (now_ms - prev_ts) < dedup_ms:
-                continue
-
-            self._recent_vision_keys[dedup_key] = now_ms
+            with self._lock:
+                self._assert_not_preempted_locked(epoch)
+                prev_ts = self._recent_vision_keys.get(dedup_key)
+                if prev_ts is not None and (now_ms - prev_ts) < dedup_ms:
+                    continue
+                self._recent_vision_keys[dedup_key] = now_ms
+                scene_after = self._scene
             accepted.append(event)
 
             reminder_unit = self._actions.get("helmet_reminder")
@@ -471,6 +578,10 @@ class MissionOrchestrator:
                     reminder_unit,
                     network_online=(self.config.network_mode == "online_lan"),
                 )
+                with self._lock:
+                    if self._state_epoch != epoch:
+                        self.executor.stop_immediately()
+                        self._assert_not_preempted_locked(epoch)
                 trace_id = receipt.trace_id
 
             self._log(
@@ -487,6 +598,7 @@ class MissionOrchestrator:
                     "track_id": event.track_id,
                     "confidence": event.confidence,
                 },
+                scene_override=scene_after,
             )
         return accepted
 
@@ -494,11 +606,22 @@ class MissionOrchestrator:
         self, map_id: int, target_id: int, operator_id: str, now_ms: int
     ) -> tuple[bool, str]:
         """下发单段自主巡逻导航目标点（保存 task_id 以便暂停/急停取消）。"""
-        self._assert_auto_ready()
+        with self._lock:
+            self._assert_auto_ready_locked()
+            epoch = self._state_epoch
+
         ok, task_id = self._nav.navigate_to_goal(map_id=map_id, target_id=target_id, task_id=0)
-        if ok:
-            self._scene = SceneMode.PATROL
-            self._active_nav_task_id = task_id
+
+        with self._lock:
+            if self._state_epoch != epoch:
+                if ok and task_id:
+                    self._nav.cancel_task(task_id)
+                self._assert_not_preempted_locked(epoch)
+            if ok:
+                self._scene = SceneMode.PATROL
+                self._active_nav_task_id = task_id
+            scene_after = self._scene
+
         self._log(
             now_ms=now_ms,
             category="patrol_nav",
@@ -506,6 +629,7 @@ class MissionOrchestrator:
             result="RUNNING" if ok else "FAILED",
             human_annotation=f"操作员 {operator_id} 启动巡逻点位",
             metadata={"task_id": task_id},
+            scene_override=scene_after,
         )
         return ok, task_id
 
@@ -513,17 +637,26 @@ class MissionOrchestrator:
         self, intersection_id: str, period_label: str, now_ms: int
     ) -> TimingRecommendation:
         """武汉加分项 WH-P1：基于交警离线红绿灯方案与匿名车流输出模拟配时建议。"""
-        self._assert_auto_ready()
-        if self._perception is None or self._timing_advisor is None:
-            raise RuntimeError("未注入 PerceptionPort 或 TrafficTimingAdvisorPort（由尹文卓实现）")
-        if not self._timing_plans:
-            raise RuntimeError("离线红绿灯方案库为空，请先加载交警队离线方案文档")
+        with self._lock:
+            self._assert_auto_ready_locked()
+            if self._perception is None or self._timing_advisor is None:
+                raise RuntimeError("未注入 PerceptionPort 或 TrafficTimingAdvisorPort（由尹文卓实现）")
+            if not self._timing_plans:
+                raise RuntimeError("离线红绿灯方案库为空，请先加载交警队离线方案文档")
+            perception = self._perception
+            timing_advisor = self._timing_advisor
+            plans = list(self._timing_plans)
+            epoch = self._state_epoch
 
-        snapshot = self._perception.get_flow_snapshot(intersection_id, period_label)
-        rec = self._timing_advisor.recommend_plan(snapshot, self._timing_plans)
+        snapshot = perception.get_flow_snapshot(intersection_id, period_label)
+        rec = timing_advisor.recommend_plan(snapshot, plans)
         verify_timing_recommendation(rec)
 
-        self._scene = SceneMode.TRAFFIC_TIMING
+        with self._lock:
+            self._assert_not_preempted_locked(epoch)
+            self._scene = SceneMode.TRAFFIC_TIMING
+            scene_after = self._scene
+
         self._log(
             now_ms=now_ms,
             category="traffic_timing_recommendation",
@@ -538,16 +671,18 @@ class MissionOrchestrator:
                 "main_queue_len": snapshot.main_queue_len,
                 "pedestrian_count": snapshot.pedestrian_count,
             },
+            scene_override=scene_after,
         )
         return rec
 
     def poll_safety_monitors(self, now_ms: int) -> bool:
         """遵守 AimDK ≤ 0.2 Hz 轮询红线监控急停与 HDS 致命告警。返回 True 表示触发急停。"""
         min_gap_ms = int(self.config.polling_guard.alert_poll_interval_sec * 1000)
-        if self._last_safety_poll_ms is not None and (now_ms - self._last_safety_poll_ms) < min_gap_ms:
-            return self._scene == SceneMode.ESTOP
+        with self._lock:
+            if self._last_safety_poll_ms is not None and (now_ms - self._last_safety_poll_ms) < min_gap_ms:
+                return self._scene == SceneMode.ESTOP
+            self._last_safety_poll_ms = now_ms
 
-        self._last_safety_poll_ms = now_ms
         estop_state = self._safety.get_emergency_state()
         if estop_state.is_triggered:
             self.trigger_estop(
@@ -574,16 +709,20 @@ class MissionOrchestrator:
         operator_id: str = "",
         trigger_software: bool = True,
     ) -> None:
-        """最高优先级急停：立即停止动作、语音、导航并锁定至人工确认恢复。"""
+        """最高优先级急停：立即锁定状态并停止动作、语音、导航至人工确认恢复。"""
+        with self._lock:
+            self._scene = SceneMode.ESTOP
+            self._owner = ControlOwner.HUMAN
+            self._state_epoch += 1
+            nav_task_id = self._active_nav_task_id
+            self._active_nav_task_id = None
+
         sw_ok = self._safety.trigger_software_estop() if trigger_software else True
         stop_info = self.executor.stop_immediately()
         nav_cancelled = False
-        if self._active_nav_task_id:
-            nav_cancelled = self._nav.cancel_task(self._active_nav_task_id)
-            self._active_nav_task_id = None
+        if nav_task_id:
+            nav_cancelled = self._nav.cancel_task(nav_task_id)
 
-        self._scene = SceneMode.ESTOP
-        self._owner = ControlOwner.HUMAN
         self.metrics.record_estop()
         self._log(
             now_ms=now_ms,
@@ -598,20 +737,25 @@ class MissionOrchestrator:
                 "nav_cancelled": nav_cancelled,
                 **stop_info,
             },
+            scene_override=SceneMode.ESTOP,
         )
 
     def takeover_manual(self, operator_id: str, reason: str, now_ms: int) -> None:
         """人工接管控制权：立即停止自动执行并交由执勤人员接管。"""
-        if self._scene == SceneMode.ESTOP:
-            return
-        stop_info = self.executor.stop_immediately()
-        nav_cancelled = False
-        if self._active_nav_task_id:
-            nav_cancelled = self._nav.cancel_task(self._active_nav_task_id)
+        with self._lock:
+            if self._scene == SceneMode.ESTOP:
+                return
+            self._owner = ControlOwner.HUMAN
+            self._scene = SceneMode.MANUAL_OVERRIDE
+            self._state_epoch += 1
+            nav_task_id = self._active_nav_task_id
             self._active_nav_task_id = None
 
-        self._owner = ControlOwner.HUMAN
-        self._scene = SceneMode.MANUAL_OVERRIDE
+        stop_info = self.executor.stop_immediately()
+        nav_cancelled = False
+        if nav_task_id:
+            nav_cancelled = self._nav.cancel_task(nav_task_id)
+
         self.metrics.record_manual_takeover()
         self._log(
             now_ms=now_ms,
@@ -621,12 +765,16 @@ class MissionOrchestrator:
             human_review_required=True,
             human_annotation=f"操作员 {operator_id} 接管控制权",
             metadata={"nav_cancelled": nav_cancelled, **stop_info},
+            scene_override=SceneMode.MANUAL_OVERRIDE,
         )
 
     def confirm_recovery(self, operator_id: str, note: str, now_ms: int) -> bool:
         """人工确认恢复：核查底层急停已解除后，方可将控制权归还自动状态机。"""
         if not operator_id.strip():
             raise ValueError("恢复自动作业必须提供授权操作员编号")
+
+        with self._lock:
+            epoch_before = self._state_epoch
 
         estop_state = self._safety.get_emergency_state()
         if estop_state.is_triggered:
@@ -640,13 +788,34 @@ class MissionOrchestrator:
             )
             return False
 
-        self._scene = SceneMode.IDLE
-        self._owner = ControlOwner.AUTO
+        with self._lock:
+            if self._state_epoch != epoch_before and self._scene == SceneMode.ESTOP:
+                # 核查期间并发触发了新的急停，拒绝误恢复
+                blocked = True
+            else:
+                self._scene = SceneMode.IDLE
+                self._owner = ControlOwner.AUTO
+                self._state_epoch += 1
+                blocked = False
+
+        if blocked:
+            self._log(
+                now_ms=now_ms,
+                category="recovery_blocked",
+                summary="恢复被拒绝：核查期间触发了新的急停锁定",
+                result="REJECTED",
+                human_review_required=True,
+                human_annotation=f"操作员 {operator_id} 尝试恢复被新急停拦截",
+                scene_override=SceneMode.ESTOP,
+            )
+            return False
+
         self._log(
             now_ms=now_ms,
             category="manual_recovery",
             summary=f"人工确认清除异常并恢复待机：{note}",
             result="RECOVERED",
             human_annotation=f"操作员 {operator_id} 现场确认恢复",
+            scene_override=SceneMode.IDLE,
         )
         return True

@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import math
+import threading
 from dataclasses import dataclass, field
 
 
@@ -26,7 +27,7 @@ class WorkenMetricsSnapshot:
 
 @dataclass
 class WorkenMetricsTracker:
-    """轻量内存指标累计器，可由看板（src/dashboard/）或 8 小时压测（tests/soak/）定期快照导出。"""
+    """轻量内存指标累计器，线程安全，可由看板（src/dashboard/）或 8 小时压测定期快照导出。"""
 
     total_executions: int = 0
     successful_executions: int = 0
@@ -36,43 +37,53 @@ class WorkenMetricsTracker:
     manual_takeover_count: int = 0
     human_review_pending_count: int = 0
     _skew_samples_ms: list[float] = field(default_factory=list)
+    _lock: threading.RLock = field(
+        default_factory=threading.RLock, init=False, repr=False, compare=False
+    )
 
     def record_execution(self, success: bool, duration_ms: int = 0, skew_ms: float | None = None) -> None:
-        self.total_executions += 1
-        if success:
-            self.successful_executions += 1
-            self.worken_active_ms += max(0, duration_ms)
-        if skew_ms is not None:
-            self._skew_samples_ms.append(float(skew_ms))
+        with self._lock:
+            self.total_executions += 1
+            if success:
+                self.successful_executions += 1
+                self.worken_active_ms += max(0, duration_ms)
+            if skew_ms is not None:
+                self._skew_samples_ms.append(float(skew_ms))
 
     def record_fault(self) -> None:
-        self.fault_count += 1
+        with self._lock:
+            self.fault_count += 1
 
     def record_estop(self) -> None:
-        self.estop_count += 1
+        with self._lock:
+            self.estop_count += 1
 
     def record_manual_takeover(self) -> None:
-        self.manual_takeover_count += 1
+        with self._lock:
+            self.manual_takeover_count += 1
 
     def record_human_review_item(self) -> None:
-        self.human_review_pending_count += 1
+        with self._lock:
+            self.human_review_pending_count += 1
 
     def sync_skew_p95_ms(self) -> float:
-        if not self._skew_samples_ms:
-            return 0.0
-        ordered = sorted(self._skew_samples_ms)
-        idx = max(0, math.ceil(0.95 * len(ordered)) - 1)
-        return round(ordered[idx], 2)
+        with self._lock:
+            if not self._skew_samples_ms:
+                return 0.0
+            ordered = sorted(self._skew_samples_ms)
+            idx = max(0, math.ceil(0.95 * len(ordered)) - 1)
+            return round(ordered[idx], 2)
 
     def snapshot(self) -> WorkenMetricsSnapshot:
-        return WorkenMetricsSnapshot(
-            total_executions=self.total_executions,
-            successful_executions=self.successful_executions,
-            sync_skew_samples=len(self._skew_samples_ms),
-            sync_skew_p95_ms=self.sync_skew_p95_ms(),
-            worken_active_ms=self.worken_active_ms,
-            fault_count=self.fault_count,
-            estop_count=self.estop_count,
-            manual_takeover_count=self.manual_takeover_count,
-            human_review_pending_count=self.human_review_pending_count,
-        )
+        with self._lock:
+            return WorkenMetricsSnapshot(
+                total_executions=self.total_executions,
+                successful_executions=self.successful_executions,
+                sync_skew_samples=len(self._skew_samples_ms),
+                sync_skew_p95_ms=self.sync_skew_p95_ms(),
+                worken_active_ms=self.worken_active_ms,
+                fault_count=self.fault_count,
+                estop_count=self.estop_count,
+                manual_takeover_count=self.manual_takeover_count,
+                human_review_pending_count=self.human_review_pending_count,
+            )

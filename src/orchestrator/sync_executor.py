@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 import uuid
 from dataclasses import dataclass
@@ -38,6 +39,7 @@ class SyncActionAudioExecutor:
         self._guard = polling_guard
         self._prefer_offline = prefer_offline_audio
         self._clock_ms = monotonic_ms_fn or (lambda: time.monotonic() * 1000.0)
+        self._lock = threading.RLock()
         self._active_trace_id: str | None = None
         self._active_motion_id: str | None = None
         self._last_audio_poll_ms: float | None = None
@@ -45,11 +47,13 @@ class SyncActionAudioExecutor:
 
     @property
     def active_trace_id(self) -> str | None:
-        return self._active_trace_id
+        with self._lock:
+            return self._active_trace_id
 
     @property
     def active_motion_id(self) -> str | None:
-        return self._active_motion_id
+        with self._lock:
+            return self._active_motion_id
 
     def execute_unit(
         self, unit: ApprovedActionUnit, network_online: bool = False
@@ -82,9 +86,10 @@ class SyncActionAudioExecutor:
             )
 
         skew_ms = abs(t_audio - t_motion)
-        self._active_motion_id = unit.motion_id if motion_ok else None
-        self._active_trace_id = actual_trace if audio_ok else None
-        self._last_audio_status = TTSStatus.IN_QUE if audio_ok else TTSStatus.ERROR
+        with self._lock:
+            self._active_motion_id = unit.motion_id if motion_ok else None
+            self._active_trace_id = actual_trace if audio_ok else None
+            self._last_audio_status = TTSStatus.IN_QUE if audio_ok else TTSStatus.ERROR
 
         return SyncExecutionReceipt(
             action_id=unit.action_id,
@@ -108,43 +113,53 @@ class SyncActionAudioExecutor:
         if (not self._prefer_offline) and network_online and len(text.encode("utf-8")) <= 1024:
             ok, actual_trace = self._audio.play_tts(text, req_trace)
             if ok:
-                self._active_trace_id = actual_trace
+                with self._lock:
+                    self._active_trace_id = actual_trace
                 return True, actual_trace, "online_tts"
         if offline_file:
             ok, actual_trace = self._audio.play_media_file(offline_file, req_trace)
-            self._active_trace_id = actual_trace if ok else None
+            with self._lock:
+                self._active_trace_id = actual_trace if ok else None
             return ok, actual_trace, "offline_media"
         # 无离线文件且非首选在线时仍尝试 TTS（由适配层决定本地合成或回退）
         ok, actual_trace = self._audio.play_tts(text[:200], req_trace)
-        self._active_trace_id = actual_trace if ok else None
+        with self._lock:
+            self._active_trace_id = actual_trace if ok else None
         return ok, actual_trace, "online_tts_fallback"
 
     def poll_audio_status(self, now_ms: float | None = None) -> TTSStatus:
         """遵守 AimDK < 1 Hz 安全限流查询当前播报状态，未到间隔返回缓存值。"""
-        if not self._active_trace_id:
-            return TTSStatus.NOT_IN_QUE
-        ts = now_ms if now_ms is not None else self._clock_ms()
-        min_gap_ms = self._guard.audio_poll_interval_sec * 1000.0
-        if self._last_audio_poll_ms is not None and (ts - self._last_audio_poll_ms) < min_gap_ms:
-            return self._last_audio_status
+        with self._lock:
+            trace_id = self._active_trace_id
+            if not trace_id:
+                return TTSStatus.NOT_IN_QUE
+            ts = now_ms if now_ms is not None else self._clock_ms()
+            min_gap_ms = self._guard.audio_poll_interval_sec * 1000.0
+            if self._last_audio_poll_ms is not None and (ts - self._last_audio_poll_ms) < min_gap_ms:
+                return self._last_audio_status
+            self._last_audio_poll_ms = ts
 
-        self._last_audio_poll_ms = ts
-        status = self._audio.get_audio_status(self._active_trace_id)
-        self._last_audio_status = status
-        if status in (TTSStatus.END, TTSStatus.STOP, TTSStatus.NOT_IN_QUE, TTSStatus.ERROR):
-            self._active_trace_id = None
+        status = self._audio.get_audio_status(trace_id)
+        with self._lock:
+            self._last_audio_status = status
+            if status in (TTSStatus.END, TTSStatus.STOP, TTSStatus.NOT_IN_QUE, TTSStatus.ERROR):
+                if self._active_trace_id == trace_id:
+                    self._active_trace_id = None
         return status
 
     def stop_immediately(self) -> dict[str, bool]:
         """立即打断当前语音并复位动作（支持手动停止、冲突中止与急停）。"""
+        with self._lock:
+            trace_id = self._active_trace_id
+            motion_id = self._active_motion_id or ""
+            self._active_trace_id = None
+            self._active_motion_id = None
+            self._last_audio_status = TTSStatus.STOP
         tts_stopped = True
-        if self._active_trace_id:
-            tts_stopped = self._audio.stop_tts(self._active_trace_id)
+        if trace_id:
+            tts_stopped = self._audio.stop_tts(trace_id)
         hal_stopped = self._audio.stop_hal_audio()
-        motion_reset = self._motion.reset_motion(self._active_motion_id or "")
-        self._active_trace_id = None
-        self._active_motion_id = None
-        self._last_audio_status = TTSStatus.STOP
+        motion_reset = self._motion.reset_motion(motion_id)
         return {
             "tts_stopped": tts_stopped,
             "hal_audio_stopped": hal_stopped,
