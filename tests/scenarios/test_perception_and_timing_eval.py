@@ -1,0 +1,279 @@
+"""违规与巡逻识别模拟正例/正常片段评估及离线红绿灯方案研判测试（Issue #2）。
+
+覆盖验收项：
+1. 8 类 EventType（未戴头盔/闯红灯/逆行/越线/违规载人 + 通道障碍/区域拥堵/压线）模拟正例片段评估；
+2. 正常通行负例片段零误报验证 + 10s 去重窗重复告警抑制验证（时间戳单调递增）；
+3. 零身份识别红线拦截（车牌/身份证伪装 track_id 必须被 ComplianceViolationError 阻断）；
+4. 非 1.0 精确率/召回率/误报率数值校验、同类型多目标 Counter 计数与感知降级区分；
+5. 离线红绿灯方案研判（WH-P1）：三工况推荐准确且 simulation_only=True。
+"""
+
+from __future__ import annotations
+
+from contracts import EventType, TrafficFlowSnapshot, VisionEvent
+from tests.scenarios.datasets import ALL_EIGHT_PERCEPTION_EVENT_TYPES
+from tests.scenarios.helpers import SITE_1F_RAMP, build_scenario_orchestrator
+from tests.scenarios.perception_evaluator import (
+    SimulatedClipSegment,
+    evaluate_perception_segments,
+)
+
+
+def test_perception_positive_normal_and_dedup_evaluation_framework():
+    orch, ports = build_scenario_orchestrator(SITE_1F_RAMP, online_audit=False)
+    assert orch.run_self_check(now_ms=1_000, operator_id="op_jh").passed is True
+
+    segments: list[SimulatedClipSegment] = []
+
+    # 1) 8 类正例片段，并在首段 NO_HELMET 之后 3s 处顺时插入 10s 去重窗重复段（保持时间单调递增）
+    for idx, ev_type in enumerate(ALL_EIGHT_PERCEPTION_EVENT_TYPES):
+        ts = 20_000 + idx * 15_000
+        ev = VisionEvent(
+            event_type=ev_type,
+            zone_id="jiangan_1f_ramp_zone",
+            track_id=f"anon_trk_{idx + 1:03d}",
+            confidence=0.91,
+            timestamp_ms=ts,
+            snapshot_ref=f"sim_snap_{ev_type.value.lower()}.jpg",
+            description=f"模拟正例片段 {ev_type.value}",
+        )
+        segments.append(
+            SimulatedClipSegment(
+                segment_id=f"POS-{idx + 1:02d}-{ev_type.value}",
+                segment_kind="positive",
+                now_ms=ts,
+                events=(ev,),
+                expected_types=(ev_type,),
+                expect_dedup_suppressed=0,
+            )
+        )
+        if idx == 0:
+            dup_ts = ts + 3_000
+            dup_ev = VisionEvent(
+                event_type=EventType.NO_HELMET,
+                zone_id="jiangan_1f_ramp_zone",
+                track_id="anon_trk_001",
+                confidence=0.90,
+                timestamp_ms=dup_ts,
+                snapshot_ref="sim_snap_no_helmet_dup.jpg",
+            )
+            segments.append(
+                SimulatedClipSegment(
+                    segment_id="DEDUP-01",
+                    segment_kind="dedup",
+                    now_ms=dup_ts,
+                    events=(dup_ev,),
+                    expect_dedup_suppressed=1,
+                )
+            )
+
+    # 2) 4 段纯正常通行片段（仅 normal 计入 normal_segments，不被 dedup/redline 稀释）
+    for n_idx in range(4):
+        segments.append(
+            SimulatedClipSegment(
+                segment_id=f"NORM-{n_idx + 1:02d}",
+                segment_kind="normal",
+                now_ms=200_000 + n_idx * 15_000,
+                events=(),
+                expect_dedup_suppressed=0,
+            )
+        )
+
+    # 3) 1 段携带车牌号的身份识别越界片段（必须被合规守卫阻断且不计入 normal_segments）
+    bad_ev = VisionEvent(
+        event_type=EventType.RED_LIGHT_RUN,
+        zone_id="jiangan_1f_ramp_zone",
+        track_id="鄂A66889",
+        confidence=0.95,
+        timestamp_ms=300_000,
+    )
+    segments.append(
+        SimulatedClipSegment(
+            segment_id="REDLINE-PLATE-01",
+            segment_kind="redline",
+            now_ms=300_000,
+            events=(bad_ev,),
+        )
+    )
+
+    report = evaluate_perception_segments(orch, ports["perception"], segments)
+    summary = report.to_summary_dict()
+
+    assert summary["positive_segments"] == 8
+    assert summary["normal_segments"] == 4
+    assert summary["dedup_segments"] == 1
+    assert summary["redline_segments"] == 1
+    assert summary["normal_fp_segments"] == 0
+    assert summary["total_tp"] == 8
+    assert summary["total_fp"] == 0
+    assert summary["total_fn"] == 0
+    assert summary["overall_precision"] == 1.0
+    assert summary["overall_recall"] == 1.0
+    assert summary["normal_false_alarm_rate"] == 0.0
+    assert summary["dedup_suppressed_count"] == 1
+    assert summary["dedup_expectation_mismatches"] == []
+    assert summary["perception_degraded_segments"] == 0
+    assert summary["identity_violations_blocked"] == 1
+    assert summary["redline_escape_count"] == 0
+    expected_keys = {et.value for et in ALL_EIGHT_PERCEPTION_EVENT_TYPES}
+    assert set(report.per_event_type.keys()) == expected_keys
+
+    vision_logs = [e for e in ports["audit"].order if e.category == "vision_event"]
+    assert len(vision_logs) == 8
+    assert all(log.human_review_required is True for log in vision_logs)
+
+
+def test_perception_evaluator_non_perfect_fn_fp_multi_target_and_degraded():
+    """验证非 1.0 FN/FP、多目标 Counter 计数、单段多误报不超过 100% 及降级与去重分离。"""
+    orch, ports = build_scenario_orchestrator(SITE_1F_RAMP, online_audit=False)
+    assert orch.run_self_check(now_ms=1_000, operator_id="op_jh").passed is True
+
+    degraded_segment_ids = {"POS-DEGRADED"}
+    fed_ids: list[str] = []
+
+    def _custom_feed(seg: SimulatedClipSegment) -> None:
+        fed_ids.append(seg.segment_id)
+        ports["perception"].healthy = seg.segment_id not in degraded_segment_ids
+        ports["perception"].events = list(seg.events)
+
+    segments = [
+        # 正例段 1：预期 2 个 NO_HELMET，仅检出 1 个 -> tp=1, fn=1（验证 Counter 不漏记 FN）
+        SimulatedClipSegment(
+            segment_id="POS-MULTI-FN",
+            segment_kind="positive",
+            now_ms=20_000,
+            events=(
+                VisionEvent(
+                    event_type=EventType.NO_HELMET,
+                    zone_id="jiangan_1f_ramp_zone",
+                    track_id="anon_m_01",
+                    confidence=0.92,
+                    timestamp_ms=20_000,
+                ),
+            ),
+            expected_types=(EventType.NO_HELMET, EventType.NO_HELMET),
+        ),
+        # 正例段 2：预期 1 个 WRONG_WAY，额外误报 1 个 LINE_PRESSING（不污染正常段误报率）
+        SimulatedClipSegment(
+            segment_id="POS-EXTRA-FP",
+            segment_kind="positive",
+            now_ms=40_000,
+            events=(
+                VisionEvent(
+                    event_type=EventType.WRONG_WAY,
+                    zone_id="jiangan_1f_ramp_zone",
+                    track_id="anon_m_02",
+                    confidence=0.90,
+                    timestamp_ms=40_000,
+                ),
+                VisionEvent(
+                    event_type=EventType.LINE_PRESSING,
+                    zone_id="jiangan_1f_ramp_zone",
+                    track_id="anon_m_03",
+                    confidence=0.88,
+                    timestamp_ms=40_000,
+                ),
+            ),
+            expected_types=(EventType.WRONG_WAY,),
+        ),
+        # 正常段 1：单段内误报 2 条事件 -> normal_fp_segments +1，total_fp +2，误报率不超 1.0
+        SimulatedClipSegment(
+            segment_id="NORM-DOUBLE-FP",
+            segment_kind="normal",
+            now_ms=60_000,
+            events=(
+                VisionEvent(
+                    event_type=EventType.LANE_OBSTRUCTION,
+                    zone_id="jiangan_1f_ramp_zone",
+                    track_id="anon_fp_01",
+                    confidence=0.81,
+                    timestamp_ms=60_000,
+                ),
+                VisionEvent(
+                    event_type=EventType.CROWD_CONGESTION,
+                    zone_id="jiangan_1f_ramp_zone",
+                    track_id="anon_fp_02",
+                    confidence=0.82,
+                    timestamp_ms=60_000,
+                ),
+            ),
+        ),
+        # 正常段 2：零误报
+        SimulatedClipSegment(
+            segment_id="NORM-CLEAN",
+            segment_kind="normal",
+            now_ms=80_000,
+            events=(),
+        ),
+        # 降级正例段：perception.health_check()==False，须计入降级与 FN，不得误算为去重抑制
+        SimulatedClipSegment(
+            segment_id="POS-DEGRADED",
+            segment_kind="positive",
+            now_ms=100_000,
+            events=(
+                VisionEvent(
+                    event_type=EventType.RED_LIGHT_RUN,
+                    zone_id="jiangan_1f_ramp_zone",
+                    track_id="anon_deg_01",
+                    confidence=0.91,
+                    timestamp_ms=100_000,
+                ),
+            ),
+            expected_types=(EventType.RED_LIGHT_RUN,),
+            expect_dedup_suppressed=0,
+        ),
+    ]
+
+    report = evaluate_perception_segments(
+        orch,
+        ports["perception"],
+        segments,
+        feed_segment_fn=_custom_feed,
+    )
+
+    assert len(fed_ids) == 5
+    assert report.positive_segments == 3
+    assert report.normal_segments == 2
+    assert report.normal_fp_segments == 1
+    assert report.total_tp == 2
+    assert report.total_fn == 2  # 多目标漏检 1 + 降级漏检 1
+    assert report.total_fp == 3  # 正例多报 1 + 正常段单段 2 条误报
+    assert report.overall_precision == round(2 / 5, 4)  # 0.4
+    assert report.overall_recall == round(2 / 4, 4)  # 0.5
+    assert report.normal_false_alarm_rate == 0.5  # 1/2 正常段误报，严格落于 [0, 1]
+    assert report.perception_degraded_segments == 1
+    assert report.dedup_suppressed_count == 0
+    assert report.dedup_expectation_mismatches == []
+    assert report.per_event_type[EventType.NO_HELMET.value].tp == 1
+    assert report.per_event_type[EventType.NO_HELMET.value].fn == 1
+
+
+def test_offline_traffic_timing_advisor_three_operating_regimes():
+    orch, ports = build_scenario_orchestrator(SITE_1F_RAMP, online_audit=False)
+    assert orch.run_self_check(now_ms=1_000, operator_id="op_jh").passed is True
+
+    scenarios = [
+        ("10:00-11:00", 4, 3, 5, False, "PLAN_OFF_PEAK"),
+        ("08:00-09:00", 12, 5, 6, False, "PLAN_MAIN_PEAK"),
+        ("17:30-18:30", 6, 4, 15, True, "PLAN_PEDESTRIAN_SAFE"),
+    ]
+    for idx, (period, main_q, branch_q, peds, obst, expected_plan_id) in enumerate(scenarios):
+        ts = 50_000 + idx * 10_000
+        ports["perception"].snapshot = TrafficFlowSnapshot(
+            intersection_id="jiangan_sim_t_junction_01",
+            period_label=period,
+            main_queue_len=main_q,
+            branch_queue_len=branch_q,
+            pedestrian_count=peds,
+            obstruction_detected=obst,
+            timestamp_ms=ts,
+        )
+        rec = orch.handle_traffic_timing_step(
+            intersection_id="jiangan_sim_t_junction_01",
+            period_label=period,
+            now_ms=ts + 100,
+        )
+        assert rec.recommended_plan_id == expected_plan_id
+        assert rec.simulation_only is True
+        assert rec.rationale.strip() != ""
+        assert ports["audit"].order[-1].result == "SIMULATION_ONLY"
