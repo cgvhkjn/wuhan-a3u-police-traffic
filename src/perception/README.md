@@ -1,0 +1,90 @@
+# 视觉感知与离线配时研判模块（尹文卓 / Issue #4）
+
+## 契约对齐
+
+本模块**不修改** `src/contracts/`，只实现其中两个 Protocol：
+
+| 契约 | 实现位置 | 关键方法 |
+| :--- | :--- | :--- |
+| `PerceptionPort` | `PerceptionService` | `poll_events()` / `get_flow_snapshot(intersection_id, period_label)` / `health_check()` |
+| `TrafficTimingAdvisorPort` | `PerceptionService` 继承 `OfflineTimingAdvisor` | `recommend_plan(snapshot, plans)` |
+
+编排器装配示例（队长在 `src/orchestrator/runtime.py` 中完成）：
+
+```python
+from perception import PerceptionService, SceneConfig, load_scene_config
+
+scene = load_scene_config("configs/sites/jiangan_sim_01.yaml")  # 由简浩维护点位配置
+vision = PerceptionService(scene=scene, source=..., detector=..., lamp_provider=...)
+
+orchestrator = build_orchestrator_from_files(
+    ..., perception_port=vision, timing_advisor_port=vision
+)
+```
+
+两个 Port 可以注入同一个实例（`PerceptionService` 同时满足），也可以拆开注入。
+
+**驱动模型**：编排层只通过 `poll_events()` 轮询，没有独立采集循环，因此
+`PerceptionService(auto_step_on_poll=True)`（默认）会在每次 `poll_events()` 时自动
+推进一帧相机采集。若外部已有独立采集循环，显式传 `auto_step_on_poll=False` 并
+自行调用 `process_frame()`，避免重复推进。`_queue`、`flow` 由 `RLock` 保护，
+事件队列用有界 `deque(maxlen=2048)`，停机时调用 `close()` 释放 ROS 2 节点。
+
+## 真机帧源
+
+默认相机为 `/hal/head_stereo_left_fisheye_camera/rgb`（2400×1800 @ 30FPS）。
+`ROS2TopicFrameSource` 延迟到首次 `next_frame()`/`health_check()` 才导入 `rclpy`，
+无真机环境不会报错。关键实现点：`rclpy.init()` 前先判 `rclpy.ok()`（与
+`src/adapters/` 同进程共享上下文不冲突）；用模块级 `rclpy.spin_once(node, timeout_sec=0.0)`
+驱动回调；每帧消费后清空引用不重复返回；记录最近收帧时间，断流超过
+`stream_timeout_sec`（默认 2.5s）时 `health_check()` 返回 False 触发编排层降级；
+`close()` 只销毁自己创建的 rclpy 上下文。测试用 `tests/fakes/fake_rclpy.py` 注入桩件。
+
+部署前必须满足（见 `docs/architecture/aimdk_v33_protocol_spec.md`）：
+- 程序运行在 **ADU**（10.42.10.11），不得放到 MDU；
+- `source /agibot/software/v0/entry/env/env.sh`（外部工控机则 `source /opt/ros/jazzy/setup.bash`）；
+- `ROS_DOMAIN_ID=232`、`ROS_SUPER_CLIENT=TRUE`、
+  `ROS_DISCOVERY_SERVER="10.42.10.10:11811;10.42.10.12:11811"`；
+- QoS：`KEEP_LAST / depth=10 / BEST_EFFORT`；
+- 禁止 `apt` 安装依赖，模型权重与解码库随包自带。
+
+## 合规红线（代码层强制）
+
+1. `detection.py` 白名单：身份类标签（face/plate/name/id_card）在检测源头丢弃。
+2. `anonymity.py`：`track_id` 只能是 `T` + 4~16 位十六进制；疑似车牌/身份证直接抛异常；
+   上游任意字符串会被哈希为匿名 ID。
+3. `events.py`：`VisionEvent` 只填契约允许的字段，所有事件描述均为"疑似线索 + 请人工复核"。
+4. `timing.py`：`simulation_only` 恒为 True，绝不接真实信控。
+
+## 事件覆盖（Issue #4）
+
+`NO_HELMET`、`RED_LIGHT_RUN`、`WRONG_WAY`、`LINE_CROSSING`、
+`ILLEGAL_PASSENGER`、`LANE_OBSTRUCTION`、`CROWD_CONGESTION`、`LINE_PRESSING`。
+
+**越线判定语义**（review 修正后）：
+- 只看**最新一步**轨迹 `(trajectory[-2], trajectory[-1])` 是否跨线，绿灯正常过线后
+  变红灯不会用历史轨迹误判闯红灯；
+- `stop_line_kind=signal_stop`（默认）：仅红灯期越线报 `RED_LIGHT_RUN`，
+  绿灯正常通过**不报违规**；
+- `stop_line_kind=no_cross`：禁越实线/警戒线，任意灯态越线报 `LINE_CROSSING`。
+- 红灯判定优先级：注入的 `lamp_provider` 返回 RED，否则由画面灯色检测推导。
+
+其他边界规则：未戴头盔用「头盔自身面积重叠率 ≥0.5 且位于骑手框上半部」关联并回写
+`helmet_seen`，仅对骑手/二轮车乘员判定，步行 person 不报；违规载人仅二轮车；
+逆行需方向余弦 ≤ −0.7；占道按持续 ≥1.5s + 最近窗口位移包络判定（不是固定帧数）；
+压线仅车辆且限红灯期或禁越线。以上阈值均在 `SceneConfig` 中可配。
+
+## 跨点位迁移（04-12）
+
+只替换 `SceneConfig` 中的车道多边形、许可方向、停止线与区域配置，判定逻辑不变。
+`load_scene_config()` 支持 YAML/JSON；点位配置由简浩在 `configs/sites/` 维护。
+
+## 本地测试
+
+CI 有 pytest 时：
+
+```bash
+python -m pytest -v tests/unit/test_perception_contract.py
+```
+
+无 pytest 时，测试函数只用 `assert`，可由标准库脚本直接调用。
