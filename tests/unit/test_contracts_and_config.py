@@ -58,6 +58,9 @@ def test_load_default_yaml_configs():
     assert "traffic_stop_publicity" in actions
     assert "traffic_go_publicity" in actions
     assert len(plans) >= 3
+    by_id = {p.plan_id: p for p in plans}
+    assert by_id["PLAN_MAIN_PEAK"].trigger_conditions.get("min_main_queue") == 9
+    assert by_id["PLAN_PEDESTRIAN_SAFE"].trigger_conditions.get("or_obstruction_detected") is True
 
 
 @pytest.mark.parametrize(

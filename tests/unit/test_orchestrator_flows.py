@@ -173,11 +173,16 @@ def test_vision_event_dedup_and_anonymous_redline():
     assert len(accepted) == 1
     assert ports["audit"].order[-1].human_review_required is True
 
-    # 伪装成车牌号的 track_id 必须被合规守卫拦截
-    bad_ev = ev1.model_copy(update={"track_id": "鄂A88888", "timestamp_ms": 40_000})
-    ports["perception"].events = [bad_ev]
-    with pytest.raises(ComplianceViolationError):
-        orch.handle_vision_events(now_ms=40_000)
+    # 伪装成车牌号（含小写）、下划线身份证号或快照名含身份证号均必须被合规守卫拦截
+    for bad_ev in (
+        ev1.model_copy(update={"track_id": "鄂A88888", "timestamp_ms": 40_000}),
+        ev1.model_copy(update={"track_id": "鄂a88888", "timestamp_ms": 41_000}),
+        ev1.model_copy(update={"track_id": "id_110101199001011234", "timestamp_ms": 42_000}),
+        ev1.model_copy(update={"snapshot_ref": "snap_110101199001011234.jpg", "timestamp_ms": 43_000}),
+    ):
+        ports["perception"].events = [bad_ev]
+        with pytest.raises(ComplianceViolationError):
+            orch.handle_vision_events(now_ms=bad_ev.timestamp_ms)
 
 
 def test_offline_traffic_timing_recommendation_wh_p1():
