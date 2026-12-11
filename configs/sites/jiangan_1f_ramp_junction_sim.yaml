@@ -68,21 +68,21 @@ perception:
   # 显式定义主道/支道多边形、两点线段停止线与多边形列表区域，直连 load_scene_config()
   lanes:
     - roi_id: "ramp_1f_main_lane"
-      polygon: [[60, 100], [580, 100], [580, 460], [60, 460]]
+      polygon: [[60, 100], [360, 100], [360, 460], [60, 460]]
       allowed_direction: [0.0, -1.0]
-      stop_line: [[80, 390], [560, 390]]
+      stop_line: [[80, 390], [340, 390]]
       stop_line_kind: "signal_stop"
       max_vehicles: 10
       is_main: true
     - roi_id: "ramp_1f_branch_lane"
-      polygon: [[380, 180], [620, 180], [620, 380], [380, 380]]
+      polygon: [[370, 180], [620, 180], [620, 380], [370, 380]]
       allowed_direction: [-1.0, 0.0]
       stop_line: [[390, 190], [390, 370]]
       stop_line_kind: "signal_stop"
       max_vehicles: 6
       is_main: false
   roi_polygons:
-    stop_line: [[80, 390], [560, 390]]
+    stop_line: [[80, 390], [340, 390]]
     helmet_zone:
       - [[60, 100], [580, 100], [580, 390], [60, 390]]
     no_parking_zone:

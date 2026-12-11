@@ -76,7 +76,15 @@ def test_both_site_configs_load_cleanly_in_pr7_perception_scene_loader():
     for lane in ramp_scene.lanes:
         assert lane.stop_line is not None
         assert len(lane.stop_line) == 2
-    assert lane_of_point(ramp_scene, (320, 390)) is not None
+    main_lane = lane_of_point(ramp_scene, (320, 390))
+    assert main_lane is not None
+    assert main_lane.roi_id == "ramp_1f_main_lane"
+    branch_mid_lane = lane_of_point(ramp_scene, (390, 280))
+    branch_head_lane = lane_of_point(ramp_scene, (382, 280))
+    assert branch_mid_lane is not None
+    assert branch_mid_lane.roi_id == "ramp_1f_branch_lane"
+    assert branch_head_lane is not None
+    assert branch_head_lane.roi_id == "ramp_1f_branch_lane"
     assert ramp_scene.zone_for((300, 240)) is not None
     assert len(ramp_scene.zones_of_kind("helmet_zone")) >= 1
     assert len(ramp_scene.zones_of_kind("no_parking_zone")) >= 1

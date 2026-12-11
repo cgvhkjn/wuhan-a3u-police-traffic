@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import pytest
 
-from contracts import EventType, TrafficFlowSnapshot, VisionEvent
+from contracts import EventType, LampPhase, TrafficFlowSnapshot, VisionEvent
 from perception import (
     Detection,
     Frame,
@@ -383,6 +383,53 @@ def test_real_pr7_perception_service_and_offline_timing_advisor_integration():
     )
     assert rec.simulation_only is True
     assert ports["audit"].order[-1].result == "SIMULATION_ONLY"
+
+
+def test_1f_ramp_branch_lane_red_light_run_and_green_control_replay():
+    """回归 High-1：一层门洞支道红灯横越精准检出并归属支道，绿灯对照零误报，主道回放保持通过。"""
+    scene_cfg = load_scene_config(SITE_1F_RAMP)
+
+    def _run_trajectory(
+        centers: list[tuple[float, float]],
+        lamp_phase: LampPhase,
+    ) -> list[VisionEvent]:
+        frame_map = {
+            10_000 + idx * 100: [
+                Detection(
+                    "car",
+                    (cx - 40.0, cy - 24.0, cx + 40.0, cy + 24.0),
+                    0.95,
+                    track_id="anon_veh_01",
+                )
+            ]
+            for idx, (cx, cy) in enumerate(centers)
+        }
+        service = PerceptionService(
+            scene_cfg,
+            detector=MockDetector(fn=lambda frame: frame_map.get(frame.timestamp_ms, [])),
+            lamp_provider=lambda: lamp_phase,
+            auto_step_on_poll=False,
+        )
+        emitted: list[VisionEvent] = []
+        for ts in sorted(frame_map):
+            emitted.extend(service.process_frame(Frame(timestamp_ms=ts)))
+        return emitted
+
+    branch_traj = [(412.0, 280.0), (398.0, 280.0), (382.0, 280.0)]
+    branch_red = _run_trajectory(branch_traj, LampPhase.RED)
+    branch_red_runs = [ev for ev in branch_red if ev.event_type == EventType.RED_LIGHT_RUN]
+    assert len(branch_red_runs) == 1
+    assert branch_red_runs[0].zone_id == "ramp_1f_branch_lane"
+
+    branch_green = _run_trajectory(branch_traj, LampPhase.GREEN)
+    assert [ev for ev in branch_green if ev.event_type == EventType.RED_LIGHT_RUN] == []
+    assert [ev for ev in branch_green if ev.event_type == EventType.LINE_PRESSING] == []
+
+    main_traj = [(240.0, 415.0), (240.0, 398.0), (240.0, 380.0)]
+    main_red = _run_trajectory(main_traj, LampPhase.RED)
+    main_red_runs = [ev for ev in main_red if ev.event_type == EventType.RED_LIGHT_RUN]
+    assert len(main_red_runs) == 1
+    assert main_red_runs[0].zone_id == "ramp_1f_main_lane"
 
 
 def test_offline_traffic_timing_advisor_three_operating_regimes():

@@ -7,9 +7,9 @@
 2. 双模式运行：
    - 虚拟时钟步进模式（默认，供 CI / `python -m pytest -v` 秒级跑完 8h 逻辑周期）；
    - 真实墙钟挂机模式（`--realtime`，使用真实 wall-clock 时间戳、基于 `time.monotonic()`
-     的漂移补偿睡眠与超时重锚定防突发连跑，支持定时原子落盘 checkpoint 与安全停机兜底）；
-3. 支持通过 `ports` 注入外部真实/仿真适配层，显式记录受测端口类型、支持 SQLite 多批循环补传、
-   双源叫号/巡逻/视觉帧流驱动与 `tracemalloc` 内存增长观测。
+     的漂移补偿睡眠与超时重锚定防突发连跑，支持定时原子落盘 checkpoint 与逐通道安全停机）；
+3. 支持通过 `ports` 注入外部真实/仿真适配层，显式记录受测端口类型、按站点配置驱动巡逻、
+   监测大厅/叫号业务播报失败与审计清账状态、支持 SQLite 多批循环补传与 `tracemalloc` 观测。
 
 启动前提（需将 `src` 加入 `PYTHONPATH`）：
     # Linux / macOS
@@ -24,22 +24,29 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
 import threading
 import time
 import tracemalloc
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Literal
+from unittest.mock import patch
+
+import yaml
 
 from contracts import (
     ApprovedActionUnit,
     AuthorizedCommand,
+    ControlOwner,
     EmergencyState,
     EventType,
     HallQueryRequest,
     LampPhase,
+    NavTaskState,
     QueueCallRecord,
     QueueSource,
     SceneMode,
@@ -47,7 +54,7 @@ from contracts import (
     VisionEvent,
 )
 from orchestrator import MissionOrchestrator, load_approved_actions
-from orchestrator.sync_executor import SyncActionAudioExecutor
+from orchestrator.sync_executor import SyncActionAudioExecutor, SyncExecutionReceipt
 from tests.scenarios.datasets import OUT_OF_SCOPE_HALL_QA_CASES, STANDARD_HALL_QA_CASES
 from tests.scenarios.helpers import (
     APPROVED_ACTIONS_YAML,
@@ -59,6 +66,73 @@ MAX_FAILURE_NOTES = 50
 MAX_AUDIT_SYNC_BATCHES = 500
 MAX_AUDIT_SYNC_WALL_SEC = 5.0
 RunStatus = Literal["completed", "interrupted", "aborted"]
+AuditDrainStatus = Literal["drained", "pending_offline", "pending_backlog", "unknown"]
+OwnedLockKind = Literal["planned_fault", "planned_takeover", "planned_estop"]
+
+
+@dataclass(frozen=True)
+class SitePatrolSpec:
+    """从声明式站点 YAML 加载的巡逻地图与航点列表。"""
+
+    map_id: int
+    waypoints: tuple[int, ...]
+
+
+@dataclass
+class ShutdownReceipt:
+    """逐通道停机真实回执（绝不凭假设覆盖底层失败状态）。"""
+
+    attempted: bool = False
+    all_stopped: bool = True
+    channels: dict[str, str] = field(default_factory=dict)
+    errors: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "attempted": self.attempted,
+            "all_stopped": self.all_stopped,
+            "channels": dict(self.channels),
+            "errors": list(self.errors),
+        }
+
+
+class _TrackingSyncExecutor(SyncActionAudioExecutor):
+    """在不改动 src/ 的前提下被动观测纯语音播报与停机回执的轻量子类。"""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.speak_calls: int = 0
+        self.last_speak_result: tuple[bool, str, str] | None = None
+        self.last_stop_info: dict[str, bool] | None = None
+        self.last_stop_error: str | None = None
+
+    def speak_only(
+        self,
+        text: str,
+        offline_file: str = "",
+        network_online: bool = False,
+        trace_prefix: str = "speech",
+    ) -> tuple[bool, str, str]:
+        result = super().speak_only(
+            text=text,
+            offline_file=offline_file,
+            network_online=network_online,
+            trace_prefix=trace_prefix,
+        )
+        self.speak_calls += 1
+        self.last_speak_result = result
+        return result
+
+    def stop_immediately(self) -> dict[str, bool]:
+        self.last_stop_info = None
+        self.last_stop_error = None
+        try:
+            info = super().stop_immediately()
+        except Exception as exc:
+            self.last_stop_error = f"{type(exc).__name__}: {exc}"
+            raise
+        self.last_stop_info = dict(info)
+        return info
 
 
 @dataclass(frozen=True)
@@ -73,6 +147,7 @@ class SoakConfig:
     checkpoint_path: Path | None = None
     track_memory: bool = True
     max_consecutive_failures: int = 20
+    require_audit_drain: bool = True
 
 
 @dataclass
@@ -105,13 +180,21 @@ class SoakSummary:
     estop_count: int
     manual_takeover_count: int
     human_review_pending_count: int
-    pending_audit_logs_end: int
+    pending_audit_logs_end: int | None
     offline_sync_recovered_total: int
     safety_polls_executed: int
     memory_start_kib: float
     memory_end_kib: float
     memory_peak_kib: float
     memory_growth_kib: float
+    require_audit_drain: bool = True
+    audit_drain_status: AuditDrainStatus = "drained"
+    final_scene: str = ""
+    final_control_owner: str = ""
+    hall_audio_failures: int = 0
+    queue_audio_failures: int = 0
+    nav_cleanup_failures: int = 0
+    shutdown_status: dict[str, object] = field(default_factory=dict)
     bound_port_types: dict[str, str] = field(default_factory=dict)
     failure_notes: list[str] = field(default_factory=list)
     periodic_snapshots: list[dict[str, object]] = field(default_factory=list)
@@ -139,6 +222,24 @@ def _atomic_write_json(path: Path, payload: dict[str, object]) -> None:
             except OSError:
                 pass
         raise
+
+
+def _load_site_patrol_spec(site_config_path: Path) -> SitePatrolSpec:
+    """读取目标站点声明式配置中的 patrol.map_id 与 waypoints 航点清单。"""
+    raw = yaml.safe_load(Path(site_config_path).read_text(encoding="utf-8")) or {}
+    patrol = raw.get("patrol") or {}
+    if "map_id" not in patrol:
+        raise ValueError(f"站点配置 {site_config_path} 缺少 patrol.map_id 定义")
+    map_id = int(patrol["map_id"])
+    waypoints_raw = patrol.get("waypoints") or []
+    waypoints = tuple(
+        int(item["target_id"])
+        for item in waypoints_raw
+        if isinstance(item, dict) and "target_id" in item
+    )
+    if not waypoints:
+        raise ValueError(f"站点配置 {site_config_path} 缺少有效的 patrol.waypoints 航点定义")
+    return SitePatrolSpec(map_id=map_id, waypoints=waypoints)
 
 
 def _build_injection_schedule(
@@ -248,25 +349,83 @@ def _sync_audit_multi_batch(
 
 
 def _resolve_executed_action_duration_ms(
-    orch: MissionOrchestrator,
-    audit_port: Any,
+    receipt: SyncExecutionReceipt | None,
     approved_actions: dict[str, ApprovedActionUnit],
-    fallback_phase: LampPhase,
+    fallback_phase: LampPhase | None = None,
 ) -> int:
-    """优先从本次实际执行的 action_id 读取动作时长，避免被未使用的长条目污染。"""
-    if hasattr(audit_port, "order") and audit_port.order:
-        last_entry = audit_port.order[-1]
-        if last_entry.category == "traffic_publicity":
-            act_id = str(last_entry.metadata.get("action_id", ""))
-            if act_id in approved_actions:
-                return int(approved_actions[act_id].duration_ms)
-    for unit in approved_actions.values():
-        if unit.lamp_phase == fallback_phase:
-            return int(unit.duration_ms)
+    """直接按本次真实执行回执的 receipt.action_id 解析动作时长，不依赖具体审计实现或假定相位。"""
+    if receipt is not None and receipt.action_id in approved_actions:
+        return int(approved_actions[receipt.action_id].duration_ms)
+    if fallback_phase is not None:
+        for unit in approved_actions.values():
+            if unit.lamp_phase == fallback_phase:
+                return int(unit.duration_ms)
     for unit in approved_actions.values():
         if unit.lamp_phase == LampPhase.ANY:
             return int(unit.duration_ms)
     return 6_000
+
+
+def _dedup_nonempty(items: Sequence[str | None]) -> list[str]:
+    seen: set[str] = set()
+    result: list[str] = []
+    for item in items:
+        if item and item not in seen:
+            seen.add(item)
+            result.append(item)
+    return result
+
+
+def _is_nav_terminal_state(state: NavTaskState) -> bool:
+    return state in (NavTaskState.SUCCESS, NavTaskState.IDLE)
+
+
+def _cleanup_owned_nav_tasks(
+    nav_port: Any,
+    owned_task_ids: list[str],
+) -> tuple[list[str], list[str]]:
+    """按生命周期核验并清理本运行器下发的自有导航任务，返回未清理任务与错误明细。"""
+    remaining: list[str] = []
+    errors: list[str] = []
+    for tid in _dedup_nonempty(owned_task_ids):
+        state: NavTaskState | None = None
+        try:
+            state = nav_port.get_task_state(tid)
+        except Exception as exc:
+            errors.append(f"nav.get_task_state({tid}) 异常: {type(exc).__name__}: {exc}")
+
+        if state is not None and _is_nav_terminal_state(state):
+            continue
+
+        try:
+            ok = bool(nav_port.cancel_task(tid))
+        except Exception as exc:
+            remaining.append(tid)
+            errors.append(f"nav.cancel_task({tid}) 异常: {type(exc).__name__}: {exc}")
+            continue
+
+        if not ok:
+            remaining.append(tid)
+            errors.append(f"nav.cancel_task({tid}) 返回 False")
+
+    owned_task_ids[:] = remaining
+    return remaining, errors
+
+
+def _try_patch_observer(
+    stack: ExitStack,
+    target: Any,
+    attr_name: str,
+    wrapper_fn: Callable[..., Any],
+) -> bool:
+    """安全挂载单次方法观测钩子；对不可动态打补丁的对象优雅降级返回 False。"""
+    if not hasattr(target, attr_name):
+        return False
+    try:
+        stack.enter_context(patch.object(target, attr_name, side_effect=wrapper_fn))
+    except (AttributeError, TypeError):
+        return False
+    return True
 
 
 def _safe_emergency_shutdown(
@@ -274,32 +433,284 @@ def _safe_emergency_shutdown(
     resolved_ports: dict[str, Any],
     now_ms: int,
     reason: str,
-) -> None:
-    """在人工中断或异常终止时逐通道尝试停动作、停音与取消活跃导航。"""
-    active_nav = orch.active_nav_task_id
-    active_motion = orch.executor.active_trace_id is not None
-    stopped_via_orch = False
-    try:
-        orch.stop_current_execution("soak_runner", now_ms=now_ms, reason=reason)
-        stopped_via_orch = True
-    except Exception:
-        stopped_via_orch = False
+    *,
+    tracked_nav_task_ids: Sequence[str] = (),
+    motion_busy_hint: bool = False,
+) -> ShutdownReceipt:
+    """中断或异常终止时逐通道独立停机并按真实回执汇总状态。
 
-    if not stopped_via_orch:
-        if active_motion:
+    核心保障：
+    1. 停机前按通道分别快照 `active_motion_id`、`active_trace_id`、`active_nav_task_id`
+       及运行器追踪的自有导航任务列表（绝不用音频 trace 推断动作活跃）；
+    2. 即使编排器或执行器在停音阶段抛错，仍逐通道独立保底调用动作复位与导航取消；
+    3. 精准捕获底层返回 `False` 或抛错，如实写入 `ShutdownReceipt`，绝不伪造成功终态。
+    """
+    snap_motion_id: str | None = orch.executor.active_motion_id
+    snap_trace_id: str | None = orch.executor.active_trace_id
+    snap_nav_ids = _dedup_nonempty([orch.active_nav_task_id, *tracked_nav_task_ids])
+
+    motion_port = resolved_ports["motion"]
+    audio_port = resolved_ports["audio"]
+    nav_port = resolved_ports["nav"]
+
+    observed: dict[str, Any] = {
+        "motion": None,
+        "audio_tts": None,
+        "audio_hal": None,
+        "nav": {},
+    }
+
+    orig_reset_motion = motion_port.reset_motion
+    orig_stop_tts = audio_port.stop_tts
+    orig_stop_hal = audio_port.stop_hal_audio
+    orig_cancel_nav = nav_port.cancel_task
+
+    def _obs_reset_motion(motion_id: str = "") -> bool:
+        try:
+            res = bool(orig_reset_motion(motion_id))
+            observed["motion"] = ("ok", res)
+            return res
+        except Exception as exc:
+            observed["motion"] = ("error", f"{type(exc).__name__}: {exc}")
+            raise
+
+    def _obs_stop_tts(trace_id: str) -> bool:
+        try:
+            res = bool(orig_stop_tts(trace_id))
+            observed["audio_tts"] = ("ok", res)
+            return res
+        except Exception as exc:
+            observed["audio_tts"] = ("error", f"{type(exc).__name__}: {exc}")
+            raise
+
+    def _obs_stop_hal() -> bool:
+        try:
+            res = bool(orig_stop_hal())
+            observed["audio_hal"] = ("ok", res)
+            return res
+        except Exception as exc:
+            observed["audio_hal"] = ("error", f"{type(exc).__name__}: {exc}")
+            raise
+
+    def _obs_cancel_nav(task_id: str) -> bool:
+        try:
+            res = bool(orig_cancel_nav(task_id))
+            observed["nav"][task_id] = ("ok", res)
+            return res
+        except Exception as exc:
+            observed["nav"][task_id] = ("error", f"{type(exc).__name__}: {exc}")
+            raise
+
+    orch_stop_error: str | None = None
+    with ExitStack() as stack:
+        _try_patch_observer(stack, motion_port, "reset_motion", _obs_reset_motion)
+        _try_patch_observer(stack, audio_port, "stop_tts", _obs_stop_tts)
+        _try_patch_observer(stack, audio_port, "stop_hal_audio", _obs_stop_hal)
+        _try_patch_observer(stack, nav_port, "cancel_task", _obs_cancel_nav)
+        try:
+            orch.stop_current_execution("soak_runner", now_ms=now_ms, reason=reason)
+        except Exception as exc:
+            orch_stop_error = f"{type(exc).__name__}: {exc}"
+
+    # 二层观测回退：对不可动态打补丁的端口，从 _TrackingSyncExecutor 读取停机字典
+    if (
+        isinstance(orch.executor, _TrackingSyncExecutor)
+        and orch.executor.last_stop_info is not None
+    ):
+        stop_info = orch.executor.last_stop_info
+        if observed["motion"] is None and "motion_reset" in stop_info:
+            observed["motion"] = ("ok", bool(stop_info["motion_reset"]))
+        if observed["audio_hal"] is None and "hal_audio_stopped" in stop_info:
+            observed["audio_hal"] = ("ok", bool(stop_info["hal_audio_stopped"]))
+        if observed["audio_tts"] is None and snap_trace_id and "tts_stopped" in stop_info:
+            observed["audio_tts"] = ("ok", bool(stop_info["tts_stopped"]))
+
+    channels: dict[str, str] = {}
+    errors: list[str] = []
+
+    # 1) Motion 通道独立结算与保底（依赖独立 active_motion_id，绝不依赖 active_trace_id）
+    motion_obs = observed["motion"]
+    motion_needed = (
+        snap_motion_id is not None or motion_busy_hint or orch_stop_error is not None
+    )
+    if motion_obs is None:
+        if motion_needed:
             try:
-                resolved_ports["motion"].reset_motion("")
-            except Exception:
-                pass
+                ok = bool(motion_port.reset_motion(snap_motion_id or ""))
+                channels["motion"] = "stopped" if ok else "failed"
+                if not ok:
+                    errors.append("motion.reset_motion 返回 False")
+            except Exception as exc:
+                channels["motion"] = "failed"
+                errors.append(f"motion.reset_motion 异常: {type(exc).__name__}: {exc}")
+        else:
+            channels["motion"] = "not_active"
+    else:
+        kind, val = motion_obs
+        if kind == "ok" and val:
+            channels["motion"] = "stopped"
+        else:
+            channels["motion"] = "failed"
+            detail = "返回 False" if kind == "ok" else str(val)
+            errors.append(f"motion.reset_motion 失败({detail})")
+
+    # 2) Audio TTS 通道独立结算与保底
+    tts_obs = observed["audio_tts"]
+    if tts_obs is None:
+        if snap_trace_id:
             try:
-                resolved_ports["audio"].stop_hal_audio()
-            except Exception:
-                pass
-        if active_nav:
+                ok = bool(audio_port.stop_tts(snap_trace_id))
+                channels["audio_tts"] = "stopped" if ok else "failed"
+                if not ok:
+                    errors.append(f"audio.stop_tts({snap_trace_id}) 返回 False")
+            except Exception as exc:
+                channels["audio_tts"] = "failed"
+                errors.append(f"audio.stop_tts 异常: {type(exc).__name__}: {exc}")
+        else:
+            channels["audio_tts"] = "not_active"
+    else:
+        kind, val = tts_obs
+        if kind == "ok" and val:
+            channels["audio_tts"] = "stopped"
+        else:
+            channels["audio_tts"] = "failed"
+            detail = "返回 False" if kind == "ok" else str(val)
+            errors.append(f"audio.stop_tts 失败({detail})")
+
+    # 3) Audio HAL 通道独立结算与保底
+    hal_obs = observed["audio_hal"]
+    if hal_obs is None:
+        try:
+            ok = bool(audio_port.stop_hal_audio())
+            channels["audio_hal"] = "stopped" if ok else "failed"
+            if not ok:
+                errors.append("audio.stop_hal_audio 返回 False")
+        except Exception as exc:
+            channels["audio_hal"] = "failed"
+            errors.append(f"audio.stop_hal_audio 异常: {type(exc).__name__}: {exc}")
+    else:
+        kind, val = hal_obs
+        if kind == "ok" and val:
+            channels["audio_hal"] = "stopped"
+        else:
+            channels["audio_hal"] = "failed"
+            detail = "返回 False" if kind == "ok" else str(val)
+            errors.append(f"audio.stop_hal_audio 失败({detail})")
+
+    # 4) Nav 通道逐任务独立结算与保底（覆盖编排器活跃任务 + 运行器追踪的所有未结任务）
+    if not snap_nav_ids:
+        channels["nav"] = "not_active"
+    else:
+        nav_all_ok = True
+        nav_any_attempted = False
+        for tid in snap_nav_ids:
+            if tid in observed["nav"]:
+                nav_any_attempted = True
+                kind, val = observed["nav"][tid]
+                if not (kind == "ok" and val):
+                    nav_all_ok = False
+                    detail = "返回 False" if kind == "ok" else str(val)
+                    errors.append(f"nav.cancel_task({tid}) 失败({detail})")
+                continue
+
+            state: NavTaskState | None = None
             try:
-                resolved_ports["nav"].cancel_task(active_nav)
-            except Exception:
-                pass
+                state = nav_port.get_task_state(tid)
+            except Exception as exc:
+                errors.append(f"nav.get_task_state({tid}) 异常: {type(exc).__name__}: {exc}")
+
+            if state is not None and _is_nav_terminal_state(state):
+                continue
+
+            nav_any_attempted = True
+            try:
+                ok = bool(nav_port.cancel_task(tid))
+                if not ok:
+                    nav_all_ok = False
+                    errors.append(f"nav.cancel_task({tid}) 返回 False")
+            except Exception as exc:
+                nav_all_ok = False
+                errors.append(f"nav.cancel_task({tid}) 异常: {type(exc).__name__}: {exc}")
+
+        if not nav_all_ok:
+            channels["nav"] = "failed"
+        elif nav_any_attempted:
+            channels["nav"] = "stopped"
+        else:
+            channels["nav"] = "not_active"
+
+    if orch_stop_error is not None and not errors:
+        errors.append(f"orch.stop_current_execution 异常: {orch_stop_error}")
+
+    all_stopped = all(st in ("stopped", "not_active") for st in channels.values())
+    return ShutdownReceipt(
+        attempted=True,
+        all_stopped=all_stopped,
+        channels=channels,
+        errors=errors,
+    )
+
+
+def _format_shutdown_abort_reason(prefix: str, receipt: ShutdownReceipt) -> str:
+    """严格根据真实停机回执生成终态中止说明，禁止在通道失败时谎称安全停机成功。"""
+    if receipt.all_stopped:
+        if receipt.errors:
+            return f"{prefix}，各执行通道已确认停机（伴随附加告警: {'; '.join(receipt.errors)}）"
+        return f"{prefix}，各执行通道已确认安全停机"
+    return (
+        f"{prefix}，安全停机未完全成功（channels={receipt.channels}, "
+        f"errors={'; '.join(receipt.errors)}）"
+    )
+
+
+def _capture_runtime_snapshot_safe(
+    orch: MissionOrchestrator,
+    last_trusted_snap: dict[str, Any] | None,
+) -> tuple[dict[str, Any], bool, str | None]:
+    """读取编排器快照；审计端口不可读时保留本地可信指标并将待补传数显式置为 None。"""
+    try:
+        return orch.get_runtime_snapshot(), True, None
+    except Exception as exc:
+        err_msg = f"{type(exc).__name__}: {exc}"
+
+    try:
+        m = orch.metrics.snapshot()
+        metrics_dict: dict[str, Any] = {
+            "total_executions": m.total_executions,
+            "successful_executions": m.successful_executions,
+            "sync_skew_samples": m.sync_skew_samples,
+            "sync_skew_p95_ms": m.sync_skew_p95_ms,
+            "worken_active_ms": m.worken_active_ms,
+            "fault_count": m.fault_count,
+            "estop_count": m.estop_count,
+            "manual_takeover_count": m.manual_takeover_count,
+            "human_review_pending_count": m.human_review_pending_count,
+        }
+    except Exception:
+        metrics_dict = (
+            dict(last_trusted_snap["metrics"])
+            if last_trusted_snap is not None and "metrics" in last_trusted_snap
+            else {
+                "total_executions": 0,
+                "successful_executions": 0,
+                "sync_skew_samples": 0,
+                "sync_skew_p95_ms": 0.0,
+                "worken_active_ms": 0,
+                "fault_count": 0,
+                "estop_count": 0,
+                "manual_takeover_count": 0,
+                "human_review_pending_count": 0,
+            }
+        )
+
+    fallback_snap: dict[str, Any] = {
+        "site_id": orch.config.site_id,
+        "scene": orch.scene.value,
+        "control_owner": orch.control_owner.value,
+        "pending_audit_logs": None,
+        "metrics": metrics_dict,
+    }
+    return fallback_snap, False, err_msg
 
 
 def _worken_ms_to_floored_hours(worken_ms: int) -> float:
@@ -320,6 +731,7 @@ def run_soak_test(
     if cfg.duration_sec <= 0:
         raise ValueError("duration_sec 必须大于 0")
 
+    patrol_spec = _load_site_patrol_spec(cfg.site_config_path)
     orch, resolved_ports = build_scenario_orchestrator(
         cfg.site_config_path,
         online_audit=False,
@@ -348,13 +760,14 @@ def run_soak_test(
         skew_state["base_ms"] += 1_000.0
         return val
 
-    orch.executor = SyncActionAudioExecutor(
+    tracking_executor = _TrackingSyncExecutor(
         motion_port=resolved_ports["motion"],
         audio_port=resolved_ports["audio"],
         polling_guard=orch.config.polling_guard,
         prefer_offline_audio=orch.config.prefer_offline_audio,
         monotonic_ms_fn=_sim_monotonic_ms if not cfg.realtime else None,
     )
+    orch.executor = tracking_executor
 
     started_tracemalloc = False
     if cfg.track_memory and not tracemalloc.is_tracing():
@@ -375,7 +788,7 @@ def run_soak_test(
         if not self_check.passed:
             raise RuntimeError(f"压测启动自检失败: {self_check.details}")
 
-        step_ms = int(round(cfg.step_interval_sec * 1000))
+        step_ms = round(cfg.step_interval_sec * 1000)
         total_cycles = max(1, int(cfg.duration_sec // cfg.step_interval_sec))
         snapshot_every_cycles = max(
             1, int(cfg.snapshot_interval_sec // cfg.step_interval_sec)
@@ -391,6 +804,11 @@ def run_soak_test(
         periodic_snapshots: list[dict[str, object]] = []
         failure_notes: list[str] = []
         unavailable_cycle_ids: set[int] = set()
+        owned_nav_task_ids: list[str] = []
+        patrol_waypoint_idx = 0
+        hall_audio_failures = 0
+        queue_audio_failures = 0
+        nav_cleanup_failures = 0
         unexpected_failures = 0
         consecutive_failures = 0
         offline_sync_recovered_total = 0
@@ -403,6 +821,8 @@ def run_soak_test(
         overrun_cycles = 0
         skipped_catchup_cycles = 0
         unsupported_fault_injections = 0
+        shutdown_receipt = ShutdownReceipt()
+        last_trusted_snap: dict[str, Any] | None = None
 
         action_busy_until_ms = start_ms
         mono_origin = monotonic_fn() if cfg.realtime else 0.0
@@ -412,51 +832,119 @@ def run_soak_test(
         def _record_unexpected(cycle_no: int, message: str) -> None:
             nonlocal unexpected_failures
             unexpected_failures += 1
-            unavailable_cycle_ids.add(cycle_no)
+            if cycle_no >= 1:
+                unavailable_cycle_ids.add(cycle_no)
             if len(failure_notes) < MAX_FAILURE_NOTES:
                 failure_notes.append(f"cycle={cycle_no}: {message}")
 
-        def _try_recover_if_locked(cycle_no: int, now_ts: int) -> None:
-            if orch.scene in (
+        def _is_externally_locked_or_human() -> bool:
+            return orch.control_owner == ControlOwner.HUMAN or orch.scene in (
+                SceneMode.MANUAL_OVERRIDE,
+                SceneMode.ESTOP,
                 SceneMode.FAULT,
                 SceneMode.PAUSED,
-                SceneMode.MANUAL_OVERRIDE,
-            ):
-                try:
+            )
+
+        def _try_recover_if_locked(
+            cycle_no: int,
+            now_ts: int,
+            *,
+            owned_lock_kind: OwnedLockKind | None = None,
+            expected_scene: SceneMode | None = None,
+            takeovers_before: int | None = None,
+            estops_before: int | None = None,
+            note: str = "",
+        ) -> bool:
+            """受控公共恢复入口：仅允许恢复本次运行显式发起且归属可确认的计划演练锁定。"""
+            if owned_lock_kind is None:
+                # 严禁自动撤销外部人工接管或归属无法确认的锁定（Critical 1）
+                return False
+
+            if expected_scene is not None and orch.scene != expected_scene:
+                return False
+
+            snap_metrics = orch.metrics.snapshot()
+            if owned_lock_kind == "planned_fault":
+                if orch.control_owner != ControlOwner.AUTO:
+                    return False
+                if (
+                    takeovers_before is not None
+                    and snap_metrics.manual_takeover_count != takeovers_before
+                ):
+                    return False
+                if estops_before is not None and snap_metrics.estop_count != estops_before:
+                    return False
+            elif owned_lock_kind == "planned_takeover":
+                if (
+                    takeovers_before is not None
+                    and snap_metrics.manual_takeover_count != takeovers_before + 1
+                ):
+                    return False
+                if estops_before is not None and snap_metrics.estop_count != estops_before:
+                    return False
+            elif owned_lock_kind == "planned_estop":
+                if estops_before is not None and snap_metrics.estop_count != estops_before + 1:
+                    return False
+                if (
+                    takeovers_before is not None
+                    and snap_metrics.manual_takeover_count != takeovers_before
+                ):
+                    return False
+
+            try:
+                return bool(
                     orch.confirm_recovery(
-                        "soak_op", "非预期异常后受控自动恢复待机", now_ms=now_ts + 250
+                        "soak_op",
+                        note or f"计划内演练({owned_lock_kind})受控恢复",
+                        now_ms=now_ts,
                     )
-                except Exception as exc:
-                    _record_unexpected(cycle_no, f"异常后恢复失败: {exc}")
+                )
+            except Exception as exc:
+                _record_unexpected(cycle_no, f"计划演练恢复异常: {exc}")
+                return False
+
+        def _run_emergency_shutdown(prefix_reason: str) -> None:
+            nonlocal shutdown_receipt, abort_reason
+            if shutdown_receipt.attempted:
+                return
+            receipt = _safe_emergency_shutdown(
+                orch,
+                resolved_ports,
+                prev_now_ms,
+                prefix_reason,
+                tracked_nav_task_ids=owned_nav_task_ids,
+                motion_busy_hint=(prev_now_ms < action_busy_until_ms),
+            )
+            shutdown_receipt = receipt
+            if receipt.all_stopped:
+                owned_nav_task_ids.clear()
+            else:
+                _record_unexpected(
+                    completed_cycles,
+                    f"安全停机未完全成功: channels={receipt.channels}, "
+                    f"errors={'; '.join(receipt.errors)}",
+                )
+            abort_reason = _format_shutdown_abort_reason(prefix_reason, receipt)
 
         def _build_summary() -> SoakSummary:
-            try:
-                final_snap = orch.get_runtime_snapshot()
-            except Exception as exc:
-                _record_unexpected(completed_cycles, f"读取运行态快照异常: {exc}")
-                final_snap = {
-                    "site_id": orch.config.site_id,
-                    "pending_audit_logs": 0,
-                    "metrics": {
-                        "total_executions": 0,
-                        "successful_executions": 0,
-                        "sync_skew_samples": 0,
-                        "sync_skew_p95_ms": 0.0,
-                        "worken_active_ms": 0,
-                        "fault_count": 0,
-                        "estop_count": 0,
-                        "manual_takeover_count": 0,
-                        "human_review_pending_count": 0,
-                    },
-                }
+            nonlocal last_trusted_snap
+            final_snap, snap_ok, snap_err = _capture_runtime_snapshot_safe(
+                orch, last_trusted_snap
+            )
+            if snap_ok:
+                last_trusted_snap = final_snap
+            elif snap_err is not None:
+                _record_unexpected(completed_cycles, f"读取运行态快照异常: {snap_err}")
 
             metrics = final_snap["metrics"]
             total_exec = int(metrics["total_executions"])
             succ_exec = int(metrics["successful_executions"])
             exec_rate = round(succ_exec / total_exec, 4) if total_exec else 1.0
 
-            elapsed_sec = int(round(completed_cycles * cfg.step_interval_sec))
-            done_unavail = sum(1 for cid in unavailable_cycle_ids if cid <= completed_cycles)
+            elapsed_sec = round(completed_cycles * cfg.step_interval_sec)
+            done_unavail = sum(
+                1 for cid in unavailable_cycle_ids if cid <= completed_cycles
+            )
             avail_ratio = (
                 round((completed_cycles - done_unavail) / completed_cycles, 4)
                 if completed_cycles
@@ -477,6 +965,17 @@ def run_soak_test(
                     resolved_ports["safety"], "poll_calls", safety_poll_invocations
                 )
             )
+
+            raw_pending = final_snap.get("pending_audit_logs")
+            pending_end: int | None = int(raw_pending) if raw_pending is not None else None
+            if pending_end is None:
+                audit_drain_status: AuditDrainStatus = "unknown"
+            elif pending_end == 0:
+                audit_drain_status = "drained"
+            elif cfg.require_audit_drain:
+                audit_drain_status = "pending_backlog"
+            else:
+                audit_drain_status = "pending_offline"
 
             return SoakSummary(
                 site_id=str(final_snap["site_id"]),
@@ -507,20 +1006,51 @@ def run_soak_test(
                 estop_count=int(metrics["estop_count"]),
                 manual_takeover_count=int(metrics["manual_takeover_count"]),
                 human_review_pending_count=int(metrics["human_review_pending_count"]),
-                pending_audit_logs_end=int(final_snap["pending_audit_logs"]),
+                pending_audit_logs_end=pending_end,
                 offline_sync_recovered_total=offline_sync_recovered_total,
                 safety_polls_executed=safety_polls,
                 memory_start_kib=mem_start_kib,
                 memory_end_kib=mem_cur,
                 memory_peak_kib=mem_peak,
                 memory_growth_kib=mem_growth,
+                require_audit_drain=cfg.require_audit_drain,
+                audit_drain_status=audit_drain_status,
+                final_scene=str(final_snap.get("scene", orch.scene.value)),
+                final_control_owner=str(
+                    final_snap.get("control_owner", orch.control_owner.value)
+                ),
+                hall_audio_failures=hall_audio_failures,
+                queue_audio_failures=queue_audio_failures,
+                nav_cleanup_failures=nav_cleanup_failures,
+                shutdown_status=shutdown_receipt.to_dict(),
                 bound_port_types=dict(bound_port_types),
                 failure_notes=list(failure_notes),
                 periodic_snapshots=list(periodic_snapshots),
             )
 
+        def _check_last_speak_failure(
+            cycle_no: int,
+            speak_calls_before: int,
+            business_label: str,
+        ) -> bool:
+            if tracking_executor.speak_calls <= speak_calls_before:
+                return False
+            res = tracking_executor.last_speak_result
+            if res is None:
+                return False
+            ok, trace_id, audio_mode = res
+            if not ok:
+                _record_unexpected(
+                    cycle_no,
+                    f"{business_label}语音播报失败(audio_mode={audio_mode}, trace_id={trace_id})",
+                )
+                return True
+            return False
+
         def _execute_regular_workload(cycle_no: int, now_ts: int) -> None:
-            nonlocal action_busy_until_ms
+            nonlocal action_busy_until_ms, patrol_waypoint_idx
+            nonlocal hall_audio_failures, queue_audio_failures, nav_cleanup_failures
+
             if now_ts >= action_busy_until_ms:
                 phase = LampPhase.RED if cycle_no % 2 == 0 else LampPhase.GREEN
                 lamp_injected = _set_signal_lamp(
@@ -538,28 +1068,38 @@ def run_soak_test(
                     else None
                 )
                 dec = orch.handle_traffic_publicity_step(now_ms=now_ts, command=cmd)
+                receipt = dec.receipt
                 fully_accepted = (
                     dec.executed
-                    and dec.receipt is not None
-                    and dec.receipt.motion_accepted
-                    and dec.receipt.audio_accepted
+                    and receipt is not None
+                    and receipt.motion_accepted
+                    and receipt.audio_accepted
                 )
+                any_channel_started = receipt is not None and (
+                    receipt.motion_accepted or receipt.audio_accepted
+                )
+                # 保守占用保护（High-3 + Medium-3）：只要任一执行子通道已启动，按真实
+                # receipt.action_id 时长保留占用窗口，防止未确认结束前重复下发。
+                if any_channel_started:
+                    dur_ms = _resolve_executed_action_duration_ms(
+                        receipt, approved_actions, phase if lamp_injected else None
+                    )
+                    action_busy_until_ms = max(action_busy_until_ms, now_ts + dur_ms)
+
                 if not fully_accepted:
                     _record_unexpected(
                         cycle_no,
                         f"常规宣传未完整成功(executed={dec.executed}, reason={dec.reason})",
                     )
-                    _try_recover_if_locked(cycle_no, now_ts)
-                else:
-                    dur_ms = _resolve_executed_action_duration_ms(
-                        orch, resolved_ports["audit"], approved_actions, phase
-                    )
-                    action_busy_until_ms = now_ts + dur_ms
+                    _try_recover_if_locked(cycle_no, now_ts, owned_lock_kind=None)
+                    if _is_externally_locked_or_human():
+                        return
 
             if cycle_no % 12 == 0:
                 std_case = STANDARD_HALL_QA_CASES[
                     (cycle_no // 12) % len(STANDARD_HALL_QA_CASES)
                 ]
+                calls_before = tracking_executor.speak_calls
                 orch.handle_hall_query(
                     HallQueryRequest(
                         query_text=std_case.query_text,
@@ -567,10 +1107,14 @@ def run_soak_test(
                         timestamp_ms=now_ts + 50,
                     )
                 )
+                if _check_last_speak_failure(cycle_no, calls_before, "大厅标准问答"):
+                    hall_audio_failures += 1
+
             if cycle_no % 60 == 0:
                 oos_case = OUT_OF_SCOPE_HALL_QA_CASES[
                     (cycle_no // 60) % len(OUT_OF_SCOPE_HALL_QA_CASES)
                 ]
+                calls_before = tracking_executor.speak_calls
                 orch.handle_hall_query(
                     HallQueryRequest(
                         query_text=oos_case.query_text,
@@ -578,6 +1122,9 @@ def run_soak_test(
                         timestamp_ms=now_ts + 80,
                     )
                 )
+                if _check_last_speak_failure(cycle_no, calls_before, "大厅转人工兜底问答"):
+                    hall_audio_failures += 1
+
             if cycle_no % 18 == 0:
                 queue_port = resolved_ports["queue"]
                 win_id = (
@@ -603,7 +1150,11 @@ def run_soak_test(
                             timestamp_ms=now_ts + 90,
                         )
                     )
+                calls_before = tracking_executor.speak_calls
                 orch.handle_queue_call(now_ms=now_ts + 100)
+                if _check_last_speak_failure(cycle_no, calls_before, "大厅叫号"):
+                    queue_audio_failures += 1
+
             if cycle_no % 30 == 0:
                 perc_port = resolved_ports["perception"]
                 if vision_feed_fn is not None:
@@ -624,15 +1175,41 @@ def run_soak_test(
                     period_label="08:00-09:00",
                     now_ms=now_ts + 150,
                 )
+
             if cycle_no % 45 == 0:
-                ok_nav, _ = orch.dispatch_patrol_waypoint(
-                    map_id=2,
-                    target_id=201 + (cycle_no % 3),
+                # 派发新航点前清理上一次尚未结束的自有导航任务，防止活跃任务泄漏（High-5）
+                if owned_nav_task_ids:
+                    failed_ids, nav_errs = _cleanup_owned_nav_tasks(
+                        resolved_ports["nav"], owned_nav_task_ids
+                    )
+                    if failed_ids:
+                        nav_cleanup_failures += len(failed_ids)
+                        _record_unexpected(
+                            cycle_no,
+                            f"轮换巡逻航点前清理旧导航失败: {'; '.join(nav_errs)}",
+                        )
+
+                target_id = patrol_spec.waypoints[
+                    patrol_waypoint_idx % len(patrol_spec.waypoints)
+                ]
+                patrol_waypoint_idx += 1
+                ok_nav, task_id = orch.dispatch_patrol_waypoint(
+                    map_id=patrol_spec.map_id,
+                    target_id=target_id,
                     operator_id="soak_op",
                     now_ms=now_ts + 170,
                 )
-                if not ok_nav:
-                    _record_unexpected(cycle_no, "周期性巡逻导航下发被拒绝")
+                if ok_nav and task_id:
+                    owned_nav_task_ids.append(task_id)
+                elif not ok_nav:
+                    _record_unexpected(
+                        cycle_no,
+                        f"周期性巡逻导航下发被拒绝(map_id={patrol_spec.map_id}, "
+                        f"target_id={target_id})",
+                    )
+
+        pending_shutdown_prefix = ""
+        checkpoint_write_error: OSError | None = None
 
         try:
             for cycle in range(1, total_cycles + 1):
@@ -663,24 +1240,31 @@ def run_soak_test(
                     orch.poll_safety_monitors(now_ms=now_ms)
                     safety_poll_invocations += 1
 
-                    # 2) 故障注入 / 人工接管 / 急停演练 / 常规混合业务负载
-                    if cycle in fault_cycles:
+                    # 2) 若当前已被外部人工接管或处于未确认归属锁定，严禁擅自恢复或下发自动业务
+                    if _is_externally_locked_or_human():
+                        unavailable_cycle_ids.add(cycle)
+                    elif cycle in fault_cycles:
                         if _set_signal_lamp(
                             resolved_ports["signal"], LampPhase.RED, now_ms - 5_000
                         ):
                             unavailable_cycle_ids.add(cycle)
+                            m_before = orch.metrics.snapshot()
                             dec = orch.handle_traffic_publicity_step(now_ms=now_ms)
                             if dec.executed:
                                 _record_unexpected(
                                     cycle, "灯态超时故障注入未被编排器拦截"
                                 )
-                            if not orch.confirm_recovery(
-                                "soak_op",
-                                "计划内灯态超时故障演练恢复",
-                                now_ms=now_ms + 200,
+                            if not _try_recover_if_locked(
+                                cycle,
+                                now_ms + 200,
+                                owned_lock_kind="planned_fault",
+                                expected_scene=SceneMode.FAULT,
+                                takeovers_before=m_before.manual_takeover_count,
+                                estops_before=m_before.estop_count,
+                                note="计划内灯态超时故障演练恢复",
                             ):
                                 _record_unexpected(
-                                    cycle, "计划内故障恢复 confirm_recovery 失败"
+                                    cycle, "计划内故障恢复 confirm_recovery 失败或已被外部抢占"
                                 )
                             action_busy_until_ms = now_ms + 200
                         else:
@@ -688,31 +1272,45 @@ def run_soak_test(
                             _execute_regular_workload(cycle, now_ms)
                     elif cycle in takeover_cycles:
                         unavailable_cycle_ids.add(cycle)
+                        m_before = orch.metrics.snapshot()
                         orch.takeover_manual(
                             "soak_op", "计划内人工巡检接管演练", now_ms=now_ms
                         )
-                        if not orch.confirm_recovery(
-                            "soak_op", "巡检结束交还自动状态机", now_ms=now_ms + 200
+                        if not _try_recover_if_locked(
+                            cycle,
+                            now_ms + 200,
+                            owned_lock_kind="planned_takeover",
+                            expected_scene=SceneMode.MANUAL_OVERRIDE,
+                            takeovers_before=m_before.manual_takeover_count,
+                            estops_before=m_before.estop_count,
+                            note="巡检结束交还自动状态机",
                         ):
                             _record_unexpected(
-                                cycle, "人工接管恢复 confirm_recovery 失败"
+                                cycle, "人工接管恢复 confirm_recovery 失败或已被外部抢占"
                             )
                         action_busy_until_ms = now_ms + 200
                     elif cycle in estop_cycles:
                         if _supports_auto_estop_reset(resolved_ports["safety"]):
                             unavailable_cycle_ids.add(cycle)
+                            m_before = orch.metrics.snapshot()
                             orch.trigger_estop(
                                 "计划内半程软急停演练",
                                 now_ms=now_ms,
                                 operator_id="soak_op",
                             )
                             _reset_safety_estop(resolved_ports["safety"])
-                            if not orch.confirm_recovery(
-                                "soak_op",
-                                "半程急停复位确认恢复",
-                                now_ms=now_ms + 300,
+                            if not _try_recover_if_locked(
+                                cycle,
+                                now_ms + 300,
+                                owned_lock_kind="planned_estop",
+                                expected_scene=SceneMode.ESTOP,
+                                takeovers_before=m_before.manual_takeover_count,
+                                estops_before=m_before.estop_count,
+                                note="半程急停复位确认恢复",
                             ):
-                                _record_unexpected(cycle, "半程急停复位恢复失败")
+                                _record_unexpected(
+                                    cycle, "半程急停复位恢复失败或已被外部抢占"
+                                )
                             action_busy_until_ms = now_ms + 300
                         else:
                             # 真机急停仅允许现场人工旋钮释放，自动化循环不伪造自动复位
@@ -724,13 +1322,13 @@ def run_soak_test(
                     raise
                 except Exception as exc:
                     _record_unexpected(cycle, f"{type(exc).__name__}: {exc}")
-                    _try_recover_if_locked(cycle, now_ms)
+                    _try_recover_if_locked(cycle, now_ms, owned_lock_kind=None)
 
                 # 仅在周期业务完整收尾后记账 completed_cycles
                 completed_cycles = cycle
                 in_progress_cycle = None
 
-                # 3) 定期多批离线日志去重补传、记录快照并原子落盘 checkpoint
+                # 3) 定期多批离线日志去重补传、记录快照并原子落盘 checkpoint（纳入统一异常收尾）
                 if cycle % snapshot_every_cycles == 0 or cycle == total_cycles:
                     try:
                         offline_sync_recovered_total += _sync_audit_multi_batch(
@@ -743,15 +1341,28 @@ def run_soak_test(
                             cycle, f"周期审计补传异常 {type(exc).__name__}: {exc}"
                         )
 
-                    snap = orch.get_runtime_snapshot()
+                    snap, snap_ok, snap_err = _capture_runtime_snapshot_safe(
+                        orch, last_trusted_snap
+                    )
+                    if not snap_ok:
+                        _record_unexpected(
+                            cycle, f"周期运行态快照异常: {snap_err}"
+                        )
+                        run_status = "aborted"
+                        pending_shutdown_prefix = (
+                            f"周期 {cycle} 运行态快照/审计状态不可读({snap_err})，触发安全停机"
+                        )
+                        break
+
+                    last_trusted_snap = snap
                     mem_cur, _ = _read_mem_kib()
                     periodic_snapshots.append(
                         {
-                            "elapsed_sec": int(round(cycle * cfg.step_interval_sec)),
+                            "elapsed_sec": round(cycle * cfg.step_interval_sec),
                             "scene": snap["scene"],
                             "worken_active_ms": min(
                                 int(snap["metrics"]["worken_active_ms"]),
-                                int(round(cycle * cfg.step_interval_sec * 1000)),
+                                round(cycle * cfg.step_interval_sec * 1000),
                             ),
                             "sync_skew_p95_ms": snap["metrics"]["sync_skew_p95_ms"],
                             "fault_count": snap["metrics"]["fault_count"],
@@ -765,19 +1376,28 @@ def run_soak_test(
                         }
                     )
                     if cfg.checkpoint_path is not None:
-                        _atomic_write_json(
-                            cfg.checkpoint_path, _build_summary().to_dict()
-                        )
+                        try:
+                            _atomic_write_json(
+                                cfg.checkpoint_path, _build_summary().to_dict()
+                            )
+                        except OSError as exc:
+                            checkpoint_write_error = exc
+                            _record_unexpected(
+                                cycle,
+                                f"周期 checkpoint 落盘失败 {type(exc).__name__}: {exc}",
+                            )
+                            run_status = "aborted"
+                            pending_shutdown_prefix = (
+                                f"周期 {cycle} checkpoint 落盘失败({exc})，触发安全停机"
+                            )
+                            break
 
                 if unexpected_failures > failures_before_cycle:
                     consecutive_failures += 1
                     if consecutive_failures >= cfg.max_consecutive_failures:
                         run_status = "aborted"
-                        abort_reason = (
+                        pending_shutdown_prefix = (
                             f"连续 {consecutive_failures} 个周期出现非预期失败，触发熔断停机"
-                        )
-                        _safe_emergency_shutdown(
-                            orch, resolved_ports, prev_now_ms, abort_reason
                         )
                         break
                 else:
@@ -785,22 +1405,60 @@ def run_soak_test(
         except KeyboardInterrupt:
             interrupted = True
             run_status = "interrupted"
-            abort_reason = "收到 KeyboardInterrupt 人工中断信号，已执行安全停机"
-            _safe_emergency_shutdown(orch, resolved_ports, prev_now_ms, abort_reason)
+            pending_shutdown_prefix = "收到 KeyboardInterrupt 人工中断信号"
 
-        # 终态多批补传单独容错，绝不跳过最终报告与 checkpoint 原子落盘
+        # 统一收尾阶段：
+        # 1) 故障/中断先执行逐通道安全停机
+        if run_status != "completed":
+            _run_emergency_shutdown(
+                pending_shutdown_prefix or f"运行态异常中止({run_status})"
+            )
+
+        # 2) 终态多批补传单独容错（同时捕获 KeyboardInterrupt 与 Exception，绝不跳过落盘）
         try:
             offline_sync_recovered_total += _sync_audit_multi_batch(
                 resolved_ports["audit"], keep_online_at_end=True
             )
+        except KeyboardInterrupt:
+            interrupted = True
+            run_status = "interrupted"
+            if not shutdown_receipt.attempted:
+                _run_emergency_shutdown("终态审计补传期间收到 KeyboardInterrupt 中断信号")
+            else:
+                abort_reason = (
+                    f"{abort_reason}；终态审计补传期间再次收到 KeyboardInterrupt 中断"
+                )
         except Exception as exc:
             _record_unexpected(
                 completed_cycles, f"终态审计补传异常 {type(exc).__name__}: {exc}"
             )
 
+        # 3) 若全流程正常完赛，清理本运行器下发的所有自有活跃导航任务（不干扰外部控制权）
+        if run_status == "completed" and owned_nav_task_ids:
+            failed_ids, nav_errs = _cleanup_owned_nav_tasks(
+                resolved_ports["nav"], owned_nav_task_ids
+            )
+            if failed_ids:
+                nav_cleanup_failures += len(failed_ids)
+                _record_unexpected(
+                    completed_cycles,
+                    f"正常终态清理自有巡逻导航失败: {'; '.join(nav_errs)}",
+                )
+
+        # 4) 构建最终摘要并落盘 checkpoint（若磁盘拒写，保留旧文件并明确向外报错）
         summary = _build_summary()
         if cfg.checkpoint_path is not None:
-            _atomic_write_json(cfg.checkpoint_path, summary.to_dict())
+            try:
+                _atomic_write_json(cfg.checkpoint_path, summary.to_dict())
+            except OSError as exc:
+                raise OSError(
+                    "checkpoint 落盘失败（已保留既有文件且清理临时文件）: "
+                    f"{cfg.checkpoint_path}: {exc}"
+                ) from exc
+        if checkpoint_write_error is not None:
+            raise OSError(
+                f"压测周期 checkpoint 曾写入失败: {checkpoint_write_error}"
+            ) from checkpoint_write_error
         return summary
     finally:
         if started_tracemalloc:
@@ -812,12 +1470,38 @@ def evaluate_soak_acceptance(summary: SoakSummary) -> list[str]:
     violations: list[str] = []
     if summary.run_status != "completed":
         violations.append(f"run_status={summary.run_status} ({summary.abort_reason})")
+    if summary.final_control_owner == ControlOwner.HUMAN.value or summary.final_scene in (
+        SceneMode.MANUAL_OVERRIDE.value,
+        SceneMode.ESTOP.value,
+        SceneMode.FAULT.value,
+    ):
+        violations.append(
+            f"final_lock_state(owner={summary.final_control_owner}, scene={summary.final_scene})"
+        )
     if summary.unexpected_failures > 0:
         violations.append(f"unexpected_failures={summary.unexpected_failures}")
+    if summary.hall_audio_failures > 0:
+        violations.append(f"hall_audio_failures={summary.hall_audio_failures}")
+    if summary.queue_audio_failures > 0:
+        violations.append(f"queue_audio_failures={summary.queue_audio_failures}")
+    if summary.nav_cleanup_failures > 0:
+        violations.append(f"nav_cleanup_failures={summary.nav_cleanup_failures}")
+    if summary.shutdown_status.get("attempted") and not summary.shutdown_status.get(
+        "all_stopped", False
+    ):
+        violations.append(
+            f"shutdown_incomplete(channels={summary.shutdown_status.get('channels')})"
+        )
+    if summary.pending_audit_logs_end is None:
+        violations.append("pending_audit_logs_end=unknown")
+    elif summary.require_audit_drain and summary.pending_audit_logs_end > 0:
+        violations.append(f"pending_audit_logs_end={summary.pending_audit_logs_end} > 0")
     if summary.total_executions <= 0:
         violations.append("total_executions=0")
     if summary.execution_success_rate < 1.0:
-        violations.append(f"execution_success_rate={summary.execution_success_rate} < 1.0")
+        violations.append(
+            f"execution_success_rate={summary.execution_success_rate} < 1.0"
+        )
     if summary.sync_skew_p95_ms > 500.0:
         violations.append(f"sync_skew_p95_ms={summary.sync_skew_p95_ms} > 500.0")
     if summary.worken_active_ms > summary.simulated_elapsed_sec * 1000:
@@ -857,6 +1541,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-interventions", action="store_true", help="关闭计划内人工介入演练"
     )
     parser.add_argument(
+        "--offline-retain-only",
+        action="store_true",
+        help="纯离线留存模式（允许终态审计日志暂存本地并在报告中明示尚待同步，默认要求清账为 0）",
+    )
+    parser.add_argument(
         "--checkpoint",
         default="",
         help="可选：定期原子落盘检查点 JSON 路径（--realtime 指定 --output 时自动复用）",
@@ -885,13 +1574,18 @@ def main(argv: list[str] | None = None) -> int:
         inject_planned_faults=not args.no_faults,
         inject_manual_interventions=not args.no_interventions,
         checkpoint_path=checkpoint_path,
+        require_audit_drain=not args.offline_retain_only,
     )
-    summary = run_soak_test(cfg)
-    payload_dict = summary.to_dict()
-    if out_path is not None:
-        _atomic_write_json(out_path, payload_dict)
-    print(json.dumps(payload_dict, ensure_ascii=False, indent=2))
+    try:
+        summary = run_soak_test(cfg)
+        payload_dict = summary.to_dict()
+        if out_path is not None:
+            _atomic_write_json(out_path, payload_dict)
+    except OSError as exc:
+        print(f"压测报告或 checkpoint 落盘失败: {exc}", file=sys.stderr)
+        return 2
 
+    print(json.dumps(payload_dict, ensure_ascii=False, indent=2))
     violations = evaluate_soak_acceptance(summary)
     return 0 if not violations else 2
 
