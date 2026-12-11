@@ -16,7 +16,7 @@ import pytest
 from contracts import HallQueryRequest, LampPhase, SceneMode, SignalLampState
 from orchestrator import load_site_config
 from orchestrator.cli import main as cli_main
-from tests.scenarios.conftest import (
+from tests.scenarios.helpers import (
     APPROVED_ACTIONS_YAML,
     REPO_ROOT,
     SITE_1F_RAMP,
@@ -105,13 +105,27 @@ def test_declarative_cross_site_migration_smoke_between_8f_and_1f():
 @pytest.mark.parametrize(
     "bad_yaml",
     [
-        "site:\n  site_id: bad1\n  site_name: bad1\ncompliance:\n  allow_real_traffic_command: true\n",
-        "site:\n  site_id: bad2\n  site_name: bad2\ncompliance:\n  allow_identity_recognition: true\n",
-        "site:\n  site_id: bad3\n  site_name: bad3\ncompliance:\n  require_human_review: false\n",
-        "site:\n  site_id: bad4\n  site_name: bad4\npolling_guard:\n  alert_poll_interval_sec: 1.0\n",
+        (
+            "site:\n  site_id: bad1\n  site_name: bad1\n"
+            "compliance:\n  allow_real_traffic_command: true\n"
+        ),
+        (
+            "site:\n  site_id: bad2\n  site_name: bad2\n"
+            "compliance:\n  allow_identity_recognition: true\n"
+        ),
+        (
+            "site:\n  site_id: bad3\n  site_name: bad3\n"
+            "compliance:\n  require_human_review: false\n"
+        ),
+        (
+            "site:\n  site_id: bad4\n  site_name: bad4\n"
+            "polling_guard:\n  alert_poll_interval_sec: 1.0\n"
+        ),
     ],
 )
-def test_validate_config_cli_rejects_redline_and_polling_violations(tmp_path: Path, bad_yaml: str):
+def test_validate_config_cli_rejects_redline_and_polling_violations(
+    tmp_path: Path, bad_yaml: str
+):
     bad_file = tmp_path / "invalid_site.yaml"
     bad_file.write_text(bad_yaml, encoding="utf-8")
     assert cli_main(["validate-config", str(bad_file)]) == 1

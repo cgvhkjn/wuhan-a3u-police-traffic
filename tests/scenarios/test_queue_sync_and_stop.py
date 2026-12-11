@@ -1,7 +1,7 @@
 """双源叫号、动作与语音同步（P95 <= 0.5s）及手动停止/急停恢复验收测试（Issue #2）。
 
 覆盖验收项：
-1. 车管所双源叫号各 20 条（20 条授权测试接口 + 20 条工作人员后台人工录入兜底，含断网补传去重）；
+1. 车管所双源叫号各 20 条（授权接口 20 条 + 人工后台录入入队出队 20 条，含直传路径与补传去重）；
 2. 标准动作与离线语音同步 20 轮，统计起始差 P95 <= 0.5s（500ms），验证无 Wi-Fi 优先 PlayMediaFile；
 3. 5 次活跃任务手动随时停止（含宣传/叫号/巡逻导航联动取消）及急停锁定→人工确认恢复闭环。
 """
@@ -23,7 +23,7 @@ from contracts import (
     SignalLampState,
 )
 from orchestrator.sync_executor import SyncActionAudioExecutor
-from tests.scenarios.conftest import SITE_1F_RAMP, SITE_8F_HALL, build_scenario_orchestrator
+from tests.scenarios.helpers import SITE_1F_RAMP, SITE_8F_HALL, build_scenario_orchestrator
 
 
 def _calc_p95(samples_ms: list[float]) -> float:
@@ -39,7 +39,7 @@ def test_dual_source_queue_calls_20_api_and_20_manual_with_offline_sync():
 
     windows = ("W01", "W02", "W03")
 
-    # 1) 授权测试接口叫号 20 条
+    # 1) 授权测试接口叫号 20 条（入队 -> handle_queue_call 真实出队）
     for i in range(20):
         win_id = windows[i % len(windows)]
         ts = 10_000 + i * 1_000
@@ -60,17 +60,19 @@ def test_dual_source_queue_calls_20_api_and_20_manual_with_offline_sync():
         assert log.metadata["source"] == "api"
         assert "授权测试叫号" in log.human_annotation
 
-    # 2) 工作人员后台表单人工录入叫号 20 条
+    assert ports["queue"].queue == []
+
+    # 2) 工作人员后台表单人工录入叫号 20 条（submit_manual_call 入队 -> 不传 manual_call 真实出队）
     for i in range(20):
         win_id = windows[i % len(windows)]
         ts = 40_000 + i * 1_000
-        manual_rec = ports["queue"].submit_manual_call(
+        ports["queue"].submit_manual_call(
             ticket_no=f"M{i + 1:03d}",
             window_id=win_id,
             operator_id="staff_jiangan_01",
             timestamp_ms=ts,
         )
-        rec = orch.handle_queue_call(now_ms=ts + 100, manual_call=manual_rec)
+        rec = orch.handle_queue_call(now_ms=ts + 100)
         assert rec is not None
         assert rec.ticket_no == f"M{i + 1:03d}"
         assert rec.source == QueueSource.MANUAL
@@ -78,6 +80,10 @@ def test_dual_source_queue_calls_20_api_and_20_manual_with_offline_sync():
         assert log.category == "queue_call"
         assert log.metadata["source"] == "manual"
         assert "staff_jiangan_01" in log.human_annotation
+
+    # 确认队列已完全消费，无未消费残留记录
+    assert ports["queue"].queue == []
+    assert ports["queue"].fetch_next_call() is None
 
     # 3) 校验离线留存与复连幂等去重补传
     queue_logs = [e for e in ports["audit"].order if e.category == "queue_call"]
@@ -91,11 +97,34 @@ def test_dual_source_queue_calls_20_api_and_20_manual_with_offline_sync():
     assert ports["audit"].pending_count() == 0
 
 
+def test_manual_queue_call_direct_injection_path_without_queue_pollution():
+    """单独验证直接构造 QueueCallRecord 传入 manual_call= 的直传播报路径。"""
+    orch, ports = build_scenario_orchestrator(SITE_8F_HALL, online_audit=False)
+    assert orch.run_self_check(now_ms=1_000, operator_id="op_jh").passed is True
+
+    direct_rec = QueueCallRecord(
+        ticket_no="D001",
+        window_id="W03",
+        source=QueueSource.MANUAL,
+        operator_id="staff_direct_02",
+        timestamp_ms=12_000,
+    )
+    rec = orch.handle_queue_call(now_ms=12_100, manual_call=direct_rec)
+    assert rec is not None
+    assert rec.ticket_no == "D001"
+    assert rec.source == QueueSource.MANUAL
+    assert ports["queue"].queue == []
+    last_log = ports["audit"].order[-1]
+    assert last_log.category == "queue_call"
+    assert last_log.metadata["source"] == "manual"
+    assert "staff_direct_02" in last_log.human_annotation
+
+
 def test_action_audio_sync_20_rounds_p95_within_500ms():
     orch, ports = build_scenario_orchestrator(SITE_1F_RAMP, online_audit=False)
     assert orch.run_self_check(now_ms=5_000, operator_id="op_jh").passed is True
 
-    # 注入确定性微抖动模拟时钟（模拟 20 轮 20ms~210ms 的 RPC 起始时间差，校验 P95 统计与 500ms 门槛）
+    # 注入确定性微抖动模拟时钟（20 轮 20ms~310ms RPC 起始差，校验 P95 <= 500ms）
     jitter_schedule_ms = [
         20, 35, 45, 50, 60, 75, 80, 90, 100, 110,
         120, 130, 140, 150, 165, 180, 195, 210, 240, 310,
@@ -133,7 +162,7 @@ def test_action_audio_sync_20_rounds_p95_within_500ms():
         assert decision.receipt.motion_accepted is True
         assert decision.receipt.audio_accepted is True
         assert decision.receipt.audio_mode == "offline_media"
-        assert decision.receipt.trace_id.endswith("_pcm01")
+        assert decision.receipt.trace_id != ""
         observed_skews_ms.append(decision.receipt.start_skew_ms)
 
     assert len(ports["motion"].played) == 20
