@@ -29,8 +29,8 @@ import threading
 import time
 import tracemalloc
 import uuid
-from collections.abc import Callable, Sequence
-from contextlib import ExitStack
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -65,7 +65,7 @@ from tests.scenarios.helpers import (
 MAX_FAILURE_NOTES = 50
 MAX_AUDIT_SYNC_BATCHES = 500
 MAX_AUDIT_SYNC_WALL_SEC = 5.0
-RunStatus = Literal["completed", "interrupted", "aborted"]
+RunStatus = Literal["running", "completed", "interrupted", "aborted"]
 AuditDrainStatus = Literal["drained", "pending_offline", "pending_backlog", "unknown"]
 OwnedLockKind = Literal["planned_fault", "planned_takeover", "planned_estop"]
 
@@ -96,11 +96,16 @@ class ShutdownReceipt:
         }
 
 
+class _PlannedStopFailure(RuntimeError):
+    """演练未取得完整停止回执，禁止自动复位与恢复。"""
+
+
 class _TrackingSyncExecutor(SyncActionAudioExecutor):
     """在不改动 src/ 的前提下被动观测纯语音播报与停机回执的轻量子类。"""
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
+        self.stop_calls = 0
         self.speak_calls: int = 0
         self.last_speak_result: tuple[bool, str, str] | None = None
         self.last_stop_info: dict[str, bool] | None = None
@@ -124,6 +129,7 @@ class _TrackingSyncExecutor(SyncActionAudioExecutor):
         return result
 
     def stop_immediately(self) -> dict[str, bool]:
+        self.stop_calls += 1
         self.last_stop_info = None
         self.last_stop_error = None
         try:
@@ -816,7 +822,7 @@ def run_soak_test(
         completed_cycles = 0
         in_progress_cycle: int | None = None
         interrupted = False
-        run_status: RunStatus = "completed"
+        run_status: RunStatus = "running"
         abort_reason = ""
         overrun_cycles = 0
         skipped_catchup_cycles = 0
@@ -844,6 +850,46 @@ def run_soak_test(
                 SceneMode.FAULT,
                 SceneMode.PAUSED,
             )
+
+        @contextmanager
+        def _planned_stop(kind: OwnedLockKind) -> Iterator[None]:
+            """仅认可本次演练的回执。失败时先退出演练，再走统一异常停机。"""
+            before = tracking_executor.stop_calls
+            nav_id = orch.active_nav_task_id if kind != "planned_fault" else None
+            observed: dict[str, bool] = {}
+
+            def watch(stack: ExitStack, port: Any, method: str) -> None:
+                original = getattr(port, method)
+                observed[method] = False
+
+                def invoke(*args: Any, **kwargs: Any) -> bool:
+                    ok = original(*args, **kwargs)
+                    task = args[0] if args else kwargs.get("task_id")
+                    if method != "cancel_task" or task == nav_id:
+                        observed[method] = ok is True
+                    return ok
+
+                if not _try_patch_observer(stack, port, method, invoke):
+                    raise _PlannedStopFailure(f"{kind} 无法验证 {method}")
+
+            try:
+                with ExitStack() as stack:
+                    if nav_id:
+                        watch(stack, resolved_ports["nav"], "cancel_task")
+                    if kind == "planned_estop":
+                        watch(stack, resolved_ports["safety"], "trigger_software_estop")
+                    yield
+            except Exception as exc:
+                raise _PlannedStopFailure(f"{kind} 停机异常 {exc}") from exc
+
+            if tracking_executor.stop_calls != before + 1:
+                raise _PlannedStopFailure(f"{kind} 缺少唯一的本次停机回执")
+            info = tracking_executor.last_stop_info or {}
+            for key in ("motion_reset", "tts_stopped", "hal_audio_stopped"):
+                observed[key] = info.get(key) is True
+            failed = [name for name, ok in observed.items() if not ok]
+            if failed:
+                raise _PlannedStopFailure(f"{kind} 停机未确认 {', '.join(failed)}")
 
         def _try_recover_if_locked(
             cycle_no: int,
@@ -1249,7 +1295,8 @@ def run_soak_test(
                         ):
                             unavailable_cycle_ids.add(cycle)
                             m_before = orch.metrics.snapshot()
-                            dec = orch.handle_traffic_publicity_step(now_ms=now_ms)
+                            with _planned_stop("planned_fault"):
+                                dec = orch.handle_traffic_publicity_step(now_ms=now_ms)
                             if dec.executed:
                                 _record_unexpected(
                                     cycle, "灯态超时故障注入未被编排器拦截"
@@ -1273,9 +1320,10 @@ def run_soak_test(
                     elif cycle in takeover_cycles:
                         unavailable_cycle_ids.add(cycle)
                         m_before = orch.metrics.snapshot()
-                        orch.takeover_manual(
-                            "soak_op", "计划内人工巡检接管演练", now_ms=now_ms
-                        )
+                        with _planned_stop("planned_takeover"):
+                            orch.takeover_manual(
+                                "soak_op", "计划内人工巡检接管演练", now_ms=now_ms
+                            )
                         if not _try_recover_if_locked(
                             cycle,
                             now_ms + 200,
@@ -1293,11 +1341,12 @@ def run_soak_test(
                         if _supports_auto_estop_reset(resolved_ports["safety"]):
                             unavailable_cycle_ids.add(cycle)
                             m_before = orch.metrics.snapshot()
-                            orch.trigger_estop(
-                                "计划内半程软急停演练",
-                                now_ms=now_ms,
-                                operator_id="soak_op",
-                            )
+                            with _planned_stop("planned_estop"):
+                                orch.trigger_estop(
+                                    "计划内半程软急停演练",
+                                    now_ms=now_ms,
+                                    operator_id="soak_op",
+                                )
                             _reset_safety_estop(resolved_ports["safety"])
                             if not _try_recover_if_locked(
                                 cycle,
@@ -1318,6 +1367,11 @@ def run_soak_test(
                             _execute_regular_workload(cycle, now_ms)
                     else:
                         _execute_regular_workload(cycle, now_ms)
+                except _PlannedStopFailure as exc:
+                    _record_unexpected(cycle, str(exc))
+                    run_status = "aborted"
+                    pending_shutdown_prefix = f"周期 {cycle} {exc}"
+                    break
                 except KeyboardInterrupt:
                     raise
                 except Exception as exc:
@@ -1409,7 +1463,7 @@ def run_soak_test(
 
         # 统一收尾阶段：
         # 1) 故障/中断先执行逐通道安全停机
-        if run_status != "completed":
+        if run_status != "running":
             _run_emergency_shutdown(
                 pending_shutdown_prefix or f"运行态异常中止({run_status})"
             )
@@ -1434,7 +1488,7 @@ def run_soak_test(
             )
 
         # 3) 若全流程正常完赛，清理本运行器下发的所有自有活跃导航任务（不干扰外部控制权）
-        if run_status == "completed" and owned_nav_task_ids:
+        if run_status == "running" and owned_nav_task_ids:
             failed_ids, nav_errs = _cleanup_owned_nav_tasks(
                 resolved_ports["nav"], owned_nav_task_ids
             )
@@ -1446,6 +1500,9 @@ def run_soak_test(
                 )
 
         # 4) 构建最终摘要并落盘 checkpoint（若磁盘拒写，保留旧文件并明确向外报错）
+        # 即使最后一个周期已完成，周期快照仍为 running，只有结算后才发布终态。
+        if run_status == "running":
+            run_status = "completed"
         summary = _build_summary()
         if cfg.checkpoint_path is not None:
             try:
@@ -1470,6 +1527,10 @@ def evaluate_soak_acceptance(summary: SoakSummary) -> list[str]:
     violations: list[str] = []
     if summary.run_status != "completed":
         violations.append(f"run_status={summary.run_status} ({summary.abort_reason})")
+    if summary.total_cycles <= 0 or summary.completed_cycles != summary.total_cycles:
+        violations.append(f"completed_cycles={summary.completed_cycles}/{summary.total_cycles}")
+    if summary.in_progress_cycle is not None:
+        violations.append(f"in_progress_cycle={summary.in_progress_cycle}")
     if summary.final_control_owner == ControlOwner.HUMAN.value or summary.final_scene in (
         SceneMode.MANUAL_OVERRIDE.value,
         SceneMode.ESTOP.value,

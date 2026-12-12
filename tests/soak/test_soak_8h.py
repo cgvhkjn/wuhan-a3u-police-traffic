@@ -1047,3 +1047,84 @@ def test_high4_business_audio_failures_and_audit_backlog_reject_acceptance():
     assert s_offline.pending_audit_logs_end == 7
     assert s_offline.audit_drain_status == "pending_offline"
     assert evaluate_soak_acceptance(s_offline) == []
+
+
+@pytest.mark.parametrize(
+    ("port", "method", "channel", "faults", "manual", "duration"),
+    [
+        ("motion", "reset_motion", "motion_reset", True, False, 120),
+        ("audio", "stop_hal_audio", "hal_audio_stopped", False, True, 120),
+        ("audio", "stop_tts", "tts_stopped", False, True, 120),
+        ("safety", "trigger_software_estop", "trigger_software_estop", False, True, 120),
+        ("nav", "cancel_task", "cancel_task", False, True, 2000),
+    ],
+)
+def test_planned_stop_failure_aborts_without_recovery(
+    port, method, channel, faults, manual, duration,
+):
+    """演练失败不得继续，后续补停成功也不能抹去失败回执。"""
+    ports = {
+        "motion": FakeMotionPort(), "audio": FakeAudioPort(), "nav": FakeNavPort(),
+        "safety": FakeSafetyPort(), "audit": FakeAuditLogPort(),
+    }
+    with patch.object(ports[port], method, return_value=False):
+        summary = run_soak_test(
+            SoakConfig(
+                duration_sec=duration, inject_planned_faults=faults,
+                inject_manual_interventions=manual, track_memory=False,
+            ),
+            ports=ports,
+        )
+    assert summary.run_status == "aborted"
+    assert channel in summary.abort_reason
+    assert summary.shutdown_status["attempted"]
+    assert summary.unexpected_failures > 0
+    assert summary.completed_cycles < summary.total_cycles
+    assert evaluate_soak_acceptance(summary)
+    assert ports["audit"].order[-1].category != "manual_recovery"
+    if port == "safety":
+        assert summary.final_scene == "ESTOP"
+
+
+def test_checkpoints_stay_running_until_final_settlement(tmp_path):
+    from dataclasses import replace
+
+    from tests.soak import soak_runner
+
+    captures = []
+    write = soak_runner._atomic_write_json
+
+    def capture(path, payload):
+        write(path, payload)
+        captures.append(soak_runner.SoakSummary(**json.loads(path.read_text(encoding="utf-8"))))
+
+    with patch.object(soak_runner, "_atomic_write_json", capture):
+        final = run_soak_test(
+            SoakConfig(
+                duration_sec=120, snapshot_interval_sec=30, track_memory=False,
+                checkpoint_path=tmp_path / "checkpoint.json",
+            )
+        )
+    assert [s.completed_cycles for s in captures] == [3, 6, 9, 12, 12]
+    for snap in captures[:-1]:
+        assert snap.run_status == "running"
+        assert evaluate_soak_acceptance(snap)
+    assert captures[-1].run_status == final.run_status == "completed"
+    assert not evaluate_soak_acceptance(captures[-1])
+    assert evaluate_soak_acceptance(replace(final, completed_cycles=3))
+    assert evaluate_soak_acceptance(replace(final, in_progress_cycle=12))
+
+
+def test_planned_stop_error_rejects_cli_and_prevents_recovery(tmp_path):
+    output = tmp_path / "aborted.json"
+    with (
+        patch.object(FakeMotionPort, "reset_motion", side_effect=TimeoutError("reset")),
+        patch.object(MissionOrchestrator, "confirm_recovery") as recover,
+    ):
+        rc = soak_cli_main(["--hours", "0.1", "--output", str(output)])
+    assert rc == 2
+    recover.assert_not_called()
+    data = json.loads(output.read_text(encoding="utf-8"))
+    assert data["run_status"] == "aborted"
+    assert data["shutdown_status"]["attempted"]
+    assert data["unexpected_failures"] >= 1
