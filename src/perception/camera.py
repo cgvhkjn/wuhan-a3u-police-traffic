@@ -182,6 +182,11 @@ class ROS2TopicFrameSource:
             self._last_rx_monotonic = None
             self._ready_since_monotonic = None
         try:
+            if subscription is not None:
+                subscription.destroy()
+        except Exception:
+            pass
+        try:
             if node is not None and rclpy is not None:
                 node.destroy_node()
         except Exception:

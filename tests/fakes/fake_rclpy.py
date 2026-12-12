@@ -9,15 +9,30 @@ import types
 from collections import deque
 
 
+class FakeSubscription:
+    """模拟 rclpy 订阅：close() 时应被显式 destroy。"""
+
+    def __init__(self, topic: str, callback) -> None:
+        self.topic = topic
+        self.callback = callback
+        self.destroyed = False
+
+    def destroy(self) -> None:
+        self.destroyed = True
+
+
 class FakeNode:
     def __init__(self, name: str) -> None:
         self.name = name
         self.subscriptions: list[tuple[object, str, object, object]] = []
+        self.subscription_objects: list[FakeSubscription] = []
         self.destroyed = False
 
     def create_subscription(self, msg_type, topic, callback, qos):
         self.subscriptions.append((msg_type, topic, callback, qos))
-        return types.SimpleNamespace(topic=topic, callback=callback)
+        sub = FakeSubscription(topic, callback)
+        self.subscription_objects.append(sub)
+        return sub
 
     def destroy_node(self) -> None:
         self.destroyed = True
