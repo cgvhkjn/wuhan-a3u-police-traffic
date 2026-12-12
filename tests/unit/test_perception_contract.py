@@ -676,6 +676,7 @@ def test_ros2_frame_source_with_fake_rclpy(monkeypatch):
     assert source.health_check() is False  # 断流降级
 
     source.close()
+    assert ctx.nodes[0].subscription_objects[0].destroyed is True  # 订阅被显式释放
     assert ctx.nodes[0].destroyed is True
     assert ctx.initialized is False  # 自己创建的上下文被 shutdown
 
