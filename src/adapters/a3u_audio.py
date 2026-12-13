@@ -3,7 +3,7 @@
 严格对齐 AimDK V3.3 官方开发指导手册 7.2 与 7.10.3-4 节，并显式处理以下官方协议细节：
 1. TTSService/PlayTTS 与 PlayMediaFile 出参成功字段拼写为 `is_sucess`（同时容错 `is_success`）；
 2. PlayTTS 依赖联网且文本 UTF-8 长度严格 <= 1024 字节，超限直接拒绝；
-3. 服务端会在请求 trace_id 后追加随机后缀，必须返回服务端实际 trace_id 供追踪与打断；
+3. PlayTTS 通常追加随机后缀，PlayMediaFile 可原样返回 trace_id；查询与打断使用实际回执 ID；
 4. TTSService/StopTTSTraceId 出参 state 固定为 CommonState_UNKNOWN，HTTP 200 即判定成功；
 5. HalAudioService/PlayFile 声道字段名为 `channles`，出参成功字段为 `is_success`；
 6. GetAudioStatus 与 health_check 均内置 < 1 Hz 频控门控（默认 >= 1.25 s），直接校验 59301 端口且不穿透裸 TCP。
@@ -13,14 +13,16 @@ from __future__ import annotations
 
 import logging
 import threading
+from collections import OrderedDict
 from typing import Any, Callable
 
 from contracts.models import AimDKEndpointsConfig, PollingGuardConfig, TTSStatus
-from .rpc_client import AimDKRpcClient, MinIntervalGate
+from .rpc_client import AimDKRpcClient, MinIntervalGate, RpcResponse
 
 logger = logging.getLogger(__name__)
 
 MAX_TTS_UTF8_BYTES = 1024
+_MAX_CACHED_TRACES = 256
 DEFAULT_PRIORITY_LEVEL = "INTERACTION_L6"
 _HEALTH_PROBE_TRACE_ID = "__wuhan_a3u_health_probe__"
 
@@ -66,8 +68,9 @@ class A3UAudioAdapter:
             monotonic_fn=monotonic_fn,
         )
         self._lock = threading.Lock()
-        self._last_status_trace_id: str = ""
-        self._last_status: TTSStatus = TTSStatus.UNKNOWN
+        self._statuses: OrderedDict[str, TTSStatus] = OrderedDict()
+        self._pending_polls: dict[str, object] = {}
+        self._latest_probe: object | None = None
         self._audio_healthy: bool | None = None
 
     def play_tts(
@@ -115,37 +118,47 @@ class A3UAudioAdapter:
         resp = self._client.post_json(self._play_media_url, payload)
         return self._parse_tts_submit_response(resp.ok, resp.data, trace_id)
 
+    def _remember_status_locked(self, trace: str, status: TTSStatus) -> None:
+        """按播报 ID 更新有限缓存，并作废该 ID 之前发出的查询。调用时须持锁。"""
+        self._pending_polls.pop(trace, None)
+        self._statuses[trace] = status
+        self._statuses.move_to_end(trace)
+        if len(self._statuses) > _MAX_CACHED_TRACES:
+            self._statuses.popitem(last=False)
+
+    @staticmethod
+    def _status_response_ok(resp: RpcResponse) -> bool:
+        """查询与健康探测共用同一校验，兼容字符串和嵌套状态两种响应。"""
+        return resp.ok and isinstance(resp.data.get("tts_status"), (dict, str))
+
     def get_audio_status(self, trace_id: str) -> TTSStatus:
-        """按服务端 trace_id 查询播报状态（内置 < 1 Hz 限流保护）。"""
-        normalized_trace = trace_id.strip()
-        if not normalized_trace:
+        """按播报 ID 查询，所有任务与健康探测共用同一频控。"""
+        trace = trace_id.strip()
+        if not trace:
             return TTSStatus.NOT_IN_QUE
 
-        if not self._status_gate.try_acquire():
-            with self._lock:
-                if normalized_trace == self._last_status_trace_id:
-                    return self._last_status
-            return TTSStatus.UNKNOWN
-
-        resp = self._client.post_json(self._get_status_url, {"trace_id": normalized_trace})
-        if not resp.ok:
-            with self._lock:
-                self._audio_healthy = False
-            return TTSStatus.ERROR
-
-        raw_status = ""
-        nested = resp.data.get("tts_status")
-        if isinstance(nested, dict):
-            raw_status = _as_clean_str(nested.get("tts_status"))
-        elif isinstance(nested, str):
-            raw_status = nested.strip()
-
-        parsed = self._parse_tts_status(raw_status)
         with self._lock:
-            self._audio_healthy = True
-            self._last_status_trace_id = normalized_trace
-            self._last_status = parsed
-        return parsed
+            if not self._status_gate.try_acquire():
+                return self._statuses.get(trace, TTSStatus.UNKNOWN)
+            # 先登记本次查询，再释放锁发 RPC，避免网络等待挡住停音。
+            token = object()
+            self._pending_polls[trace] = self._latest_probe = token
+
+        resp = self._client.post_json(self._get_status_url, {"trace_id": trace})
+        status = TTSStatus.ERROR
+        if resp.ok:
+            raw = resp.data.get("tts_status")
+            if isinstance(raw, dict):
+                raw = raw.get("tts_status")
+            status = self._parse_tts_status(_as_clean_str(raw))
+
+        with self._lock:
+            if self._pending_polls.get(trace) is not token:
+                return self._statuses.get(trace, TTSStatus.UNKNOWN)
+            if self._latest_probe is token:
+                self._audio_healthy = self._status_response_ok(resp)
+            self._remember_status_locked(trace, status)
+            return status
 
     def stop_tts(self, trace_id: str) -> bool:
         """按 trace_id 打断播报。官方协议规定 HTTP 200 即为成功，无需校验 state。"""
@@ -156,18 +169,22 @@ class A3UAudioAdapter:
         resp = self._client.post_json(self._stop_tts_url, {"trace_id": normalized_trace})
         if resp.status_code == 200:
             with self._lock:
-                if normalized_trace == self._last_status_trace_id:
-                    self._last_status = TTSStatus.STOP
+                self._remember_status_locked(normalized_trace, TTSStatus.STOP)
             return True
         return False
 
     def stop_hal_audio(self) -> bool:
         """停止 HAL 底层所有正在播放的音频（急停/强制停止兜底）。"""
         resp = self._client.post_json(self._hal_stop_url, {})
-        if not resp.ok:
+        if not resp.ok or resp.data.get("is_success") is not True:
             return False
-        # HalAudioService 使用正确拼写 is_success
-        return bool(resp.data.get("is_success", False))
+        with self._lock:
+            # HAL 回执不等于每个 TTS 任务的停止确认。作废旧查询，保留已知终态。
+            self._pending_polls.clear()
+            for trace, status in self._statuses.items():
+                if status in (TTSStatus.BEGIN, TTSStatus.PLAYING, TTSStatus.IN_QUE):
+                    self._statuses[trace] = TTSStatus.UNKNOWN
+        return True
 
     def play_hal_file(
         self,
@@ -197,7 +214,7 @@ class A3UAudioAdapter:
             "samplerate": int(samplerate),
         }
         resp = self._client.post_json(self._hal_play_url, payload)
-        return resp.ok and bool(resp.data.get("is_success", False))
+        return resp.ok and resp.data.get("is_success") is True
 
     def get_system_volume(self) -> int | None:
         """读取系统音量（0-100），失败返回 None。"""
@@ -235,15 +252,17 @@ class A3UAudioAdapter:
 
     def health_check(self) -> bool:
         """无副作用校验 HDU 59301 播报端口可用性（受 < 1 Hz 门控保护，不穿透裸 TCP）。"""
-        if not self._status_gate.try_acquire():
-            with self._lock:
+        with self._lock:
+            if not self._status_gate.try_acquire():
                 return self._audio_healthy is True
+            token = self._latest_probe = object()
 
         resp = self._client.post_json(self._get_status_url, {"trace_id": _HEALTH_PROBE_TRACE_ID})
-        ok = resp.ok and isinstance(resp.data.get("tts_status"), (dict, str))
+        ok = self._status_response_ok(resp)
         with self._lock:
-            self._audio_healthy = ok
-        return ok
+            if self._latest_probe is token:
+                self._audio_healthy = ok
+            return self._audio_healthy is True
 
     def _parse_tts_submit_response(
         self,
@@ -251,19 +270,24 @@ class A3UAudioAdapter:
         data: dict[str, Any],
         fallback_trace_id: str,
     ) -> tuple[bool, str]:
-        if not http_ok:
-            with self._lock:
-                self._audio_healthy = False
-            return False, fallback_trace_id
-        # 优先读取官方拼写 `is_sucess`，并兼容未来可能修正的 `is_success`
-        accepted = bool(data.get("is_sucess", data.get("is_success", False)))
-        server_trace = _as_clean_str(data.get("trace_id")) or fallback_trace_id
+        # 优先使用协议拼写，兼容 is_success。文件播放允许原样返回追踪号。
+        flag = data.get("is_sucess", data.get("is_success"))
+        raw_trace = data.get("trace_id")
+        server_trace = raw_trace.strip() if isinstance(raw_trace, str) else ""
+        missing_trace = http_ok and flag is True and not server_trace
+        if missing_trace:
+            logger.error("播报可能已受理，但未返回有效的 trace_id，无法追踪播放")
         with self._lock:
-            self._audio_healthy = True
-            if accepted:
-                self._last_status_trace_id = server_trace
-                self._last_status = TTSStatus.IN_QUE
-        return accepted, server_trace
+            self._latest_probe = None
+            self._audio_healthy = http_ok and isinstance(flag, bool) and not missing_trace
+            if http_ok and flag is True and server_trace:
+                self._remember_status_locked(server_trace, TTSStatus.IN_QUE)
+                return True, server_trace
+        if not http_ok:
+            return False, fallback_trace_id
+        if missing_trace:
+            return False, ""
+        return False, server_trace or fallback_trace_id
 
     @staticmethod
     def _parse_tts_status(raw: str) -> TTSStatus:

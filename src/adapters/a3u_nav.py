@@ -64,6 +64,8 @@ class A3UNavAdapter:
         self._lock = threading.Lock()
         self._last_task_id: str = ""
         self._cached_states: OrderedDict[str, NavTaskState] = OrderedDict()
+        self._pending_polls: dict[str, object] = {}
+        self._latest_probe: object | None = None
         self._last_health_ok: bool | None = None
 
     @property
@@ -85,7 +87,7 @@ class A3UNavAdapter:
             "guide_line_id": 0,
             "ackerman_mode": False,
         }
-        return self._submit_navigation(self._navi_goal_url, payload, task_id)
+        return self._submit_navigation(self._navi_goal_url, payload)
 
     def navigate_to_pose2d(
         self,
@@ -105,80 +107,60 @@ class A3UNavAdapter:
             },
             "ackerman_mode": False,
         }
-        return self._submit_navigation(self._navi_pose2d_url, payload, task_id)
+        return self._submit_navigation(self._navi_pose2d_url, payload)
 
     def get_task_state(self, task_id: str) -> NavTaskState:
         """查询导航任务状态（内置 < 1 Hz 限流，未到间隔返回缓存值）。"""
-        key = _as_clean_str(task_id) or "0"
-        if not self._state_gate.try_acquire():
-            with self._lock:
-                return self._cached_states.get(key, NavTaskState.UNDEFINED)
-
-        resp = self._client.post_json(
-            self._get_state_url,
-            {"task_id": self._encode_task_id(key)},
-        )
-        if not resp.ok:
-            with self._lock:
-                self._last_health_ok = False
-            return NavTaskState.UNDEFINED
-
-        raw_state = _as_clean_str(resp.data.get("state"))
-        parsed = self._parse_nav_state(raw_state)
+        encoded = self._encode_task_id(task_id)
+        key = str(encoded)
         with self._lock:
-            self._last_health_ok = raw_state.startswith("PncServiceState_")
-            self._remember_task_state_locked(key, parsed)
-        return parsed
+            if not self._state_gate.try_acquire():
+                return self._cached_states.get(key, NavTaskState.UNDEFINED)
+            # 同一任务只接受最新查询，暂停、恢复、取消等成功回执会作废旧查询。
+            token = object()
+            self._pending_polls[key] = self._latest_probe = token
+
+        resp = self._client.post_json(self._get_state_url, {"task_id": encoded})
+        raw_state = _as_clean_str(resp.data.get("state")) if resp.ok else ""
+        state = self._parse_nav_state(raw_state)
+        with self._lock:
+            if self._pending_polls.get(key) is not token:
+                return self._cached_states.get(key, NavTaskState.UNDEFINED)
+            if self._latest_probe is token:
+                self._last_health_ok = raw_state.startswith("PncServiceState_")
+            self._remember_task_state_locked(key, state)
+            return state
 
     def pause_task(self, task_id: str) -> bool:
         """暂停指定导航任务。"""
-        ok = self._control_task(self._pause_url, task_id)
-        if ok:
-            with self._lock:
-                self._remember_task_state_locked(_as_clean_str(task_id), NavTaskState.PAUSED)
-        return ok
+        return self._control_task(self._pause_url, task_id, NavTaskState.PAUSED)
 
     def resume_task(self, task_id: str) -> bool:
         """恢复指定已暂停的导航任务。"""
-        ok = self._control_task(self._resume_url, task_id)
-        if ok:
-            with self._lock:
-                self._remember_task_state_locked(_as_clean_str(task_id), NavTaskState.RUNNING)
-        return ok
+        return self._control_task(self._resume_url, task_id, NavTaskState.RUNNING)
 
     def cancel_task(self, task_id: str) -> bool:
         """取消指定导航任务（急停或任务中止时优先调用）。"""
-        ok = self._control_task(self._cancel_url, task_id)
-        if ok:
-            key = _as_clean_str(task_id)
-            with self._lock:
-                self._remember_task_state_locked(key, NavTaskState.IDLE)
-                if self._last_task_id == key:
-                    self._last_task_id = ""
-        return ok
+        return self._control_task(self._cancel_url, task_id, NavTaskState.IDLE)
 
     def health_check(self) -> bool:
         """通过 ActionGetState(task_id=0) 探测 ADU PNC 服务在线状态（遵守 < 1 Hz 门控）。"""
-        if not self._state_gate.try_acquire():
-            with self._lock:
+        with self._lock:
+            if not self._state_gate.try_acquire():
                 return self._last_health_ok is True
+            token = self._latest_probe = object()
 
         resp = self._client.post_json(self._get_state_url, {"task_id": 0})
-        if not resp.ok:
-            with self._lock:
-                self._last_health_ok = False
-            return False
-        raw_state = _as_clean_str(resp.data.get("state"))
-        ok = raw_state.startswith("PncServiceState_")
+        raw_state = _as_clean_str(resp.data.get("state")) if resp.ok else ""
         with self._lock:
-            self._last_health_ok = ok
-        return ok
+            if self._latest_probe is token:
+                self._last_health_ok = raw_state.startswith("PncServiceState_")
+            return self._last_health_ok is True
 
     def _submit_navigation(
         self,
         url: str,
         payload: dict[str, Any],
-        req_task_id: int,
     ) -> tuple[bool, str]:
         resp = self._client.post_json(url, payload)
         if not resp.ok:
@@ -188,25 +170,45 @@ class A3UNavAdapter:
         if not accepted:
             return False, ""
 
-        returned_id = _as_clean_str(resp.data.get("task_id"))
-        if not returned_id and req_task_id:
-            returned_id = str(req_task_id)
-        if returned_id:
-            with self._lock:
-                self._last_task_id = returned_id
-                self._remember_task_state_locked(returned_id, NavTaskState.RUNNING)
+        returned_id = self._parse_task_id(resp.data.get("task_id"))
+        if not returned_id:
+            logger.error("导航可能已受理，回执缺少有效 task_id，请核对设备状态，勿重复下发")
+            return False, ""
+        with self._lock:
+            self._last_task_id = returned_id
+            self._remember_task_state_locked(returned_id, NavTaskState.RUNNING)
         return True, returned_id
 
-    def _control_task(self, url: str, task_id: str) -> bool:
-        normalized = _as_clean_str(task_id)
-        if not normalized:
+    @staticmethod
+    def _parse_task_id(value: Any) -> str:
+        """校验服务端分配的正 uint64 任务号，0 仅用作请求占位值。"""
+        if isinstance(value, str):
+            value = value.strip()
+            if not (1 <= len(value) <= 20 and value.isascii() and value.isdigit()):
+                return ""
+            value = int(value)
+        if type(value) is not int or not 0 < value < 2**64:
+            return ""
+        return str(value)
+
+    def _control_task(self, url: str, task_id: str, state: NavTaskState) -> bool:
+        """只在控制成功后更新对应任务，失败时保留原任务供后续跟踪。"""
+        if not _as_clean_str(task_id):
             return False
-        resp = self._client.post_json(url, {"task_id": self._encode_task_id(normalized)})
-        return resp.ok and resp.data.get("state") == COMMON_STATE_SUCCESS
+        encoded = self._encode_task_id(task_id)
+        resp = self._client.post_json(url, {"task_id": encoded})
+        if not resp.ok or resp.data.get("state") != COMMON_STATE_SUCCESS:
+            return False
+        key = str(encoded)
+        with self._lock:
+            self._remember_task_state_locked(key, state)
+            if state == NavTaskState.IDLE and self._last_task_id == key:
+                self._last_task_id = ""
+        return True
 
     def _remember_task_state_locked(self, key: str, state: NavTaskState) -> None:
-        if not key:
-            return
+        """同步作废旧查询。即使新旧状态相同，也不能接受更早发出的回执。"""
+        self._pending_polls.pop(key, None)
         self._cached_states[key] = state
         self._cached_states.move_to_end(key)
         while len(self._cached_states) > self._max_cached_tasks:
@@ -218,7 +220,8 @@ class A3UNavAdapter:
         cleaned = _as_clean_str(task_id)
         if not cleaned:
             return 0
-        if cleaned.isascii() and cleaned.isdigit():
+        # uint64 十进制最长 20 位，避免对超长输入执行大整数转换。
+        if len(cleaned) <= 20 and cleaned.isascii() and cleaned.isdigit():
             return int(cleaned)
         return cleaned
 
