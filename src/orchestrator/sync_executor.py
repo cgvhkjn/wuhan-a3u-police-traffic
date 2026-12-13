@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 import threading
 import time
 import uuid
 from dataclasses import dataclass
-from typing import Callable
+from typing import Callable, Iterator
 
 from contracts.models import ApprovedActionUnit, PollingGuardConfig, TTSStatus
 from contracts.ports import RobotAudioPort, RobotMotionPort
@@ -21,6 +23,9 @@ class SyncExecutionReceipt:
     motion_accepted: bool
     audio_accepted: bool
     start_skew_ms: float
+    dispatch_delay_ms: float = 0.0
+    accepted_monotonic_ms: float | None = None
+    clock_backwards: bool = False
 
 
 class SyncActionAudioExecutor:
@@ -45,7 +50,23 @@ class SyncActionAudioExecutor:
         self._last_audio_poll_ms: float | None = None
         self._last_audio_poll_trace_id: str | None = None
         self._last_audio_status: TTSStatus = TTSStatus.UNKNOWN
-        self._last_stop_info: dict[str, bool] = {}
+        self._last_stop_info: dict[str, bool] | None = {}
+        self._cancel_check_var: ContextVar[Callable[[], bool] | None] = ContextVar(
+            "sync_executor_cancel_check", default=None
+        )
+
+    @contextmanager
+    def cancel_scope(self, is_cancelled: Callable[[], bool]) -> Iterator[None]:
+        """在当前调用栈绑定抢占取消检查，兼容未透传 is_cancelled 参数的子类覆写。"""
+        token = self._cancel_check_var.set(is_cancelled)
+        try:
+            yield
+        finally:
+            self._cancel_check_var.reset(token)
+
+    def _effective_cancel(self, is_cancelled: Callable[[], bool] | None) -> bool:
+        fn = is_cancelled if is_cancelled is not None else self._cancel_check_var.get()
+        return bool(fn()) if fn is not None else False
 
     @property
     def active_trace_id(self) -> str | None:
@@ -58,9 +79,14 @@ class SyncActionAudioExecutor:
             return self._active_motion_id
 
     @property
-    def last_stop_info(self) -> dict[str, bool]:
+    def last_stop_info(self) -> dict[str, bool] | None:
         with self._lock:
-            return dict(self._last_stop_info)
+            return dict(self._last_stop_info) if self._last_stop_info is not None else None
+
+    @last_stop_info.setter
+    def last_stop_info(self, value: dict[str, bool] | None) -> None:
+        with self._lock:
+            self._last_stop_info = dict(value) if value is not None else None
 
     def execute_unit(
         self,
@@ -75,7 +101,7 @@ class SyncActionAudioExecutor:
         """
         req_trace = f"{unit.action_id}_{uuid.uuid4().hex[:8]}"
 
-        if is_cancelled and is_cancelled():
+        if self._effective_cancel(is_cancelled):
             return SyncExecutionReceipt(
                 action_id=unit.action_id,
                 motion_id=unit.motion_id,
@@ -86,6 +112,7 @@ class SyncActionAudioExecutor:
                 start_skew_ms=0.0,
             )
 
+        mono_start = time.monotonic() * 1000.0
         t_motion = self._clock_ms()
         motion_ok = self._motion.play_motion(
             motion_id=unit.motion_id,
@@ -93,7 +120,7 @@ class SyncActionAudioExecutor:
             auto_reset=True,
         )
 
-        if is_cancelled and is_cancelled():
+        if self._effective_cancel(is_cancelled):
             # 动作等待期间已被急停/接管/手动停止抢占：立即复位动作且绝不发起任何音频请求
             if motion_ok:
                 try:
@@ -118,7 +145,7 @@ class SyncActionAudioExecutor:
             if audio_ok:
                 audio_mode = "online_tts"
             else:
-                if is_cancelled and is_cancelled():
+                if self._effective_cancel(is_cancelled):
                     if motion_ok:
                         try:
                             self._motion.reset_motion(unit.motion_id)
@@ -143,7 +170,12 @@ class SyncActionAudioExecutor:
                 unit.offline_audio_file, req_trace
             )
 
-        skew_ms = abs(t_audio - t_motion)
+        mono_done = time.monotonic() * 1000.0
+        clock_delta = t_audio - t_motion
+        clock_backwards = clock_delta < 0.0
+        mono_delay = max(0.0, mono_done - mono_start)
+        dispatch_delay_ms = max(mono_delay, max(0.0, clock_delta))
+        skew_ms = abs(clock_delta)
         with self._lock:
             self._active_motion_id = unit.motion_id if motion_ok else None
             self._active_trace_id = actual_trace if audio_ok else None
@@ -158,6 +190,9 @@ class SyncActionAudioExecutor:
             motion_accepted=motion_ok,
             audio_accepted=audio_ok,
             start_skew_ms=round(skew_ms, 2),
+            dispatch_delay_ms=round(dispatch_delay_ms, 2),
+            accepted_monotonic_ms=mono_done,
+            clock_backwards=clock_backwards,
         )
 
     def speak_only(
@@ -169,7 +204,7 @@ class SyncActionAudioExecutor:
         is_cancelled: Callable[[], bool] | None = None,
     ) -> tuple[bool, str, str]:
         """纯语音播报（如大厅问答/叫号），同样遵循无网降级与抢占拦截规则。"""
-        if is_cancelled and is_cancelled():
+        if self._effective_cancel(is_cancelled):
             return False, "", "cancelled"
         req_trace = f"{trace_prefix}_{uuid.uuid4().hex[:8]}"
         if (not self._prefer_offline) and network_online and len(text.encode("utf-8")) <= 1024:
@@ -180,7 +215,7 @@ class SyncActionAudioExecutor:
                     self._last_audio_poll_trace_id = None
                     self._last_audio_status = TTSStatus.IN_QUE
                 return True, actual_trace, "online_tts"
-            if is_cancelled and is_cancelled():
+            if self._effective_cancel(is_cancelled):
                 return False, "", "cancelled"
         if offline_file:
             ok, actual_trace = self._audio.play_media_file(offline_file, req_trace)

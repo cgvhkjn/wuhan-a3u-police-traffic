@@ -4,7 +4,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+import threading
+import time
+from typing import Any, Callable
+
+from contracts.models import SelfCheckReport
 
 from contracts.ports import (
     AuditLogPort,
@@ -115,3 +119,94 @@ def build_orchestrator_from_files(
         timing_advisor_port=ports.get("timing_advisor_port"),
         offline_timing_plans=plans,
     )
+
+
+class OrchestratorSupervisor:
+    """非演示运行态监控器：强制执行启动自检并按 AimDK ≤ 0.2 Hz 持续轮询安全监控通道。"""
+
+    def __init__(
+        self,
+        orchestrator: MissionOrchestrator,
+        operator_id: str = "system_supervisor",
+        poll_interval_sec: float | None = None,
+        now_ms_fn: Callable[[], int] | None = None,
+    ) -> None:
+        self._orch = orchestrator
+        self._operator_id = operator_id
+        min_interval = max(5.0, float(orchestrator.config.polling_guard.alert_poll_interval_sec))
+        self._poll_interval_sec = (
+            max(min_interval, float(poll_interval_sec)) if poll_interval_sec is not None else min_interval
+        )
+        self._now_ms = now_ms_fn or (lambda: int(time.time() * 1000))
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._last_self_check: SelfCheckReport | None = None
+        self._poll_cycles: int = 0
+        self._lock = threading.Lock()
+
+    @property
+    def is_running(self) -> bool:
+        with self._lock:
+            return self._thread is not None and self._thread.is_alive()
+
+    @property
+    def last_self_check(self) -> SelfCheckReport | None:
+        return self._last_self_check
+
+    @property
+    def poll_cycles(self) -> int:
+        return self._poll_cycles
+
+    def start(self) -> SelfCheckReport:
+        """强制先执行启动自检；自检未通过则拒绝进入后台监控运行态。"""
+        report = self._orch.run_self_check(now_ms=self._now_ms(), operator_id=self._operator_id)
+        self._last_self_check = report
+        if not report.passed:
+            return report
+
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return report
+            self._stop_event.clear()
+            self._thread = threading.Thread(
+                target=self._run_loop,
+                name="a3u-safety-supervisor",
+                daemon=True,
+            )
+            self._thread.start()
+        return report
+
+    def poll_once(self, now_ms: int | None = None) -> bool:
+        """单次安全监控巡检：底层急停、致命告警或安全通道失联均 fail-closed 触发急停。"""
+        ts = now_ms if now_ms is not None else self._now_ms()
+        self._poll_cycles += 1
+        try:
+            health_fn = getattr(self._orch._safety, "health_check", None)
+            if callable(health_fn) and not health_fn():
+                self._orch.trigger_estop(
+                    reason="后台安全监控检测到安全通道/HDS 失联（fail-closed）",
+                    now_ms=ts,
+                    operator_id=self._operator_id,
+                    trigger_software=True,
+                )
+                return True
+            return self._orch.poll_safety_monitors(now_ms=ts)
+        except Exception as exc:
+            self._orch.trigger_estop(
+                reason=f"后台安全监控轮询异常（fail-closed）：{exc}",
+                now_ms=ts,
+                operator_id=self._operator_id,
+                trigger_software=True,
+            )
+            return True
+
+    def _run_loop(self) -> None:
+        while not self._stop_event.wait(timeout=self._poll_interval_sec):
+            self.poll_once()
+
+    def stop(self, timeout_sec: float = 2.0) -> None:
+        self._stop_event.set()
+        with self._lock:
+            t = self._thread
+        if t is not None and t.is_alive():
+            t.join(timeout=timeout_sec)

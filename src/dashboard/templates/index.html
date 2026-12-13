@@ -150,7 +150,7 @@
       <button class="primary" id="nextBtn">叫下一号</button>
     </div>
     <div class="hint" id="queueStatus">接口状态：-</div>
-    <ul id="queueRetryList" class="checklist" aria-label="待重试票据" hidden></ul>
+    <ul id="queueRetryList" class="checklist" aria-label="待核对票据" hidden></ul>
     <div id="queueFeedback" class="answer" style="font-size:14px"></div>
   </section>
 
@@ -389,6 +389,15 @@ function renderQueueRetries(tickets) {
     button.disabled = !canOperate;
     button.addEventListener("click", () => retryQueueCall(item.ticket_no));
     row.append(button);
+    if (item.status === "UNCONFIRMED") {
+      const resolve = document.createElement("button");
+      resolve.type = "button";
+      resolve.textContent = "确认已播报，结束处理";
+      resolve.setAttribute("aria-label", "确认 " + item.ticket_no + " 已播报，结束处理");
+      resolve.disabled = !canOperate;
+      resolve.addEventListener("click", () => resolveQueueCall(item.ticket_no));
+      row.append(" ", resolve);
+    }
     return row;
   }));
   list.hidden = tickets.length === 0;
@@ -462,6 +471,21 @@ async function callNext() {
 async function retryQueueCall(ticket) {
   if (!confirm("请确认 " + ticket + " 上一轮没有完成播报，再重试。")) return;
   await dispatchQueueCall("/api/queue/retry/" + encodeURIComponent(ticket), { confirmed: true });
+}
+
+async function resolveQueueCall(ticket) {
+  if (!confirm("确认现场已经听到 " + ticket + " 的播报并结束处理？")) return;
+  try {
+    const res = await api("/api/queue/resolve/" + encodeURIComponent(ticket), {
+      method: "POST",
+      body: JSON.stringify({ confirmed: true, operator_id: $("operator").value.trim() }),
+    });
+    $("queueFeedback").textContent = res.ticket_no + " 已人工确认并结案。";
+  } catch (e) {
+    $("queueFeedback").textContent = "结案失败：" + e.message;
+  } finally {
+    await loadQueueStatus();
+  }
 }
 
 async function dispatchQueueCall(path, payload) {

@@ -33,6 +33,15 @@ queue = DualSourceQueueService(
 - **授权接口地址**：仅支持有效的 HTTP/HTTPS 地址，且不接受内嵌用户名和密码。
 - **接口故障不阻塞作业**：授权接口超时或返回脏数据时自动降级到人工队列，原因记录在 `last_error`。
 
+### 编排层调用与叫号结算
+
+使用同一个队列实例，在 `with queue.track_attempt() as attempt:` 中执行一次同步叫号。
+普通取号使用 `fetch_next_call()`，直传票使用 `claim_manual_call(manual_call)`，返回空时结束该次叫号。
+成功写入本次 `CALLED` 审计后调用 `finish_attempt(attempt, retry_reason=None)`。
+本次已落库回执为 `AUDIO_FAIL` 或已确定中断时，按对应原因结算。缺少已落库回执时，由最外层退出保留为 `UNCONFIRMED`，等待人工核对后重试。
+已受理播报后发生中断时，编排层用 `UNCONFIRMED` 结算，让看板保留现场核对和人工结案入口。发出播报前发生的中断使用 `INTERRUPTED`。
+看板发起的调用和编排器内部的嵌套跟踪共享同一票据。
+
 ## 知识库维护
 
 `data/approved_kb.yaml` 标有 `demo_only: true`。无参调用 `load_default_knowledge_base()`

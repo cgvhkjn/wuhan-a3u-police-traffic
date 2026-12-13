@@ -1,7 +1,7 @@
 """无真机本地仿真适配器实现（供 simulation 模式联调、演示与压测使用）。
 
 完整实现 RobotMotionPort / RobotAudioPort / RobotNavPort / RobotSafetyPort 四个硬件契约，
-并尽量还原 AimDK V3.3 真实行为语义（如 PlayTTS 1024B 限制、服务端 trace_id 随机后缀、
+并尽量还原 AimDK V3.3 真实行为语义（如 PlayTTS 1024B 限制与随机后缀、离线音频回传原 ID、
 PNC 64 位整数字符串 task_id、HDS 活跃告警与急停复位逻辑）。
 """
 
@@ -12,6 +12,8 @@ import uuid
 from dataclasses import dataclass
 
 from contracts.models import AlertLevel, EmergencyState, HDSAlert, NavTaskState, TTSStatus
+
+from .a3u_safety import is_blocking_alert
 
 MAX_TTS_UTF8_BYTES = 1024
 
@@ -112,11 +114,12 @@ class SimAudioAdapter:
         trace_id: str,
         domain: str = "wuhan_traffic",
     ) -> tuple[bool, str]:
+        """模拟 PlayMediaFile 原样返回有效的播报 ID。"""
         cleaned = file_name.strip()
-        if not self.healthy or not cleaned:
+        actual_trace = trace_id.strip()
+        if not self.healthy or not cleaned or not actual_trace:
             return False, trace_id
 
-        actual_trace = f"{trace_id}_simmedia_{uuid.uuid4().hex[:6]}"
         with self._lock:
             self.media_history.append((cleaned, actual_trace, domain))
             self._statuses[actual_trace] = TTSStatus.PLAYING
@@ -146,6 +149,9 @@ class SimAudioAdapter:
             return False
         with self._lock:
             self.hal_stop_count += 1
+            for trace, status in self._statuses.items():
+                if status in (TTSStatus.BEGIN, TTSStatus.IN_QUE, TTSStatus.PLAYING):
+                    self._statuses[trace] = TTSStatus.STOP
         return True
 
     def health_check(self) -> bool:
@@ -268,7 +274,11 @@ class SimSafetyAdapter:
 
     def get_active_alerts(self) -> list[HDSAlert]:
         with self._lock:
-            return [a for a in self._alerts if a.state == "AlertState_ACTIVE"]
+            return [
+                a.model_copy()
+                for a in self._alerts
+                if a.state == "AlertState_ACTIVE" or is_blocking_alert(a)
+            ]
 
     def inject_hardware_estop(self, wireless: bool = False) -> None:
         """仿真辅助方法：注入有线/无线急停拍下及对应 A2000003 告警。"""

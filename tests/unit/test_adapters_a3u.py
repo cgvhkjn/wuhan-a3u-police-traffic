@@ -10,6 +10,7 @@ import json
 import sys
 import threading
 import types
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -47,12 +48,14 @@ from contracts import (
     SignalSourcePort,
     TTSStatus,
 )
+from contracts.models import HDSAlert
 from orchestrator import (
     build_orchestrator_from_files,
     load_site_config,
     verify_port_bindings,
 )
 from tests.fakes.in_memory_ports import FakeAuditLogPort
+from tests.scenarios.helpers import SITE_1F_RAMP, SITE_8F_HALL, build_scenario_orchestrator
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -183,7 +186,7 @@ def test_a3u_audio_adapter_official_quirks_and_rate_limit():
                 status_code=200,
                 data={
                     "is_sucess": True,
-                    "trace_id": f"{payload['trace_id']}_pcm77",
+                    "trace_id": payload["trace_id"],
                 },
             )
         if url.endswith("/rpc/aimdk.protocol.TTSService/GetAudioStatus"):
@@ -233,9 +236,9 @@ def test_a3u_audio_adapter_official_quirks_and_rate_limit():
     ok_tts, srv_trace = audio.play_tts("请规范佩戴安全头盔", "req_01")
     assert ok_tts is True and srv_trace == "req_01_rand99"
 
-    # 3) PlayMediaFile 离线音频返回服务端新 trace_id
+    # 3) PlayMediaFile 原样回传 ID，后续查询和打断均使用该 ID
     ok_media, media_trace = audio.play_media_file("traffic_red_publicity.pcm", "req_02")
-    assert ok_media is True and media_trace == "req_02_pcm77"
+    assert ok_media is True and media_trace == "req_02"
 
     # 4) GetAudioStatus 严格遵守 < 1 Hz（1.25 s）限流
     assert audio.get_audio_status(media_trace) == TTSStatus.PLAYING
@@ -248,6 +251,7 @@ def test_a3u_audio_adapter_official_quirks_and_rate_limit():
 
     # 5) StopTTSTraceId 返回 CommonState_UNKNOWN 但 HTTP 200 仍判成功
     assert audio.stop_tts(media_trace) is True
+    assert transport.calls[-1][2] == {"trace_id": "req_02"}
     assert audio.stop_hal_audio() is True
 
     # 6) HAL 音频 .pcm 缺声道/采样率应拦截，完整参数使用 channles 字段
@@ -396,6 +400,8 @@ def test_a3u_safety_adapter_hds_rate_limit_estop_and_ros_override():
     assert safety.trigger_software_estop() is True
     assert safety.get_emergency_state().software_emergency_stop is True
     assert safety.release_software_estop() is True
+    assert safety.get_emergency_state().is_triggered is True  # 旧 HDS 缓存不能确认解除
+    clock.advance(5)
     assert safety.get_emergency_state().is_triggered is False
 
     # 5) ROS 2 载荷注入实时覆盖
@@ -534,12 +540,6 @@ def test_hardware_adapters_end_to_end_with_mission_orchestrator():
             return RpcResponse(ok=True, status_code=200, data={"state": "CommonState_UNKNOWN"})
         if url.endswith("/rpc/aimdk.protocol.HalAudioService/StopPlay"):
             return RpcResponse(ok=True, status_code=200, data={"is_success": True})
-        if url.endswith("/rpc/aimdk.protocol.TTSService/GetAudioStatus"):
-            return RpcResponse(
-                ok=True,
-                status_code=200,
-                data={"tts_status": {"tts_status": "TTSStatusType_NOTInQue"}},
-            )
         if url.endswith("/rpc/aimdk.protocol.PncService/ActionGetState"):
             return RpcResponse(
                 ok=True,
@@ -584,6 +584,8 @@ def test_hardware_adapters_end_to_end_with_mission_orchestrator():
     assert bundle.safety_port.get_emergency_state().software_emergency_stop is True
     assert orch.confirm_recovery("op_wx", "尚未解除软急停", now_ms=11_500) is False
     assert bundle.safety_port.release_software_estop() is True
+    assert not orch.confirm_recovery("op_wx", "等待设备确认", now_ms=11_800)
+    bundle.safety_port.update_ros_emergency_state(EmergencyState())
     assert orch.confirm_recovery("op_wx", "已解除软急停", now_ms=12_000) is True
     assert orch.scene == SceneMode.IDLE
 
@@ -799,15 +801,17 @@ def test_a3u_safety_rejects_malformed_ros_payload_and_preserves_estop_latch():
     )
     assert safety.get_emergency_state().software_emergency_stop is True
 
-    # 3) 仅当显式调用 release_software_estop() 成功后，软急停才真正解除
+    # 3) 解除回执不能复用旧的正常帧，需等待新状态
     assert safety.release_software_estop() is True
+    assert safety.get_emergency_state().software_emergency_stop
+    safety.update_ros_emergency_state(EmergencyState())
     assert safety.get_emergency_state().is_triggered is False
 
 
 def test_a3u_safety_stale_ros_state_falls_back_to_hds_and_fail_closed():
     """ROS 急停状态停更超过有效期后不得绕过失联保护，HDS 也断连时必须 fail-closed。"""
     clock = _FakeClock(100.0)
-    hds_online = False
+    hds_online = True
 
     def handler(method: str, url: str, payload: dict[str, Any] | None) -> RpcResponse:
         if url.endswith("/rpc/aimdk.protocol.HDSService/GetAlertList"):
@@ -824,7 +828,7 @@ def test_a3u_safety_stale_ros_state_falls_back_to_hds_and_fail_closed():
         ros_state_ttl_sec=5.0,
     )
 
-    # 1) 注入一次“未急停”的 ROS 状态：有效期内应判定正常
+    # 1) 正常 ROS 与在线 HDS 同时确认后才可放行
     safety.update_ros_emergency_payload(
         {
             "reason": "Reason_UNDEFINED",
@@ -836,6 +840,7 @@ def test_a3u_safety_stale_ros_state_falls_back_to_hds_and_fail_closed():
     assert safety.get_emergency_state().is_triggered is False
 
     # 2) ROS 停更 60 秒且 HDS 也断连：不得再用过期 ROS 缓存判安全，必须 fail-closed
+    hds_online = False
     clock.advance(60.0)
     em_lost = safety.get_emergency_state()
     assert em_lost.is_triggered is True
@@ -1085,6 +1090,8 @@ def test_safety_expired_ros_estop_hands_off_to_hds_and_health_check_no_tcp_leak(
     assert safety.trigger_software_estop() is True
     assert safety.get_emergency_state().software_emergency_stop is True
     assert safety.release_software_estop() is True
+    assert safety.get_emergency_state().software_emergency_stop
+    clock.advance(5)
     assert safety.get_emergency_state().is_triggered is False
 
 
@@ -1329,7 +1336,646 @@ def test_hds_alert_state_undefined_compatible_and_truncated_http_body_rejected(m
     assert resp.ok is False and resp.status_code == 0
 
 
+@pytest.mark.parametrize(
+    ("code", "level"),
+    [("A2000003", AlertLevel.H5_STATUS), ("A1000123", AlertLevel.H1_FATAL)],
+)
+def test_critical_unknown_preserves_alert_and_blocks_recovery(code, level):
+    """关键告警转未知时保留上次告警，普通 ROS 正常帧不能抵消这次异常。"""
+    clock = _FakeClock()
+    alert = {"alert_code": code, "state": "AlertState_ACTIVE", "level": level.value}
+
+    def handler(*args):
+        return RpcResponse(ok=True, status_code=200, data={"data": {"alerts": [alert]}})
+
+    safety = A3USafetyAdapter(
+        rpc_client=AimDKRpcClient(transport=_StubTransport(handler)), monotonic_fn=clock
+    )
+    active = safety.get_active_alerts()
+    assert len(active) == 1
+    clock.advance(5)
+    alert["state"] = "AlertState_UNDEFINED"
+    assert not safety.health_check()
+    assert safety.get_active_alerts() == active
+    safety.update_ros_emergency_state(EmergencyState())
+    assert safety.get_emergency_state().is_triggered
+    alert["state"] = "AlertState_CLEARED"
+    clock.advance(5)
+    assert not safety.get_emergency_state().is_triggered
+    assert safety.get_active_alerts() == []
 
 
+def test_release_keeps_reported_state_and_rejects_late_ack():
+    """解除回执不能改写设备原始帧，也不能解除请求期间新触发的软件急停。"""
+    reenter = False
+
+    def handler(method, url, payload):
+        if url.endswith("/GetAlertList"):
+            return RpcResponse(ok=True, status_code=200, data={"data": {"alerts": []}})
+        if reenter and not payload["cmd"]["software_emergency_stop"]:
+            assert safety.trigger_software_estop()
+        return RpcResponse(ok=True, status_code=200, data={"state": "CommonState_SUCCESS"})
+
+    safety = A3USafetyAdapter(rpc_client=AimDKRpcClient(transport=_StubTransport(handler)))
+    state = EmergencyState(reason="from_ros", software_emergency_stop=True)
+    safety.update_ros_emergency_state(state)
+    assert safety.release_software_estop()
+    assert safety.get_emergency_state() == state
+    safety.update_ros_emergency_state(EmergencyState())
+    assert not safety.get_emergency_state().is_triggered
+    assert safety.trigger_software_estop()
+    reenter = True
+    assert not safety.release_software_estop()
+    safety.update_ros_emergency_state(EmergencyState())
+    assert safety.get_emergency_state().software_emergency_stop
 
 
+def test_release_does_not_accept_pre_ack_hds_query():
+    """解除前已发出的健康查询即使晚到，也不能确认此次解除。"""
+    clock = _FakeClock()
+    released = []
+
+    def handler(method, url, payload):
+        if url.endswith("/GetAlertList"):
+            if not released:
+                released.append(safety.release_software_estop())
+            return RpcResponse(ok=True, status_code=200, data={"data": {"alerts": []}})
+        return RpcResponse(ok=True, status_code=200, data={"state": "CommonState_SUCCESS"})
+
+    safety = A3USafetyAdapter(
+        rpc_client=AimDKRpcClient(transport=_StubTransport(handler)), monotonic_fn=clock
+    )
+    assert safety.trigger_software_estop()
+    assert safety.get_emergency_state().software_emergency_stop
+    assert released == [False]  # HDS 查询尚未完成，不能先提交解除
+    assert safety.release_software_estop()
+    assert safety.get_emergency_state().software_emergency_stop  # 禁止复用受理前的快照
+    clock.advance(5)
+    assert not safety.get_emergency_state().is_triggered
+
+
+def test_nav_requires_valid_server_task_id_without_retry():
+    """两类导航均须返回有效的无符号 64 位任务号，异常回执不覆盖已知任务。"""
+    maximum = 2**64 - 1
+    data = {"state": "CommonState_SUCCESS", "task_id": maximum}
+    transport = _StubTransport(lambda *_: RpcResponse(ok=True, status_code=200, data=data))
+    nav = A3UNavAdapter(rpc_client=AimDKRpcClient(transport=transport))
+    assert nav.navigate_to_goal(1, 2) == (True, str(maximum))
+    del data["task_id"]
+    assert nav.navigate_to_goal(1, 2) == (False, "")
+    assert nav.navigate_to_goal(1, 2, task_id=42) == (False, "")
+    bad_ids = [None, False, True, -1, 0, "0", " ", "١٢", "+3", 4.2, [], {}, 2**64, "7" * 5000]
+    for bad in bad_ids:
+        data["task_id"] = bad
+        assert nav.navigate_to_pose2d(1, 0, 0, 0) == (False, "")
+        assert nav.last_task_id == str(maximum)
+    assert len(transport.calls) == len(bad_ids) + 3
+
+
+def test_audio_rejects_non_boolean_flags_and_untraceable_receipts():
+    """两种协议拼写和 HAL 只接受布尔真，缺失有效回执时不缓存请求号。"""
+    data = {"trace_id": "req_srv"}
+    transport = _StubTransport(lambda *_: RpcResponse(ok=True, status_code=200, data=data))
+    audio = A3UAudioAdapter(rpc_client=AimDKRpcClient(transport=transport))
+    for flag in [False, None, "false", "0", "true", 1, [], {}]:
+        data["is_success"] = flag
+        assert not audio.play_tts("测试", "req")[0]
+        assert not audio.play_hal_file("test.wav")
+        assert not audio.stop_hal_audio()
+        data["is_sucess"] = flag
+        data["is_success"] = True
+        assert not audio.play_media_file("test.pcm", "req")[0]
+        del data["is_sucess"]
+    assert audio.play_tts("测试", "req") == (True, "req_srv")
+    del data["trace_id"]
+    assert audio.play_media_file("test.pcm", "req") == (False, "")
+    for invalid in [None, "", " ", 42, False, {}, []]:
+        data["trace_id"] = invalid
+        assert audio.play_tts("测试", "req") == (False, "")
+        assert audio.play_media_file("test.pcm", "req") == (False, "")
+
+
+@pytest.mark.parametrize("online", [False, True])
+def test_echoed_audio_id_remains_healthy_and_stoppable(online):
+    """设备原样回传 ID 时不重复播放，健康检查和按 ID 打断保持可用。"""
+    from orchestrator.sync_executor import SyncActionAudioExecutor
+
+    def handler(method, url, payload):
+        if url.endswith("/GetAudioStatus"):
+            data = {"tts_status": {"tts_status": "TTSStatusType_Playing"}}
+        elif url.endswith(("/PlayTTS", "/PlayMediaFile")):
+            data = {"is_sucess": True, "trace_id": payload["trace_id"]}
+        else:
+            data = {"is_success": True}
+        return RpcResponse(ok=True, status_code=200, data=data)
+
+    clock = _FakeClock()
+    transport = _StubTransport(handler)
+    audio = A3UAudioAdapter(rpc_client=AimDKRpcClient(transport=transport), monotonic_fn=clock)
+    executor = SyncActionAudioExecutor(
+        SimMotionAdapter(), audio, PollingGuardConfig(), prefer_offline_audio=not online
+    )
+    assert audio.health_check()
+    ok, trace, _ = executor.speak_only("测试", offline_file="test.pcm", network_online=online)
+    assert ok and trace and executor.active_trace_id == trace
+    assert audio.health_check()
+    assert audio.get_audio_status(trace) == TTSStatus.IN_QUE
+    clock.advance(1.25)
+    assert audio.get_audio_status(trace) == TTSStatus.PLAYING
+    executor.stop_immediately()
+    assert [url.rsplit("/", 1)[-1] for _, url, _ in transport.calls] == [
+        "GetAudioStatus",
+        "PlayTTS" if online else "PlayMediaFile",
+        "GetAudioStatus",
+        "StopTTSTraceId",
+        "StopPlay",
+    ]
+    for _, _, payload in transport.calls[1:4]:
+        assert payload["trace_id"] == trace
+
+
+def test_sim_media_echoes_id_and_tracks_stop():
+    """离线仿真和真实接口使用相同的追踪号规则。"""
+    audio = SimAudioAdapter()
+    assert audio.play_media_file("test.pcm", "sample") == (True, "sample")
+    assert audio.get_audio_status("sample") == TTSStatus.PLAYING
+    assert audio.stop_tts("sample")
+    assert audio.get_audio_status("sample") == TTSStatus.STOP
+
+
+def test_hds_release_notice_uses_configured_interval_and_waits_for_success(caplog):
+    """提示显示实际查询间隔。时间到了但查询失败时仍禁止恢复。"""
+    clock = _FakeClock()
+    healthy = True
+
+    def handler(method, url, payload):
+        if url.endswith("/GetAlertList"):
+            if not healthy:
+                return RpcResponse(ok=False, status_code=0, error="timeout")
+            return RpcResponse(ok=True, status_code=200, data={"data": {"alerts": []}})
+        return RpcResponse(ok=True, status_code=200, data={"state": "CommonState_SUCCESS"})
+
+    safety = A3USafetyAdapter(
+        polling_guard=PollingGuardConfig(alert_poll_interval_sec=8.0),
+        rpc_client=AimDKRpcClient(transport=_StubTransport(handler)),
+        monotonic_fn=clock,
+    )
+    assert safety.health_check()
+    assert safety.trigger_software_estop()
+    with caplog.at_level("INFO", logger="adapters.a3u_safety"):
+        assert safety.release_software_estop()
+    assert "等待设备状态确认" in caplog.text and "最小查询间隔 8 秒" in caplog.text
+    clock.advance(5)
+    assert safety.get_emergency_state().is_triggered
+    healthy = False
+    clock.advance(3)
+    assert safety.get_emergency_state().is_triggered
+    healthy = True
+    clock.advance(8)
+    assert not safety.get_emergency_state().is_triggered
+
+
+def test_stop_timeouts_and_nav_rejection_are_contained():
+    """模拟停止接口传输超时及取消被拒，保持导航跟踪，禁止误报成功。"""
+    def handler(method, url, payload):
+        if url.endswith("/PlanningNaviToGoal"):
+            data = {"state": "CommonState_SUCCESS", "task_id": "42"}
+            return RpcResponse(ok=True, status_code=200, data=data)
+        if reject:
+            return RpcResponse(ok=True, status_code=200, data={"state": "CommonState_FAILED"})
+        raise TimeoutError("mock")
+
+    reject = False
+    client = AimDKRpcClient(transport=_StubTransport(handler))
+    nav = A3UNavAdapter(rpc_client=client)
+    audio = A3UAudioAdapter(rpc_client=client)
+    assert nav.navigate_to_goal(1, 2) == (True, "42")
+    assert not audio.stop_tts("req_srv")
+    assert not audio.stop_hal_audio()
+    assert not A3UMotionAdapter(rpc_client=client).reset_motion()
+    assert not nav.cancel_task("42")
+    reject = True
+    assert not nav.cancel_task("42")
+    assert nav.last_task_id == "42"
+
+
+def test_first_unknown_critical_alert_reaches_polling_with_healthy_ros():
+    """ROS 正常时，首次轮询到的未知严重告警仍须进入编排层的告警列表。"""
+    alert = {
+        "alert_code": "A1000123",
+        "state": "AlertState_UNDEFINED",
+        "level": AlertLevel.H1_FATAL.value,
+    }
+    data = {"data": {"alerts": [alert]}}
+    transport = _StubTransport(lambda *_: RpcResponse(ok=True, status_code=200, data=data))
+    safety = A3USafetyAdapter(rpc_client=AimDKRpcClient(transport=transport))
+    safety.update_ros_emergency_state(EmergencyState())
+    first = safety.get_emergency_state()
+    assert first.is_triggered and first.reason == "Reason_SAFETY_MONITOR_UNAVAILABLE"
+    alerts = safety.get_active_alerts()
+    assert [(a.state, a.level) for a in alerts] == [("AlertState_UNDEFINED", AlertLevel.H1_FATAL)]
+    assert safety.get_emergency_state().is_triggered
+    assert not safety.health_check()
+    assert len(transport.calls) == 1
+
+
+def test_ros_estop_arriving_during_release_invalidates_old_ack():
+    """在解除 RPC 等待期间注入新急停，随后普通帧不得解除原有锁存。"""
+    def handler(method, url, payload):
+        if url.endswith("/GetAlertList"):
+            return RpcResponse(ok=True, status_code=200, data={"data": {"alerts": []}})
+        if not payload["cmd"]["software_emergency_stop"]:
+            safety.update_ros_emergency_state(EmergencyState(software_emergency_stop=True))
+        return RpcResponse(ok=True, status_code=200, data={"state": "CommonState_SUCCESS"})
+
+    safety = A3USafetyAdapter(rpc_client=AimDKRpcClient(transport=_StubTransport(handler)))
+    safety.update_ros_emergency_state(EmergencyState())
+    assert safety.trigger_software_estop()
+    assert not safety.release_software_estop()
+    assert safety.get_emergency_state().software_emergency_stop
+    safety.update_ros_emergency_state(EmergencyState())
+    assert safety.get_emergency_state().software_emergency_stop
+
+
+def test_unknown_alert_cache_uses_only_last_confirmed_and_current_snapshots():
+    """跨多个轮询周期保留可信快照，不累计每个周期出现的新未知告警编号。"""
+    clock = _FakeClock()
+    alert = {
+        "id": "initial",
+        "alert_code": "A2000003",
+        "state": "AlertState_ACTIVE",
+        "level": AlertLevel.H5_STATUS.value,
+    }
+    data = {"data": {"alerts": [alert]}}
+    transport = _StubTransport(lambda *_: RpcResponse(ok=True, status_code=200, data=data))
+    safety = A3USafetyAdapter(
+        rpc_client=AimDKRpcClient(transport=transport), monotonic_fn=clock
+    )
+    assert safety.health_check()
+    alert["state"] = "AlertState_UNDEFINED"
+    for i in range(100):
+        clock.advance(5)
+        alert["id"] = str(i)
+        alerts = safety.get_active_alerts()
+        assert {a.alert_id for a in alerts} == {"initial", str(i)}
+        assert safety.get_emergency_state().is_triggered
+    assert len(transport.calls) == 101
+
+
+@pytest.mark.parametrize("status", ["AlertState_ACTIVE", "AlertState_UNDEFINED"])
+def test_fatal_hds_blocks_release_even_with_normal_ros(status):
+    """非急停码的 H1 仍需拦截解除，也不能由外部修改告警副本来解除。"""
+    clock = _FakeClock()
+    alert = {
+        "alert_code": "A1000123",
+        "state": status,
+        "level": AlertLevel.H1_FATAL.value,
+    }
+    commands = []
+
+    def handler(method, url, payload):
+        if url.endswith("/GetAlertList"):
+            return RpcResponse(ok=True, status_code=200, data={"data": {"alerts": [alert]}})
+        commands.append(payload["cmd"]["software_emergency_stop"])
+        return RpcResponse(ok=True, status_code=200, data={"state": "CommonState_SUCCESS"})
+
+    transport = _StubTransport(handler)
+    safety = A3USafetyAdapter(
+        rpc_client=AimDKRpcClient(transport=transport), monotonic_fn=clock
+    )
+    safety.update_ros_emergency_state(EmergencyState())
+    assert safety.trigger_software_estop()
+    assert not safety.release_software_estop()
+    snapshot = safety.get_active_alerts()
+    assert snapshot[0].state == status
+    snapshot[0].state = "AlertState_CLEARED"
+    assert not safety.release_software_estop()
+    assert safety.get_emergency_state().is_triggered
+    assert commands == [True]
+    assert len(transport.calls) == 2
+
+    alert["state"] = "AlertState_CLEARED"
+    clock.advance(5)
+    assert safety.release_software_estop()
+    assert commands == [True, False]
+    assert safety.get_emergency_state().is_triggered
+    safety.update_ros_emergency_state(EmergencyState())
+    assert not safety.get_emergency_state().is_triggered
+
+
+def test_fatal_during_release_prevents_clear_by_normal_ros():
+    """解除期间有新 H1 告警时，迟到回执和正常 ROS 帧均不能清除本地锁存。"""
+    clock = _FakeClock()
+    alerts = []
+
+    def handler(method, url, payload):
+        if url.endswith("/GetAlertList"):
+            return RpcResponse(ok=True, status_code=200, data={"data": {"alerts": alerts}})
+        if not payload["cmd"]["software_emergency_stop"]:
+            clock.advance(5)
+            alerts.append({
+                "alert_code": "A1000123",
+                "level": AlertLevel.H1_FATAL.value,
+                "state": "AlertState_ACTIVE",
+            })
+            safety.get_active_alerts()
+        return RpcResponse(ok=True, status_code=200, data={"state": "CommonState_SUCCESS"})
+
+    safety = A3USafetyAdapter(
+        rpc_client=AimDKRpcClient(transport=_StubTransport(handler)), monotonic_fn=clock
+    )
+    assert safety.trigger_software_estop()
+    assert not safety.release_software_estop()
+    safety.update_ros_emergency_state(EmergencyState())
+    assert safety.get_emergency_state().software_emergency_stop
+    assert safety.get_active_alerts()[0].level == AlertLevel.H1_FATAL
+
+
+def test_sim_critical_unknown_and_hal_stop():
+    """模拟端上报未确认的关键告警，全局停音只更新活跃和排队的播报。"""
+    safety = SimSafetyAdapter()
+    for level in [AlertLevel.H1_FATAL, AlertLevel.H4_WARNING]:
+        safety.inject_alert(HDSAlert(
+            alert_id=level.value, alert_code="OTHER", level=level, state="AlertState_UNDEFINED"
+        ))
+    assert [a.level for a in safety.get_active_alerts()] == [AlertLevel.H1_FATAL]
+    audio = SimAudioAdapter(tts_online=True)
+    ok, tts = audio.play_tts("测试", "tts")
+    assert ok
+    assert audio.play_media_file("a.pcm", "a")[0]
+    assert audio.play_media_file("b.pcm", "b")[0]
+    audio.mark_finished("b")
+    audio._statuses["queued"] = TTSStatus.IN_QUE
+    audio.healthy = False
+    assert not audio.stop_hal_audio()
+    assert audio.get_audio_status(tts) == TTSStatus.PLAYING
+    audio.healthy = True
+    assert audio.stop_hal_audio()
+    for trace in (tts, "a", "queued"):
+        assert audio.get_audio_status(trace) == TTSStatus.STOP
+    assert audio.get_audio_status("b") == TTSStatus.NOT_IN_QUE
+    assert audio.hal_stop_count == 1
+
+
+def test_failed_queries_replace_prior_status_without_extra_rpc():
+    """失败结果同样受频控，冷却期内不再返回之前的排队或运行状态。"""
+    clock = _FakeClock()
+
+    def handler(method, url, payload):
+        if url.endswith(("/ActionGetState", "/GetAudioStatus")):
+            return RpcResponse(ok=False, status_code=0, error="timeout")
+        data = {
+            "state": "CommonState_SUCCESS",
+            "task_id": "101",
+            "is_sucess": True,
+            "trace_id": "a",
+        }
+        return RpcResponse(ok=True, status_code=200, data=data)
+
+    transport = _StubTransport(handler)
+    client = AimDKRpcClient(transport=transport)
+    audio = A3UAudioAdapter(rpc_client=client, monotonic_fn=clock)
+    nav = A3UNavAdapter(rpc_client=client, monotonic_fn=clock)
+    assert audio.play_media_file("a.pcm", "a")[0]
+    assert nav.navigate_to_goal(1, 2)[0]
+    for _ in range(2):
+        assert audio.get_audio_status("a") == TTSStatus.ERROR
+        assert nav.get_task_state("101") == NavTaskState.UNDEFINED
+        assert not audio.health_check() and not nav.health_check()
+        clock.advance(0.1)
+    assert len(transport.calls) == 4
+
+
+@pytest.mark.parametrize("late_failure", [False, True])
+@pytest.mark.parametrize("control", ["stop", "hal", "pause", "resume", "cancel", "new", "reuse"])
+def test_late_status_cannot_overwrite_control(control, late_failure):
+    """精确阻塞查询，验证停止、切换及复用任务号后迟到的成功和失败回执。"""
+    clock = _FakeClock()
+    started = threading.Event()
+    release = threading.Event()
+
+    def handler(method, url, payload):
+        if url.endswith(("/ActionGetState", "/GetAudioStatus")):
+            started.set()
+            if not release.wait(3):
+                return RpcResponse(ok=False, status_code=0, error="test timeout")
+            if late_failure:
+                return RpcResponse(ok=False, status_code=0, error="offline")
+            state = NavTaskState.PAUSED if control == "resume" else NavTaskState.RUNNING
+            data = {"state": state.value, "tts_status": TTSStatus.PLAYING.value}
+        else:
+            data = {
+                "state": "CommonState_SUCCESS",
+                "task_id": "101",
+                "is_sucess": True,
+                "trace_id": payload.get("trace_id"),
+                "is_success": True,
+            }
+        return RpcResponse(ok=True, status_code=200, data=data)
+
+    transport = _StubTransport(handler)
+    client = AimDKRpcClient(transport=transport)
+    nav = A3UNavAdapter(rpc_client=client, monotonic_fn=clock)
+    audio = A3UAudioAdapter(rpc_client=client, monotonic_fn=clock)
+    if control in ("stop", "hal", "new", "reuse"):
+        assert audio.play_media_file("a.pcm", "a")[0]
+        query, key = audio.get_audio_status, "a"
+    else:
+        assert nav.navigate_to_goal(1, 2)[0]
+        query, key = nav.get_task_state, "101"
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(query, key)
+        try:
+            assert started.wait(2)
+            if control == "stop":
+                assert audio.stop_tts("a")
+                expected = TTSStatus.STOP
+            elif control == "hal":
+                assert audio.stop_hal_audio()
+                expected = TTSStatus.UNKNOWN
+            elif control in ("new", "reuse"):
+                second = "b" if control == "new" else "a"
+                assert audio.play_media_file("b.pcm", second)[0]
+                expected = TTSStatus.IN_QUE
+            elif control == "pause":
+                assert nav.pause_task(key)
+                expected = NavTaskState.PAUSED
+            elif control == "resume":
+                assert nav.resume_task(key)
+                expected = NavTaskState.RUNNING
+            else:
+                assert nav.cancel_task(key)
+                expected = NavTaskState.IDLE
+        finally:
+            release.set()
+        result = pending.result(timeout=2)
+
+    if control == "new":
+        assert query("b") == expected
+        assert result == (TTSStatus.ERROR if late_failure else TTSStatus.PLAYING)
+        assert audio.health_check()
+    else:
+        assert result == expected
+        assert query(key) == expected
+    assert len(transport.calls) == 3
+
+
+def test_active_fatal_alert_reaches_orchestrator_and_requests_software_stop():
+    """保留 H1 与已触发急停的区别，巡检时仍须下发一次软件急停。"""
+    calls = []
+
+    def handler(method, url, payload):
+        if url.endswith("/GetAlertList"):
+            alert = {
+                "alert_code": "A1000123",
+                "state": "AlertState_ACTIVE",
+                "level": AlertLevel.H1_FATAL.value,
+            }
+            return RpcResponse(ok=True, status_code=200, data={"data": {"alerts": [alert]}})
+        calls.append(payload["cmd"]["software_emergency_stop"])
+        return RpcResponse(ok=True, status_code=200, data={"state": "CommonState_SUCCESS"})
+
+    safety = A3USafetyAdapter(rpc_client=AimDKRpcClient(transport=_StubTransport(handler)))
+    config = REPO_ROOT / "configs" / "scene_template.yaml"
+    ports = build_adapters_from_site_config(load_site_config(config)).as_orchestrator_kwargs()
+    ports["safety_port"] = safety
+    orch = build_orchestrator_from_files(
+        config, REPO_ROOT / "configs" / "approved_actions.yaml",
+        audit_port=FakeAuditLogPort(), **ports,
+    )
+    safety.update_ros_emergency_state(EmergencyState())
+    assert orch.poll_safety_monitors(10000)
+    assert orch.scene == SceneMode.ESTOP
+    assert not safety.release_software_estop()
+    assert not orch.confirm_recovery("mock", "告警仍在", 10100)
+    assert calls == [True]
+
+
+def test_release_rejected_when_hds_unavailable_before_request():
+    """无可信 HDS 回执时不能仅凭 ROS 正常就放行软件解除请求。"""
+    transport = _StubTransport(lambda *_: RpcResponse(ok=False, status_code=0, error="timeout"))
+    safety = A3USafetyAdapter(rpc_client=AimDKRpcClient(transport=transport))
+    safety.update_ros_emergency_state(EmergencyState())
+    assert not safety.release_software_estop()
+    assert [url.rsplit("/", 1)[-1] for _, url, _ in transport.calls] == ["GetAlertList"]
+
+
+@pytest.mark.parametrize("site", [SITE_1F_RAMP, SITE_8F_HALL], ids=["1f", "8f"])
+@pytest.mark.parametrize("startup", [True, False], ids=["self_check", "recovery"])
+def test_normal_ros_cannot_mask_offline_hds(site, startup):
+    """正常 ROS 不能替代首次 HDS 核验，也不能让恢复操作沿用过期的在线快照。"""
+    clock = _FakeClock()
+    online = not startup
+    polls = []
+
+    def handler(method, url, payload):
+        if not url.endswith("/GetAlertList"):
+            return RpcResponse(ok=False, status_code=404)
+        polls.append(clock())
+        if not online:
+            return RpcResponse(ok=False, status_code=0, error="timeout")
+        return RpcResponse(ok=True, status_code=200, data={"data": {"alerts": []}})
+
+    safety = A3USafetyAdapter(
+        rpc_client=AimDKRpcClient(transport=_StubTransport(handler)), monotonic_fn=clock
+    )
+    orch, _ = build_scenario_orchestrator(site, port_overrides={"safety": safety})
+    if not startup:
+        assert safety.health_check()
+        orch.takeover_manual("op", "人工接管", 10000)
+        online = False
+        clock.advance(5)
+
+    safety.update_ros_emergency_state(EmergencyState())
+    if startup:
+        assert not orch.run_self_check(10000, "op").passed
+        assert orch.scene == SceneMode.FAULT
+    else:
+        assert not orch.confirm_recovery("op", "核验离线", 15000)
+        assert orch.control_owner.name == "HUMAN"
+
+    assert safety.hds_available is False
+    assert safety.get_emergency_state().reason == "Reason_SAFETY_MONITOR_UNAVAILABLE"
+    assert not safety.health_check()
+    assert polls == ([100] if startup else [100, 105])
+    online = True
+    clock.advance(5)
+    safety.update_ros_emergency_state(EmergencyState())
+    assert not safety.get_emergency_state().is_triggered
+    assert polls[-1] == clock()
+
+
+def test_hds_refresh_in_flight_cannot_reuse_old_success():
+    """HDS 仍在刷新时不得复用旧成功，等待期间到达的 ROS 急停也不能丢失。"""
+    clock = _FakeClock()
+    started = threading.Event()
+    finish = threading.Event()
+
+    def handler(method, url, payload):
+        if clock() > 100:
+            started.set()
+            if not finish.wait(3):
+                return RpcResponse(ok=False, status_code=0, error="timeout")
+        return RpcResponse(ok=True, status_code=200, data={"data": {"alerts": []}})
+
+    transport = _StubTransport(handler)
+    safety = A3USafetyAdapter(rpc_client=AimDKRpcClient(transport=transport), monotonic_fn=clock)
+    assert safety.health_check()
+    clock.advance(5)
+    safety.update_ros_emergency_state(EmergencyState())
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(safety.get_emergency_state)
+        try:
+            assert started.wait(2)
+            assert safety.get_emergency_state().reason == "Reason_SAFETY_MONITOR_UNAVAILABLE"
+            assert not safety.health_check()
+            safety.update_ros_emergency_state(EmergencyState(wired_emergency_stop=True))
+        finally:
+            finish.set()
+        assert pending.result(timeout=2).wired_emergency_stop
+    assert len(transport.calls) == 2
+
+
+@pytest.mark.parametrize("elapsed,accepted", [(5.0, True), (5.1, False)])
+def test_ros_software_stop_edge_respects_ttl_during_release(elapsed, accepted):
+    """同一急停持续上报不打断解除，前一帧已过期时则按新急停处理。"""
+    clock = _FakeClock()
+    stopped = EmergencyState(software_emergency_stop=True)
+
+    def handler(method, url, payload):
+        if url.endswith("/GetAlertList"):
+            return RpcResponse(ok=True, status_code=200, data={"data": {"alerts": []}})
+        clock.advance(elapsed)
+        safety.update_ros_emergency_state(stopped)
+        return RpcResponse(ok=True, status_code=200, data={"state": "CommonState_SUCCESS"})
+
+    safety = A3USafetyAdapter(
+        rpc_client=AimDKRpcClient(transport=_StubTransport(handler)), monotonic_fn=clock
+    )
+    safety.update_ros_emergency_state(stopped)
+    assert safety.release_software_estop() is accepted
+    assert safety.get_emergency_state().software_emergency_stop
+
+
+@pytest.mark.parametrize("raw", [None, False, 1, [], "TTSStatusType_Playing", {"tts_status": "x"}])
+def test_audio_status_and_health_share_response_validation(raw):
+    """状态查询和健康探测对同一响应的判断一致，冷却期不重发。"""
+    clock = _FakeClock()
+    response = RpcResponse(ok=True, status_code=200, data={"tts_status": raw})
+    transport = _StubTransport(lambda *_: response)
+    audio = A3UAudioAdapter(rpc_client=AimDKRpcClient(transport=transport), monotonic_fn=clock)
+    audio.get_audio_status("probe")
+    expected = isinstance(raw, (dict, str))
+    assert audio.health_check() is expected
+    assert len(transport.calls) == 1
+    clock.advance(1.25)
+    assert audio.health_check() is expected
+    assert len(transport.calls) == 2
+
+
+def test_encode_task_id_limits_decimal_conversion():
+    """最长 uint64 可正常转换，超长数字串不能触发大整数转换。"""
+    assert A3UNavAdapter._encode_task_id(str(2**64 - 1)) == 2**64 - 1
+    for value in ("9" * 21, "9" * 5000):
+        assert A3UNavAdapter._encode_task_id(value) == value

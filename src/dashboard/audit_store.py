@@ -122,7 +122,12 @@ class SQLiteAuditLogStore:
 
     @contextmanager
     def capture_queue_receipts(self) -> Iterator[list[AuditLogEntry]]:
-        """捕获本次同步请求内已持久化的叫号审计，避免按时间戳猜测回执。"""
+        """捕获本次同步请求内已持久化的叫号审计，嵌套调用共享回执。"""
+        current = self._queue_receipts.get()
+        if current is not None:
+            yield current
+            return
+
         receipts: list[AuditLogEntry] = []
         token = self._queue_receipts.set(receipts)
         try:

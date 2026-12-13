@@ -25,7 +25,7 @@
    - [ ] 使用交警队提供的锥桶围设安全隔离区，**绝不向开放道路真实车流发出指挥指令**。
 3. **机载算力与 AimDK V3.3 红线**：
    - [ ] **严禁登录 MDU (`10.42.10.12`) 部署任何二开程序**；严禁在任何机载工控机执行 `apt install/remove`。
-   - [ ] 确认配置已通过 `python -m orchestrator.cli validate-config` 校验（状态轮询 ≥ 5s，音频查询 ≥ 1.25s）。
+   - [ ] 确认配置已通过 `PYTHONPATH=src python -m orchestrator.cli validate-config` 校验（AimDK 三项轮询代码硬下限：状态/告警 `≥ 5.0s`、音频查询 `≥ 1.1s`、导航查询 `≥ 1.1s`；本队两套点位默认值：`5.0s / 1.25s / 1.25s`）。
 
 ---
 
@@ -46,4 +46,4 @@
   - 一层门洞坡道模拟路口点位：`configs/sites/jiangan_1f_ramp_junction_sim.yaml`（强制开启坡道提示与 180° 模拟路口 ROI）
 - **30 分钟跨点位迁移计时记录表**：`docs/acceptance/site_migration_30min_log.md`
 - **无剪辑演示视频人工操作标注规范**：`docs/acceptance/unclipped_video_annotation_sop.md`
-- **自动化验收与 8 小时压测入口**：`tests/scenarios/` 与 `tests/soak/soak_runner.py`
+- **自动化验收与 8 小时压测入口**：`PYTHONPATH=src python -m pytest tests/scenarios/ -v` 与 `PYTHONPATH=src python -m tests.soak.soak_runner`

@@ -43,7 +43,7 @@ from tests.fakes.in_memory_ports import (
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
-def _make_orch():
+def _make_orch(queue_port=None):
     cfg = load_site_config(REPO_ROOT / "configs" / "scene_template.yaml")
     actions = load_approved_actions(REPO_ROOT / "configs" / "approved_actions.yaml")
     ports = {
@@ -64,6 +64,7 @@ def _make_orch():
         safety_port=ports["safety"],
         signal_port=ports["signal"],
         audit_port=ports["audit"],
+        queue_port=queue_port,
         perception_port=ports["perception"],
     )
     return orch, ports
@@ -495,7 +496,7 @@ def test_a04_publicity_rejections_never_report_success(site_yaml: Path):
     ports["motion"].play_motion = lambda motion_id, duration_ms, auto_reset=True: False
     dec1 = orch.handle_traffic_publicity_step(now_ms=10_100)
     assert dec1.executed is False and ports["audit"].order[-1].result == "PARTIAL"
-    assert orch.executor.active_trace_id is None
+    assert orch.metrics.successful_executions == 0
 
     # 2. 语音拒绝
     ports["motion"].play_motion = orig_play_motion
@@ -820,3 +821,426 @@ def test_poll_audio_status_isolates_new_trace_from_previous_cache():
     assert executor.active_trace_id == tid2
     # 超过 1.25s 限流窗后正常读到底层 PLAYING
     assert executor.poll_audio_status(now_ms=11_300.0) == TTSStatus.PLAYING
+
+
+def test_p0_1_stop_in_flight_and_unconfirmed_stop_block_recovery_and_new_tasks():
+    """P0 #1：停止仍在途或停机/导航取消未确认时，严禁恢复或下发新自动任务；重新确认停机后才可恢复。"""
+    orch, ports = _make_orch()
+    ok, tid = orch.dispatch_patrol_waypoint(map_id=1, target_id=4, operator_id="op_ryy", now_ms=10_000)
+    assert ok and tid
+
+    # 1. 停止仍在途（stop_hal_audio 阻塞）：并发恢复与新任务均必须被拒绝
+    stop_entered = threading.Event()
+    stop_release = threading.Event()
+    orig_hal_stop = ports["audio"].stop_hal_audio
+
+    def _slow_hal_stop() -> bool:
+        stop_entered.set()
+        stop_release.wait(timeout=2.0)
+        return orig_hal_stop()
+
+    ports["audio"].stop_hal_audio = _slow_hal_stop
+    t_stop = threading.Thread(
+        target=lambda: orch.stop_current_execution(operator_id="op_ryy", now_ms=10_100)
+    )
+    t_stop.start()
+    assert stop_entered.wait(timeout=1.0)
+    assert orch.get_runtime_snapshot()["stop_in_flight"] == 1
+    assert orch.confirm_recovery(operator_id="op_ryy", note="停机在途尝试恢复", now_ms=10_150) is False
+    with pytest.raises(RuntimeError, match="停机指令仍在执行中"):
+        orch.handle_traffic_publicity_step(now_ms=10_160)
+    stop_release.set()
+    t_stop.join(timeout=2.0)
+    assert orch.get_runtime_snapshot()["stop_in_flight"] == 0
+
+    # 2. 普通停止遇导航取消失败：不得停在 PAUSED 放行新任务，必须锁 FAULT 并拒恢复；再次停机全部确认后方可恢复
+    ports["audio"].stop_hal_audio = orig_hal_stop
+    ok2, tid2 = orch.dispatch_patrol_waypoint(map_id=1, target_id=5, operator_id="op_ryy", now_ms=10_200)
+    assert ok2 and tid2
+    orig_cancel = ports["nav"].cancel_task
+    ports["nav"].cancel_task = lambda _tid: False
+    orch.stop_current_execution(operator_id="op_ryy", now_ms=10_300)
+    assert orch.scene == SceneMode.FAULT
+    assert orch.active_nav_task_ids == [tid2]
+    assert orch.get_runtime_snapshot()["stop_unconfirmed_reason"] != ""
+    assert orch.confirm_recovery(operator_id="op_ryy", note="导航未取消尝试恢复", now_ms=10_350) is False
+    with pytest.raises(RuntimeError):
+        orch.handle_traffic_publicity_step(now_ms=10_360)
+
+    # 恢复取消通道并重新执行停机全部确认后，允许人工恢复
+    ports["nav"].cancel_task = orig_cancel
+    orch.stop_current_execution(operator_id="op_ryy", now_ms=10_400)
+    assert orch.active_nav_task_ids == []
+    assert orch.get_runtime_snapshot()["stop_unconfirmed_reason"] == ""
+    assert orch.confirm_recovery(operator_id="op_ryy", note="停机确认后恢复", now_ms=10_450) is True
+    assert orch.scene == SceneMode.IDLE
+
+
+def test_p0_2_nav_receipt_late_cancel_failure_retains_id_and_blocks_recovery():
+    """P0 #2：导航在途期间并发停机且迟到回执取消失败时，保留任务 ID、标记停止未确认并阻断恢复。"""
+    orch, ports = _make_orch()
+    nav_started = threading.Event()
+    nav_release = threading.Event()
+    orig_nav = ports["nav"].navigate_to_goal
+    orig_cancel = ports["nav"].cancel_task
+
+    def _slow_nav(map_id: int, target_id: int, task_id: int = 0):
+        nav_started.set()
+        nav_release.wait(timeout=2.0)
+        return orig_nav(map_id=map_id, target_id=target_id, task_id=task_id)
+
+    ports["nav"].navigate_to_goal = _slow_nav
+    ports["nav"].cancel_task = lambda _tid: False  # 迟到回执取消失败
+    errs: list[Exception] = []
+
+    def _worker():
+        try:
+            orch.dispatch_patrol_waypoint(map_id=1, target_id=6, operator_id="op_ryy", now_ms=20_000)
+        except Exception as exc:
+            errs.append(exc)
+
+    t = threading.Thread(target=_worker)
+    t.start()
+    assert nav_started.wait(timeout=1.0)
+    orch.takeover_manual(operator_id="op_ryy", reason="导航在途人工接管", now_ms=20_100)
+    nav_release.set()
+    t.join(timeout=2.0)
+
+    assert len(errs) == 1 and isinstance(errs[0], RuntimeError)
+    assert len(orch.active_nav_task_ids) == 1  # 未确认取消的迟到任务被完整保留追踪
+    assert orch.confirm_recovery(operator_id="op_ryy", note="存在未取消迟到导航尝试恢复", now_ms=20_200) is False
+
+    # 恢复取消通道并重新停机清空后允许恢复
+    ports["nav"].cancel_task = orig_cancel
+    orch.stop_current_execution(operator_id="op_ryy", now_ms=20_300)
+    assert orch.active_nav_task_ids == []
+    assert orch.confirm_recovery(operator_id="op_ryy", note="清空迟到导航后恢复", now_ms=20_400) is True
+
+
+def test_p0_3_unhealthy_safety_monitor_with_empty_alerts_fails_closed():
+    """P0 #3（编排层双保险）：ROS 正常且告警列表为空，但 safety.health_check() 为 False 时自检与恢复必须拒绝。"""
+    orch, ports = _make_orch()
+    ports["safety"].emergency = EmergencyState()
+    ports["safety"].alerts = []
+    hds_online = [False]
+    ports["safety"].health_check = lambda: hds_online[0]
+
+    rep = orch.run_self_check(now_ms=30_000, operator_id="op_ryy")
+    assert rep.passed is False
+    assert rep.checks["estop_clear"] is False
+    assert rep.checks["safety_alerts_clear"] is False
+    assert orch.scene == SceneMode.FAULT
+    assert orch.confirm_recovery(operator_id="op_ryy", note="HDS 离线尝试恢复", now_ms=30_100) is False
+    assert orch.scene == SceneMode.FAULT
+
+    hds_online[0] = True
+    assert orch.confirm_recovery(operator_id="op_ryy", note="HDS 恢复在线后确认", now_ms=30_200) is True
+    assert orch.scene == SceneMode.IDLE
+
+
+def test_h02_queue_call_takeover_after_audio_accepted_settles_unconfirmed_and_resolvable():
+    """H02 编排边界：音频端已受理播报（ok=True）但写回执前发生人工接管时，结算为 UNCONFIRMED 且可人工结案去重。"""
+    from hall_service.queue_service import DualSourceQueueService
+
+    queue = DualSourceQueueService(allowed_windows={"1", "2"}, dedup_window_ms=300_000, clock=lambda: 40_000)
+    queue.submit_manual_call(ticket_no="A109", window_id="1", operator_id="op_ryy", timestamp_ms=40_000)
+
+    orch, ports = _make_orch(queue_port=queue)
+    orig_tts = ports["audio"].play_tts
+
+    def _tts_then_takeover(text: str, trace_id: str):
+        # 模拟语音端已受理播报，但编排写回执前执勤人员立即接管控制权
+        res = orig_tts(text, trace_id)
+        orch.takeover_manual(operator_id="op_ryy", reason="播报已受理后突发接管", now_ms=40_050)
+        return res
+
+    ports["audio"].play_tts = _tts_then_takeover
+    with queue.track_attempt(require_receipt=True) as attempt:
+        with pytest.raises(RuntimeError, match="人工接管"):
+            orch.handle_queue_call(now_ms=40_000)
+        assert attempt.settled_retry_reason == "UNCONFIRMED"
+
+    retries = queue.pending_retries()
+    assert len(retries) == 1
+    assert retries[0][0].ticket_no == "A109"
+    assert retries[0][1] == "UNCONFIRMED"
+
+    resolved_tickets: list[str] = []
+    resolved = queue.resolve_retry("A109", lambda rec: resolved_tickets.append(rec.ticket_no))
+    assert resolved is not None and resolved.ticket_no == "A109"
+    assert resolved_tickets == ["A109"]
+    assert queue.pending_retries() == []
+    # 已人工结案后纳入去重，不再重复录单
+    with pytest.raises(Exception):
+        queue.submit_manual_call(ticket_no="A109", window_id="1", operator_id="op_ryy", timestamp_ms=40_100)
+
+
+def test_h02_queue_call_takeover_after_audio_rejected_stays_interrupted():
+    """H02 对照：音频未受理（ok=False）后发生接管，应结算为 INTERRUPTED（不可走未确认人工结案）。"""
+    from hall_service.queue_service import DualSourceQueueService
+
+    queue = DualSourceQueueService(allowed_windows={"1", "2"}, dedup_window_ms=300_000, clock=lambda: 41_000)
+    queue.submit_manual_call(ticket_no="A110", window_id="1", operator_id="op_ryy", timestamp_ms=41_000)
+
+    orch, ports = _make_orch(queue_port=queue)
+
+    def _reject_tts_then_takeover(text: str, trace_id: str):
+        orch.takeover_manual(operator_id="op_ryy", reason="音频未受理后接管", now_ms=41_050)
+        return False, trace_id
+
+    ports["audio"].play_tts = _reject_tts_then_takeover
+    with queue.track_attempt(require_receipt=True) as attempt:
+        with pytest.raises(RuntimeError, match="人工接管"):
+            orch.handle_queue_call(now_ms=41_000)
+        assert attempt.settled_retry_reason == "INTERRUPTED"
+
+    retries = queue.pending_retries()
+    assert len(retries) == 1 and retries[0][1] == "INTERRUPTED"
+
+
+def test_s02_early_stop_deducts_unused_worken_and_tracks_unknown_duration():
+    """S02：动作受理后提前停止仅累计实际执行时长；时钟倒退或停机未确认时未知区间转入 unknown_duration_ms 单列。"""
+    # 1. 计划 6000ms，受理后 120ms 手动停止 -> 实际累计 120ms，unknown_duration_ms == 0
+    orch, ports = _make_orch()
+    ports["signal"].lamp = SignalLampState(phase=LampPhase.RED, timestamp_ms=50_000)
+    d1 = orch.handle_traffic_publicity_step(now_ms=50_000)
+    assert d1.executed is True
+    assert orch.get_runtime_snapshot()["metrics"]["worken_active_ms"] == 6_000
+
+    orch.stop_current_execution(operator_id="op_ryy", now_ms=50_120, reason="提前停止")
+    m1 = orch.get_runtime_snapshot()["metrics"]
+    assert m1["worken_active_ms"] == 120
+    assert m1["unknown_duration_ms"] == 0
+
+    # 2. 计划 6000ms，受理后立即急停（0ms）-> 扣回完整 6000ms，累计保持 120ms
+    assert orch.confirm_recovery(operator_id="op_ryy", note="恢复", now_ms=50_200) is True
+    ports["signal"].lamp = SignalLampState(phase=LampPhase.RED, timestamp_ms=51_000)
+    assert orch.handle_traffic_publicity_step(now_ms=51_000).executed is True
+    orch.trigger_estop(reason="受理即急停", now_ms=51_000, operator_id="op_ryy")
+    m2 = orch.get_runtime_snapshot()["metrics"]
+    assert m2["worken_active_ms"] == 120
+    assert m2["unknown_duration_ms"] == 0
+
+    # 3. 时钟倒退（now_ms < start_ms）导致实际区间不可确认 -> 扣回计划时长并单列 unknown_duration_ms
+    ports["safety"].emergency = EmergencyState()
+    assert orch.confirm_recovery(operator_id="op_ryy", note="解除急停", now_ms=52_000) is True
+    ports["signal"].lamp = SignalLampState(phase=LampPhase.RED, timestamp_ms=53_000)
+    assert orch.handle_traffic_publicity_step(now_ms=53_000).executed is True
+    orch.takeover_manual(operator_id="op_ryy", reason="时钟回退接管", now_ms=52_500)
+    m3 = orch.get_runtime_snapshot()["metrics"]
+    assert m3["worken_active_ms"] == 120
+    assert m3["unknown_duration_ms"] == 6_000
+
+    # 4. 停机回执失败（无法确认底层是否停下）-> 扣回计划时长并单列 unknown_duration_ms
+    assert orch.confirm_recovery(operator_id="op_ryy", note="接管恢复", now_ms=54_000) is True
+    ports["signal"].lamp = SignalLampState(phase=LampPhase.RED, timestamp_ms=55_000)
+    assert orch.handle_traffic_publicity_step(now_ms=55_000).executed is True
+    orig_stop_tts = ports["audio"].stop_tts
+    ports["audio"].stop_tts = lambda _tid=None: False
+    orch.stop_current_execution(operator_id="op_ryy", now_ms=55_200, reason="停机通道故障")
+    ports["audio"].stop_tts = orig_stop_tts
+    m4 = orch.get_runtime_snapshot()["metrics"]
+    assert m4["worken_active_ms"] == 120
+    assert m4["unknown_duration_ms"] == 12_000
+
+
+def test_s02_delayed_motion_start_excludes_wait_time_across_clock_modes():
+    """S02 边界 1：动作端延迟 750ms 才受理并启动、启动后 120ms 确认停止，仅计 120ms（不把等待时间计为执行时长）。"""
+    from orchestrator.sync_executor import SyncActionAudioExecutor
+
+    # 1. 同一虚拟时基（executor monotonic_ms_fn）：动作端调用后推进 750ms 受理，再过 120ms 停止 -> 精确 120ms
+    sim_clock = [10_000]
+    orch, ports = _make_orch()
+    orch.executor = SyncActionAudioExecutor(
+        motion_port=ports["motion"],
+        audio_port=ports["audio"],
+        polling_guard=orch.config.polling_guard,
+        prefer_offline_audio=orch.config.prefer_offline_audio,
+        monotonic_ms_fn=lambda: float(sim_clock[0]),
+    )
+    orig_play = ports["motion"].play_motion
+
+    def _delayed_play(motion_id: str, duration_ms: int, auto_reset: bool = True) -> bool:
+        sim_clock[0] += 750
+        return orig_play(motion_id, duration_ms, auto_reset)
+
+    ports["motion"].play_motion = _delayed_play
+    ports["signal"].lamp = SignalLampState(phase=LampPhase.RED, timestamp_ms=sim_clock[0])
+    assert orch.handle_traffic_publicity_step(now_ms=sim_clock[0]).executed is True
+    assert sim_clock[0] == 10_750
+
+    sim_clock[0] += 120  # 10_870
+    orch.stop_current_execution(operator_id="op_ryy", now_ms=sim_clock[0], reason="启动后120ms停机")
+    m1 = orch.get_runtime_snapshot()["metrics"]
+    assert m1["worken_active_ms"] == 120
+    assert m1["unknown_duration_ms"] == 0
+
+    # 2. 注入同源 clock_ms_fn：即使音频/动作端共同耗时 750ms，受理后采样确认启动时点 -> 精确 120ms
+    sim_clock2 = [20_000]
+    orch2, ports2 = _make_orch()
+    orch2._clock_ms_fn = lambda: sim_clock2[0]
+    orig_media = ports2["audio"].play_media_file
+
+    def _delayed_media(file_name: str, trace_id: str, domain: str = "wuhan_traffic"):
+        sim_clock2[0] += 750
+        return orig_media(file_name, trace_id, domain)
+
+    ports2["audio"].play_media_file = _delayed_media
+    ports2["signal"].lamp = SignalLampState(phase=LampPhase.RED, timestamp_ms=sim_clock2[0])
+    assert orch2.handle_traffic_publicity_step(now_ms=sim_clock2[0]).executed is True
+    sim_clock2[0] += 120
+    orch2.stop_current_execution(operator_id="op_ryy", now_ms=sim_clock2[0], reason="音频延迟后120ms停机")
+    m2 = orch2.get_runtime_snapshot()["metrics"]
+    assert m2["worken_active_ms"] == 120
+    assert m2["unknown_duration_ms"] == 0
+
+    # 3. 受理期间时钟倒退（无法确认启动时点）-> 不把等待时间计入 worken_active_ms，直接单列 unknown_duration_ms
+    sim_clock3 = [30_000]
+    orch3, ports3 = _make_orch()
+    orch3._clock_ms_fn = lambda: sim_clock3[0]
+    orig_play3 = ports3["motion"].play_motion
+
+    def _backwards_play(motion_id: str, duration_ms: int, auto_reset: bool = True) -> bool:
+        sim_clock3[0] -= 200
+        return orig_play3(motion_id, duration_ms, auto_reset)
+
+    ports3["motion"].play_motion = _backwards_play
+    ports3["signal"].lamp = SignalLampState(phase=LampPhase.RED, timestamp_ms=30_000)
+    assert orch3.handle_traffic_publicity_step(now_ms=30_000).executed is True
+    m3 = orch3.get_runtime_snapshot()["metrics"]
+    assert m3["worken_active_ms"] == 0
+    assert m3["unknown_duration_ms"] == 6_000
+
+
+def test_s02_consecutive_direct_calls_settle_previous_worken_before_replace_or_partial():
+    """S02 边界 2：编排直调连续受理（0ms/100ms 受理 + 200ms 停机）与第二次拒绝时，首笔计划时长均须正确扣回。"""
+    # 1. 0ms、100ms 连续直调均受理，200ms 确认停机 -> 总计 200ms（非 6100ms），unknown_duration_ms == 0
+    orch, ports = _make_orch()
+    ports["signal"].lamp = SignalLampState(phase=LampPhase.RED, timestamp_ms=0)
+    assert orch.handle_traffic_publicity_step(now_ms=0).executed is True
+    assert orch.get_runtime_snapshot()["metrics"]["worken_active_ms"] == 6_000
+
+    ports["signal"].lamp = SignalLampState(phase=LampPhase.RED, timestamp_ms=100)
+    assert orch.handle_traffic_publicity_step(now_ms=100).executed is True
+    orch.stop_current_execution(operator_id="op_ryy", now_ms=200, reason="二次直调后200ms停机")
+    m1 = orch.get_runtime_snapshot()["metrics"]
+    assert m1["worken_active_ms"] == 200
+    assert m1["unknown_duration_ms"] == 0
+
+    # 2. 0ms 受理，100ms 第二次音频拒绝（PARTIAL：动作覆盖旧通道）+ 200ms 停机 -> 首笔结算为 100ms（非 6000ms）
+    orch2, ports2 = _make_orch()
+    ports2["signal"].lamp = SignalLampState(phase=LampPhase.RED, timestamp_ms=0)
+    assert orch2.handle_traffic_publicity_step(now_ms=0).executed is True
+
+    ports2["audio"].play_media_file = lambda _f, tid, _d="wuhan_traffic": (False, tid)
+    ports2["signal"].lamp = SignalLampState(phase=LampPhase.RED, timestamp_ms=100)
+    d_partial = orch2.handle_traffic_publicity_step(now_ms=100)
+    assert d_partial.executed is False
+    orch2.stop_current_execution(operator_id="op_ryy", now_ms=200, reason="部分失败后停机")
+    m2 = orch2.get_runtime_snapshot()["metrics"]
+    assert m2["worken_active_ms"] == 100
+    assert m2["unknown_duration_ms"] == 0
+
+    # 3. 0ms 受理，100ms 第二次动作与语音均拒绝（REJECTED：未覆盖旧通道）+ 200ms 停机 -> 保留追踪并结算为 200ms
+    orch3, ports3 = _make_orch()
+    ports3["signal"].lamp = SignalLampState(phase=LampPhase.RED, timestamp_ms=0)
+    assert orch3.handle_traffic_publicity_step(now_ms=0).executed is True
+
+    ports3["motion"].play_motion = lambda *_a, **_kw: False
+    ports3["audio"].play_media_file = lambda _f, tid, _d="wuhan_traffic": (False, tid)
+    ports3["signal"].lamp = SignalLampState(phase=LampPhase.RED, timestamp_ms=100)
+    d_rej = orch3.handle_traffic_publicity_step(now_ms=100)
+    assert d_rej.executed is False
+    orch3.stop_current_execution(operator_id="op_ryy", now_ms=200, reason="双拒后停机")
+    m3 = orch3.get_runtime_snapshot()["metrics"]
+    assert m3["worken_active_ms"] == 200
+    assert m3["unknown_duration_ms"] == 0
+
+
+def test_s02_delayed_takeover_settles_previous_task_at_actual_handover_time():
+    """S02 组合时序：旧任务 0ms 启动，100ms 发新请求延迟至 850ms 接替，970ms 停止 -> 850+120=970ms；边界不确定则入未知时长。"""
+    from orchestrator.sync_executor import SyncActionAudioExecutor
+
+    # 1. 同源时基（executor monotonic_ms_fn）：0ms 启动，100ms 请求、850ms 受理接替，970ms 停止 -> 970ms
+    sim_clock = [0]
+    orch, ports = _make_orch()
+    orch.executor = SyncActionAudioExecutor(
+        motion_port=ports["motion"],
+        audio_port=ports["audio"],
+        polling_guard=orch.config.polling_guard,
+        prefer_offline_audio=orch.config.prefer_offline_audio,
+        monotonic_ms_fn=lambda: float(sim_clock[0]),
+    )
+    orig_play = ports["motion"].play_motion
+    delay_next = [0]
+
+    def _maybe_delayed_play(motion_id: str, duration_ms: int, auto_reset: bool = True) -> bool:
+        if delay_next[0]:
+            sim_clock[0] += delay_next[0]
+        return orig_play(motion_id, duration_ms, auto_reset)
+
+    ports["motion"].play_motion = _maybe_delayed_play
+    ports["signal"].lamp = SignalLampState(phase=LampPhase.RED, timestamp_ms=0)
+    assert orch.handle_traffic_publicity_step(now_ms=sim_clock[0]).executed is True
+
+    sim_clock[0] = 100
+    delay_next[0] = 750  # 100ms 请求，850ms 实际受理接替
+    ports["signal"].lamp = SignalLampState(phase=LampPhase.RED, timestamp_ms=100)
+    assert orch.handle_traffic_publicity_step(now_ms=sim_clock[0]).executed is True
+    assert sim_clock[0] == 850
+
+    sim_clock[0] = 970  # 接替后 120ms 停止
+    orch.stop_current_execution(operator_id="op_ryy", now_ms=sim_clock[0], reason="延迟接替后120ms停机")
+    m1 = orch.get_runtime_snapshot()["metrics"]
+    assert m1["worken_active_ms"] == 970
+    assert m1["unknown_duration_ms"] == 0
+
+    # 2. 延迟接替但二次音频被拒（PARTIAL）：旧任务持续到 850ms 才被动作覆盖 -> 旧任务结算 850ms
+    sim_clock2 = [0]
+    orch2, ports2 = _make_orch()
+    orch2._clock_ms_fn = lambda: sim_clock2[0]
+    orig_play2 = ports2["motion"].play_motion
+    delay_next2 = [0]
+
+    def _maybe_delayed_play2(motion_id: str, duration_ms: int, auto_reset: bool = True) -> bool:
+        if delay_next2[0]:
+            sim_clock2[0] += delay_next2[0]
+        return orig_play2(motion_id, duration_ms, auto_reset)
+
+    ports2["motion"].play_motion = _maybe_delayed_play2
+    ports2["signal"].lamp = SignalLampState(phase=LampPhase.RED, timestamp_ms=0)
+    assert orch2.handle_traffic_publicity_step(now_ms=0).executed is True
+
+    sim_clock2[0] = 100
+    delay_next2[0] = 750
+    ports2["audio"].play_media_file = lambda _f, tid, _d="wuhan_traffic": (False, tid)
+    ports2["signal"].lamp = SignalLampState(phase=LampPhase.RED, timestamp_ms=100)
+    assert orch2.handle_traffic_publicity_step(now_ms=100).executed is False
+    orch2.stop_current_execution(operator_id="op_ryy", now_ms=970, reason="延迟部分失败后停机")
+    m2 = orch2.get_runtime_snapshot()["metrics"]
+    assert m2["worken_active_ms"] == 850
+    assert m2["unknown_duration_ms"] == 0
+
+    # 3. 接替期间时钟倒退（接替边界不确定）-> 旧任务与新任务均不计入已知时长，全部单列 unknown_duration_ms
+    sim_clock3 = [0]
+    orch3, ports3 = _make_orch()
+    orch3._clock_ms_fn = lambda: sim_clock3[0]
+    orig_play3 = ports3["motion"].play_motion
+    backwards_next = [False]
+
+    def _maybe_backwards_play3(motion_id: str, duration_ms: int, auto_reset: bool = True) -> bool:
+        if backwards_next[0]:
+            sim_clock3[0] -= 50
+        return orig_play3(motion_id, duration_ms, auto_reset)
+
+    ports3["motion"].play_motion = _maybe_backwards_play3
+    ports3["signal"].lamp = SignalLampState(phase=LampPhase.RED, timestamp_ms=0)
+    assert orch3.handle_traffic_publicity_step(now_ms=0).executed is True
+
+    sim_clock3[0] = 100
+    backwards_next[0] = True
+    ports3["signal"].lamp = SignalLampState(phase=LampPhase.RED, timestamp_ms=100)
+    assert orch3.handle_traffic_publicity_step(now_ms=100).executed is True
+    m3 = orch3.get_runtime_snapshot()["metrics"]
+    assert m3["worken_active_ms"] == 0
+    assert m3["unknown_duration_ms"] == 12_000

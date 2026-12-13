@@ -64,6 +64,7 @@ _PUNCT = re.compile(r"[\s\u3000-\u303f\uff00-\uff0f\uff1a-\uff20\uff3b-\uff40\uf
 
 # 检索字段权重：标题最具区分度，其次问法，标签只做弱提示。
 _FIELD_WEIGHTS = {"title": 3.0, "question": 2.0, "tags": 1.0}
+_COMBINED_AMBIGUITY_MARGIN = 0.03
 _DEFAULT_SEMANTIC_THRESHOLD = 0.70
 _DEFAULT_SEMANTIC_MARGIN = 0.06
 
@@ -382,15 +383,17 @@ class ApprovedKnowledgeBase:
 
         combined, semantic = self._scorer.score_all(query, self._docs)
         scored = sorted(
-            ((min(1.0, self._with_title_bonus(query, doc_id, score)), doc_id)
+            ((self._with_title_bonus(query, doc_id, score), doc_id)
              for doc_id, score in combined.items()),
             reverse=True,
         )
-        best_score, best_id = scored[0]
+        best_rank, best_id = scored[0]
+        best_score = min(1.0, best_rank)
+        runner_up = scored[1][0] if len(scored) > 1 else 0.0
+        ambiguous = runner_up > 0.0 and best_rank - runner_up <= _COMBINED_AMBIGUITY_MARGIN
         matched = [doc_id for score, doc_id in scored if score >= 0.30][: self._max_matched]
         caller_threshold = self._threshold_default if threshold is None else float(threshold)
         effective_threshold = max(0.0, min(1.0, caller_threshold))
-        runner_up = scored[1][0] if len(scored) > 1 else 0.0
 
         if best_score < effective_threshold or best_score <= 0.0:
             semantic_match = self._clear_semantic_match(semantic, effective_threshold)
@@ -398,28 +401,28 @@ class ApprovedKnowledgeBase:
                 best_score, best_id = semantic_match
                 matched = [best_id]
                 # 语义路径已按同一打分尺度比较第一和第二候选。
-                runner_up = 0.0
+                ambiguous = False
 
         confidence = round(best_score, 4)
-        doc = self._docs[best_id]
         if best_score < effective_threshold or best_score <= 0.0:
             return self._fallback(
                 "未在审核知识库中检索到足够匹配的口径",
                 confidence=confidence,
                 matched=matched,
             )
+        if ambiguous:
+            return self._fallback(
+                "问题同时指向多项业务，需工作人员确认具体事项",
+                confidence=confidence,
+                matched=matched,
+            )
+        doc = self._docs[best_id]
         if doc.requires_human_review:
             return self._fallback(
                 "该事项须由工作人员核验后办理",
                 confidence=confidence,
                 matched=matched,
                 checklist=doc.checklist,
-            )
-        if runner_up >= confidence - 0.03 and confidence < 0.85:
-            return self._fallback(
-                "问题同时指向多项业务，需工作人员确认具体事项",
-                confidence=confidence,
-                matched=matched,
             )
 
         return HallQueryResult(

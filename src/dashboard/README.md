@@ -97,13 +97,14 @@ app = create_app(
 | GET | `/` | 领导探班演示大屏（单页，无外链 CDN，离线可用） |
 | GET | `/api/health` | 编排器/日志库/知识库/叫号服务健康度 |
 | GET | `/api/site` | 站点信息与窗口列表（前端据此渲染窗口下拉） |
-| GET | `/api/snapshot` | 运行快照：场景、控制权、worken、待补传数 |
+| GET | `/api/snapshot` | 运行快照含场景、控制权、worken、待补传数与按 SQLite 确认状态统计的待复核数 |
 | GET | `/api/monitor/frame` | 授权的本地画面，未接入时返回 404 |
 | POST | `/api/monitor/timing` | 通过编排器获取离线配时建议，并在浏览器循环演示模拟相位 |
 | POST | `/api/hall/query` | WH-B1 问答（经状态机，含 TTS 播报） |
 | POST | `/api/queue/manual` / `/api/queue/next` | WH-B2 人工录入 / 叫下一号 |
 | GET | `/api/queue/status` | 双源状态及待工作人员核对的票据 |
 | POST | `/api/queue/retry/{ticket_no}` | 工作人员确认上一轮未完成播报后重试 |
+| POST | `/api/queue/resolve/{ticket_no}` | 工作人员确认未确认票已在现场播报后结案 |
 | GET | `/api/audit/recent` · POST `/api/audit/sync` | 日志查询与手动补传 |
 | POST | `/api/audit/review/{event_id}/ack` | 记录工作人员已查看；重复提交返回已确认 |
 | POST | `/api/estop` · `/api/recovery` | 急停与人工确认恢复（仅经编排器公开方法） |
@@ -119,6 +120,7 @@ app = create_app(
 - **叫号回执**：看板从同一次同步编排调用取得已落库的审计回执。`taken` 表示取得票据，
   `called` 与 `audio_accepted` 为真表示播报已受理。失败、中断或回执缺失的票进入当前运行进程的
   待重试列表，由工作人员先核对设备后重试。成功票在去重窗口内不会重复播报。
+  播报状态未确认的票可由工作人员在现场确认已播报后结案。结案先写审计，再移出票据并计入已叫去重，全程不触发播报。
   组装看板和编排器时须使用同一实例的 `DualSourceQueueService` 与 `SQLiteAuditLogStore`。
   进程重启前请核对待重试票据，避免丢失临时队列。
 

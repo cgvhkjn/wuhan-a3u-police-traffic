@@ -7,7 +7,12 @@ from .config_loader import (
     load_site_config,
 )
 from .metrics import WorkenMetricsSnapshot, WorkenMetricsTracker
-from .runtime import PortBindingStatus, build_orchestrator_from_files, verify_port_bindings
+from .runtime import (
+    OrchestratorSupervisor,
+    PortBindingStatus,
+    build_orchestrator_from_files,
+    verify_port_bindings,
+)
 from .state_machine import ArbitrationDecision, MissionOrchestrator
 from .sync_executor import SyncActionAudioExecutor, SyncExecutionReceipt
 
@@ -15,6 +20,7 @@ __all__ = [
     "ArbitrationDecision",
     "ComplianceViolationError",
     "MissionOrchestrator",
+    "OrchestratorSupervisor",
     "PortBindingStatus",
     "SyncActionAudioExecutor",
     "SyncExecutionReceipt",
