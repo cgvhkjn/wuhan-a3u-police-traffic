@@ -55,6 +55,7 @@ RetryReason = Literal["AUDIO_FAIL", "INTERRUPTED", "UNCONFIRMED"]
 class QueueAttempt:
     retry_ticket: str | None = None
     record: QueueCallRecord | None = None
+    require_receipt: bool = False
 
 
 def _default_clock() -> int:
@@ -173,7 +174,9 @@ class DualSourceQueueService:
     # ---- 扩展（看板/编排层共用） ------------------------------------------
 
     @contextmanager
-    def track_attempt(self, retry_ticket: str | None = None) -> Iterator[QueueAttempt]:
+    def track_attempt(
+        self, retry_ticket: str | None = None, *, require_receipt: bool = False
+    ) -> Iterator[QueueAttempt]:
         """跟踪本次同步叫号，嵌套调用共享认领，最外层退出后保留未确认票。"""
         current = self._attempt.get()
         if current is not None:
@@ -182,7 +185,7 @@ class DualSourceQueueService:
             yield current
             return
 
-        attempt = QueueAttempt(retry_ticket=retry_ticket)
+        attempt = QueueAttempt(retry_ticket=retry_ticket, require_receipt=require_receipt)
         token = self._attempt.set(attempt)
         try:
             yield attempt
@@ -214,18 +217,38 @@ class DualSourceQueueService:
             return self._claim(record, attempt)
 
     def finish_attempt(
-        self, attempt: QueueAttempt, *, retry_reason: RetryReason | None
+        self, attempt: QueueAttempt, *, retry_reason: RetryReason | None,
+        receipt_confirmed: bool = False,
     ) -> None:
         """按本次已落库回执结算一次，保留已认领票给上层读取。"""
         with self._lock:
             record = attempt.record
             if record is None or self._in_flight.get(record.ticket_no) is not attempt:
                 return
+            # 看板在同步调用返回后用同次 SQLite 回执核对播报结果。
+            if attempt.require_receipt and retry_reason in (None, "AUDIO_FAIL") and not receipt_confirmed:
+                return
             del self._in_flight[record.ticket_no]
             if retry_reason is None:
                 self._mark_called(record)
             else:
                 self._retry[record.ticket_no] = (record, retry_reason)
+
+    def resolve_retry(
+        self, ticket_no: str, persist_resolution: Callable[[QueueCallRecord], None]
+    ) -> QueueCallRecord | None:
+        """现场确认未确认票已播报。审计持久化后再结案并纳入去重。"""
+        with self._lock:
+            pending = self._retry.get(ticket_no)
+            if pending is None:
+                return None
+            record, reason = pending
+            if reason != "UNCONFIRMED":
+                raise QueueValidationError("只有播报状态未确认的票据支持人工结案")
+            persist_resolution(record)
+            self._mark_called(record)
+            del self._retry[ticket_no]
+            return record
 
     def pending_retries(self) -> list[tuple[QueueCallRecord, RetryReason]]:
         with self._lock:
