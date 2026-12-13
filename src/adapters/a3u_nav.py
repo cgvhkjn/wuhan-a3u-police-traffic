@@ -220,7 +220,8 @@ class A3UNavAdapter:
         cleaned = _as_clean_str(task_id)
         if not cleaned:
             return 0
-        if cleaned.isascii() and cleaned.isdigit():
+        # uint64 十进制最长 20 位，避免对超长输入执行大整数转换。
+        if len(cleaned) <= 20 and cleaned.isascii() and cleaned.isdigit():
             return int(cleaned)
         return cleaned
 

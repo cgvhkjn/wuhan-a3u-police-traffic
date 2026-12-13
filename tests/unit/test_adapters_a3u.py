@@ -55,6 +55,7 @@ from orchestrator import (
     verify_port_bindings,
 )
 from tests.fakes.in_memory_ports import FakeAuditLogPort
+from tests.scenarios.helpers import SITE_1F_RAMP, SITE_8F_HALL, build_scenario_orchestrator
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -810,7 +811,7 @@ def test_a3u_safety_rejects_malformed_ros_payload_and_preserves_estop_latch():
 def test_a3u_safety_stale_ros_state_falls_back_to_hds_and_fail_closed():
     """ROS 急停状态停更超过有效期后不得绕过失联保护，HDS 也断连时必须 fail-closed。"""
     clock = _FakeClock(100.0)
-    hds_online = False
+    hds_online = True
 
     def handler(method: str, url: str, payload: dict[str, Any] | None) -> RpcResponse:
         if url.endswith("/rpc/aimdk.protocol.HDSService/GetAlertList"):
@@ -827,7 +828,7 @@ def test_a3u_safety_stale_ros_state_falls_back_to_hds_and_fail_closed():
         ros_state_ttl_sec=5.0,
     )
 
-    # 1) 注入一次“未急停”的 ROS 状态：有效期内应判定正常
+    # 1) 正常 ROS 与在线 HDS 同时确认后才可放行
     safety.update_ros_emergency_payload(
         {
             "reason": "Reason_UNDEFINED",
@@ -839,6 +840,7 @@ def test_a3u_safety_stale_ros_state_falls_back_to_hds_and_fail_closed():
     assert safety.get_emergency_state().is_triggered is False
 
     # 2) ROS 停更 60 秒且 HDS 也断连：不得再用过期 ROS 缓存判安全，必须 fail-closed
+    hds_online = False
     clock.advance(60.0)
     em_lost = safety.get_emergency_state()
     assert em_lost.is_triggered is True
@@ -1568,7 +1570,8 @@ def test_first_unknown_critical_alert_reaches_polling_with_healthy_ros():
     transport = _StubTransport(lambda *_: RpcResponse(ok=True, status_code=200, data=data))
     safety = A3USafetyAdapter(rpc_client=AimDKRpcClient(transport=transport))
     safety.update_ros_emergency_state(EmergencyState())
-    assert not safety.get_emergency_state().is_triggered
+    first = safety.get_emergency_state()
+    assert first.is_triggered and first.reason == "Reason_SAFETY_MONITOR_UNAVAILABLE"
     alerts = safety.get_active_alerts()
     assert [(a.state, a.level) for a in alerts] == [("AlertState_UNDEFINED", AlertLevel.H1_FATAL)]
     assert safety.get_emergency_state().is_triggered
@@ -1841,6 +1844,7 @@ def test_active_fatal_alert_reaches_orchestrator_and_requests_software_stop():
         config, REPO_ROOT / "configs" / "approved_actions.yaml",
         audit_port=FakeAuditLogPort(), **ports,
     )
+    safety.update_ros_emergency_state(EmergencyState())
     assert orch.poll_safety_monitors(10000)
     assert orch.scene == SceneMode.ESTOP
     assert not safety.release_software_estop()
@@ -1855,3 +1859,123 @@ def test_release_rejected_when_hds_unavailable_before_request():
     safety.update_ros_emergency_state(EmergencyState())
     assert not safety.release_software_estop()
     assert [url.rsplit("/", 1)[-1] for _, url, _ in transport.calls] == ["GetAlertList"]
+
+
+@pytest.mark.parametrize("site", [SITE_1F_RAMP, SITE_8F_HALL], ids=["1f", "8f"])
+@pytest.mark.parametrize("startup", [True, False], ids=["self_check", "recovery"])
+def test_normal_ros_cannot_mask_offline_hds(site, startup):
+    """正常 ROS 不能替代首次 HDS 核验，也不能让恢复操作沿用过期的在线快照。"""
+    clock = _FakeClock()
+    online = not startup
+    polls = []
+
+    def handler(method, url, payload):
+        if not url.endswith("/GetAlertList"):
+            return RpcResponse(ok=False, status_code=404)
+        polls.append(clock())
+        if not online:
+            return RpcResponse(ok=False, status_code=0, error="timeout")
+        return RpcResponse(ok=True, status_code=200, data={"data": {"alerts": []}})
+
+    safety = A3USafetyAdapter(
+        rpc_client=AimDKRpcClient(transport=_StubTransport(handler)), monotonic_fn=clock
+    )
+    orch, _ = build_scenario_orchestrator(site, port_overrides={"safety": safety})
+    if not startup:
+        assert safety.health_check()
+        orch.takeover_manual("op", "人工接管", 10000)
+        online = False
+        clock.advance(5)
+
+    safety.update_ros_emergency_state(EmergencyState())
+    if startup:
+        assert not orch.run_self_check(10000, "op").passed
+        assert orch.scene == SceneMode.FAULT
+    else:
+        assert not orch.confirm_recovery("op", "核验离线", 15000)
+        assert orch.control_owner.name == "HUMAN"
+
+    assert safety.hds_available is False
+    assert safety.get_emergency_state().reason == "Reason_SAFETY_MONITOR_UNAVAILABLE"
+    assert not safety.health_check()
+    assert polls == ([100] if startup else [100, 105])
+    online = True
+    clock.advance(5)
+    safety.update_ros_emergency_state(EmergencyState())
+    assert not safety.get_emergency_state().is_triggered
+    assert polls[-1] == clock()
+
+
+def test_hds_refresh_in_flight_cannot_reuse_old_success():
+    """HDS 仍在刷新时不得复用旧成功，等待期间到达的 ROS 急停也不能丢失。"""
+    clock = _FakeClock()
+    started = threading.Event()
+    finish = threading.Event()
+
+    def handler(method, url, payload):
+        if clock() > 100:
+            started.set()
+            if not finish.wait(3):
+                return RpcResponse(ok=False, status_code=0, error="timeout")
+        return RpcResponse(ok=True, status_code=200, data={"data": {"alerts": []}})
+
+    transport = _StubTransport(handler)
+    safety = A3USafetyAdapter(rpc_client=AimDKRpcClient(transport=transport), monotonic_fn=clock)
+    assert safety.health_check()
+    clock.advance(5)
+    safety.update_ros_emergency_state(EmergencyState())
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(safety.get_emergency_state)
+        try:
+            assert started.wait(2)
+            assert safety.get_emergency_state().reason == "Reason_SAFETY_MONITOR_UNAVAILABLE"
+            assert not safety.health_check()
+            safety.update_ros_emergency_state(EmergencyState(wired_emergency_stop=True))
+        finally:
+            finish.set()
+        assert pending.result(timeout=2).wired_emergency_stop
+    assert len(transport.calls) == 2
+
+
+@pytest.mark.parametrize("elapsed,accepted", [(5.0, True), (5.1, False)])
+def test_ros_software_stop_edge_respects_ttl_during_release(elapsed, accepted):
+    """同一急停持续上报不打断解除，前一帧已过期时则按新急停处理。"""
+    clock = _FakeClock()
+    stopped = EmergencyState(software_emergency_stop=True)
+
+    def handler(method, url, payload):
+        if url.endswith("/GetAlertList"):
+            return RpcResponse(ok=True, status_code=200, data={"data": {"alerts": []}})
+        clock.advance(elapsed)
+        safety.update_ros_emergency_state(stopped)
+        return RpcResponse(ok=True, status_code=200, data={"state": "CommonState_SUCCESS"})
+
+    safety = A3USafetyAdapter(
+        rpc_client=AimDKRpcClient(transport=_StubTransport(handler)), monotonic_fn=clock
+    )
+    safety.update_ros_emergency_state(stopped)
+    assert safety.release_software_estop() is accepted
+    assert safety.get_emergency_state().software_emergency_stop
+
+
+@pytest.mark.parametrize("raw", [None, False, 1, [], "TTSStatusType_Playing", {"tts_status": "x"}])
+def test_audio_status_and_health_share_response_validation(raw):
+    """状态查询和健康探测对同一响应的判断一致，冷却期不重发。"""
+    clock = _FakeClock()
+    response = RpcResponse(ok=True, status_code=200, data={"tts_status": raw})
+    transport = _StubTransport(lambda *_: response)
+    audio = A3UAudioAdapter(rpc_client=AimDKRpcClient(transport=transport), monotonic_fn=clock)
+    audio.get_audio_status("probe")
+    expected = isinstance(raw, (dict, str))
+    assert audio.health_check() is expected
+    assert len(transport.calls) == 1
+    clock.advance(1.25)
+    assert audio.health_check() is expected
+    assert len(transport.calls) == 2
+
+
+def test_encode_task_id_limits_decimal_conversion():
+    """最长 uint64 可正常转换，超长数字串不能触发大整数转换。"""
+    assert A3UNavAdapter._encode_task_id(str(2**64 - 1)) == 2**64 - 1
+    for value in ("9" * 21, "9" * 5000):
+        assert A3UNavAdapter._encode_task_id(value) == value

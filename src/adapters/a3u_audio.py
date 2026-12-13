@@ -17,7 +17,7 @@ from collections import OrderedDict
 from typing import Any, Callable
 
 from contracts.models import AimDKEndpointsConfig, PollingGuardConfig, TTSStatus
-from .rpc_client import AimDKRpcClient, MinIntervalGate
+from .rpc_client import AimDKRpcClient, MinIntervalGate, RpcResponse
 
 logger = logging.getLogger(__name__)
 
@@ -126,6 +126,11 @@ class A3UAudioAdapter:
         if len(self._statuses) > _MAX_CACHED_TRACES:
             self._statuses.popitem(last=False)
 
+    @staticmethod
+    def _status_response_ok(resp: RpcResponse) -> bool:
+        """查询与健康探测共用同一校验，兼容字符串和嵌套状态两种响应。"""
+        return resp.ok and isinstance(resp.data.get("tts_status"), (dict, str))
+
     def get_audio_status(self, trace_id: str) -> TTSStatus:
         """按播报 ID 查询，所有任务与健康探测共用同一频控。"""
         trace = trace_id.strip()
@@ -151,7 +156,7 @@ class A3UAudioAdapter:
             if self._pending_polls.get(trace) is not token:
                 return self._statuses.get(trace, TTSStatus.UNKNOWN)
             if self._latest_probe is token:
-                self._audio_healthy = resp.ok
+                self._audio_healthy = self._status_response_ok(resp)
             self._remember_status_locked(trace, status)
             return status
 
@@ -253,7 +258,7 @@ class A3UAudioAdapter:
             token = self._latest_probe = object()
 
         resp = self._client.post_json(self._get_status_url, {"trace_id": _HEALTH_PROBE_TRACE_ID})
-        ok = resp.ok and isinstance(resp.data.get("tts_status"), (dict, str))
+        ok = self._status_response_ok(resp)
         with self._lock:
             if self._latest_probe is token:
                 self._audio_healthy = ok

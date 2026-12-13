@@ -172,7 +172,9 @@ class A3USafetyAdapter:
     def update_ros_emergency_state(self, state: EmergencyState) -> None:
         """保存原始上报。通过 ROS 确认解除时，须收到受理回执后的正常帧。"""
         with self._lock:
-            previous = self._ros_emergency_state
+            now = self._monotonic()
+            # 比较原始帧，避免软件锁存或过期上报掩盖新的急停上升沿。
+            previous = self._fresh_ros_frame_locked(now)
             if state.software_emergency_stop and (
                 previous is None or not previous.software_emergency_stop
             ):
@@ -183,7 +185,7 @@ class A3USafetyAdapter:
                 self._software_estop_latched = False
                 self._release_pending = False
             self._ros_emergency_state = state.model_copy()
-            self._ros_state_updated_at = self._monotonic()
+            self._ros_state_updated_at = now
 
     def update_ros_emergency_payload(self, payload: dict[str, Any]) -> EmergencyState:
         """严格校验并解析来自 ROS 2 EmergencyStateChannel 的字典载荷。
@@ -219,17 +221,19 @@ class A3USafetyAdapter:
     def get_emergency_state(self) -> EmergencyState:
         """获取当前综合急停状态（遵循 fail-closed 故障导向安全原则）。
 
-        优先使用未过期的 ROS 2 状态。没有新鲜状态时查询 HDS，
-        查询完成后再次检查 ROS 2 急停和软件急停锁存。
+        ROS 2 已触发急停时立即返回。默认策略下，正常帧也要核验 HDS，
+        不得用尚未查询、刷新中或失败的快照确认安全。
         """
         with self._lock:
             ros_state = self._fresh_ros_state_locked()
             if ros_state is not None:
                 if ros_state.is_triggered:
                     return ros_state
-                # 不让普通 ROS 帧掩盖已知的急停或未能确认的 HDS 状态。
-                if self._hds_available is not False and not any(
-                    a.alert_code == ESTOP_ALERT_CODE for a in self._cached_alerts
+                # 仅显式关闭失联保护时保留原有 ROS 优先行为。
+                if (
+                    not self._fail_closed_on_hds_error
+                    and self._hds_available is not False
+                    and not any(a.alert_code == ESTOP_ALERT_CODE for a in self._cached_alerts)
                 ):
                     return ros_state
 
@@ -240,10 +244,11 @@ class A3USafetyAdapter:
             if ros_state is not None and ros_state.is_triggered:
                 return ros_state
             has_estop_alert = any(a.alert_code == ESTOP_ALERT_CODE for a in self._cached_alerts)
-            hds_ok = self._hds_available
+            # H1 致命告警由编排层单独处理，不能误报为设备已经急停。
+            hds_ok = not self._hds_polling and self._hds_available is True
             sw_latched = self._software_estop_latched
 
-        if self._fail_closed_on_hds_error and hds_ok is not True:
+        if self._fail_closed_on_hds_error and not hds_ok:
             return EmergencyState(
                 reason=REASON_SAFETY_MONITOR_UNAVAILABLE,
                 wired_emergency_stop=has_estop_alert,
@@ -258,15 +263,19 @@ class A3USafetyAdapter:
                 wireless_emergency_stop=False,
                 software_emergency_stop=sw_latched,
             )
-        return EmergencyState()
+        return ros_state if ros_state is not None else EmergencyState()
+
+    def _fresh_ros_frame_locked(self, now: float) -> EmergencyState | None:
+        """持锁读取有效期内的原始帧，仅供锁内比较或复制。"""
+        updated_at = self._ros_state_updated_at
+        if updated_at is None or not 0.0 <= now - updated_at <= self._ros_state_ttl_sec:
+            return None
+        return self._ros_emergency_state
 
     def _fresh_ros_state_locked(self) -> EmergencyState | None:
         """读取未过期的 ROS 状态并合并软件急停锁存。调用方需持有 _lock。"""
-        state = self._ros_emergency_state
-        updated_at = self._ros_state_updated_at
-        if state is None or updated_at is None:
-            return None
-        if not 0.0 <= self._monotonic() - updated_at <= self._ros_state_ttl_sec:
+        state = self._fresh_ros_frame_locked(self._monotonic())
+        if state is None:
             return None
         if self._software_estop_latched and not state.software_emergency_stop:
             return state.model_copy(
@@ -339,7 +348,7 @@ class A3USafetyAdapter:
         """与告警读取共用 HDS 门控、校验和缓存，不回退到裸 TCP 探测。"""
         self.get_active_alerts()
         with self._lock:
-            return self._hds_available is True
+            return not self._hds_polling and self._hds_available is True
 
     @classmethod
     def _parse_hds_alerts_strict(cls, payload: dict[str, Any]) -> list[HDSAlert] | None:
