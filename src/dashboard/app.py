@@ -13,7 +13,7 @@ import logging
 import os
 import sqlite3
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import asynccontextmanager
 from functools import partial
 from pathlib import Path
@@ -77,6 +77,7 @@ class ReviewBody(BaseModel):
 def create_app(
     *,
     orchestrator: Any = None,
+    orchestrator_options: Mapping[str, Any] | None = None,
     audit_store: Any = None,
     knowledge_base: Any = None,
     queue_service: Any = None,
@@ -90,6 +91,23 @@ def create_app(
     reset_simulated_estop: Callable[[], None] | None = None,
     owns_audit_store: bool = False,
 ) -> FastAPI:
+    """构建看板，可从构造参数装配共用队列和审计实例的编排器。"""
+    if orchestrator_options is not None:
+        from orchestrator import MissionOrchestrator
+
+        if orchestrator is not None:
+            raise ValueError("请仅指定 orchestrator 或 orchestrator_options 其中一项")
+        if not isinstance(audit_store, SQLiteAuditLogStore) or not isinstance(
+            queue_service, DualSourceQueueService
+        ):
+            raise ValueError("集成看板需要 SQLiteAuditLogStore 和 DualSourceQueueService 实例")
+        options = dict(orchestrator_options)
+        for port_name, shared in (("audit_port", audit_store), ("queue_port", queue_service)):
+            if port_name in options and options[port_name] is not shared:
+                raise ValueError(f"{port_name} 必须与看板使用同一实例")
+            options[port_name] = shared
+        orchestrator = MissionOrchestrator(**options)
+
     # 急停使用独立容量，叫号、检索或普通请求占满工作线程后仍可受理。
     emergency_capacity = CapacityLimiter(1)
     emergency_lock = Lock()

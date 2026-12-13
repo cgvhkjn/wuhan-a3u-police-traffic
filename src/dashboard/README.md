@@ -34,23 +34,44 @@ HALL_DASHBOARD_DEMO=1 PYTHONPATH=src python -m uvicorn dashboard.app:build_defau
 
 演示只使用合成画面、示例政策和模拟设备。模拟播报只记录派发状态。这一模式没有声音输出。
 
-## 装配编排器后（真机/联调）
+## 装配编排器与看板（真机/联调）
+
+使用队长提供的站点配置、审核动作与设备端口。应用工厂会把看板的审计库和叫号队列传给编排器。
 
 ```python
 from dashboard import SQLiteAuditLogStore
 from dashboard.app import create_app
 from hall_service import DualSourceQueueService, load_default_knowledge_base
 
+audit_store = SQLiteAuditLogStore("runtime/audit.db", syncer=upload_fn)
+queue_service = DualSourceQueueService(allowed_windows=[w.window_id for w in config.windows])
+kb = load_default_knowledge_base(approved_kb_dir)
+
 app = create_app(
-    orchestrator=orch,                      # 队长装配好的 MissionOrchestrator
-    audit_store=SQLiteAuditLogStore("runtime/audit.db", syncer=upload_fn),
-    knowledge_base=load_default_knowledge_base(),
-    queue_service=DualSourceQueueService(allowed_windows=("W01", "W02")),
-    timing_plans=tuple(plans),             # 与编排器装配的本地模拟配时方案使用同一清单
+    orchestrator_options={
+        "config": config,
+        "approved_actions": approved_actions,
+        "motion_port": motion_port,
+        "audio_port": audio_port,
+        "nav_port": nav_port,
+        "safety_port": safety_port,
+        "signal_port": signal_port,
+        "hall_kb_port": kb,
+        "perception_port": perception_port,
+        "timing_advisor_port": timing_advisor_port,
+        "offline_timing_plans": plans,
+    },
+    audit_store=audit_store,
+    knowledge_base=kb,
+    queue_service=queue_service,
+    timing_plans=tuple(plans),
     frame_path="runtime/authorized-preview.jpg",
     operator_credentials=(operator_id, operator_password),
 )
 ```
+
+`orchestrator_options` 中若传入 `audit_port` 或 `queue_port`，工厂会在应用启动前检查它们与看板的实例是否相同。
+传入两个实例时，即使它们指向同一个数据库文件，也会报装配错误。已有编排器的调用通过 `orchestrator=` 注入，由调用方负责传入原来的端口实例。
 
 `frame_path` 可省略。填入后，由经过现场授权的本地画面生产端原子更新该 JPEG/PNG 文件，
 可由生产端一并绘制匿名识别框。大屏定时读取同一个文件，超过 10 秒未更新会隐藏旧画面。

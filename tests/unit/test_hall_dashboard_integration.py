@@ -238,6 +238,66 @@ def test_dashboard_estop_can_dispatch_while_audit_is_readonly(runtime, dashboard
         assert orch.scene == SceneMode.ESTOP
 
 
+@pytest.fixture(params=[SITE_1F_RAMP, SITE_8F_HALL], ids=["1f", "8f"])
+def dashboard_orchestrator_options(request):
+    return {
+        "config": load_site_config(request.param),
+        "approved_actions": load_approved_actions(REPO_ROOT / "configs" / "approved_actions.yaml"),
+        "motion_port": FakeMotionPort(),
+        "audio_port": FakeAudioPort(),
+        "nav_port": FakeNavPort(),
+        "safety_port": FakeSafetyPort(),
+        "signal_port": FakeSignalSourcePort(),
+    }
+
+
+def test_dashboard_factory_shares_queue_and_audit_receipt(
+    tmp_path, dashboard_api, dashboard_orchestrator_options,
+) -> None:
+    create_app, TestClient = dashboard_api
+    options = dashboard_orchestrator_options
+    window_id = options["config"].windows[0].window_id
+    queue = DualSourceQueueService(allowed_windows=[window_id])
+    with SQLiteAuditLogStore(tmp_path / "shared-audit.db") as store:
+        app = create_app(orchestrator_options=options, audit_store=store, queue_service=queue)
+        assert "audit_port" not in options and "queue_port" not in options
+        with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50000)) as client:
+            registered = client.post("/api/queue/manual", json={
+                "ticket_no": "H031", "window_id": window_id, "operator_id": "staff_01",
+            })
+            assert registered.status_code == 200
+            assert registered.json()["pending_manual"] == 1
+
+            called = client.post("/api/queue/next")
+            assert called.status_code == 200
+            result = called.json()
+            assert result["ticket_no"] == "H031" and result["status"] == "CALLED"
+            history = client.get("/api/audit/recent")
+            assert history.status_code == 200
+            receipt, = history.json()["items"]
+            assert receipt["event_id"] == result["audit_event_id"]
+            assert receipt["category"] == "queue_call" and receipt["result"] == "CALLED"
+            assert client.get("/api/queue/status").json()["pending_manual"] == 0
+            assert len(options["audio_port"].tts_calls) == 1
+
+
+@pytest.mark.parametrize("split_port", ["queue_port", "audit_port"])
+def test_dashboard_factory_rejects_split_instances(
+    tmp_path, dashboard_api, dashboard_orchestrator_options, split_port,
+) -> None:
+    create_app, _ = dashboard_api
+    audit_path = tmp_path / "shared-audit.db"
+    queue = DualSourceQueueService()
+    with (
+        SQLiteAuditLogStore(audit_path) as store,
+        SQLiteAuditLogStore(audit_path) as other_store,
+        pytest.raises(ValueError, match=f"{split_port} 必须与看板使用同一实例"),
+    ):
+        options = {**dashboard_orchestrator_options, "audit_port": store, "queue_port": queue}
+        options[split_port] = other_store if split_port == "audit_port" else DualSourceQueueService()
+        create_app(orchestrator_options=options, audit_store=store, queue_service=queue)
+
+
 @pytest.mark.parametrize("source", [QueueSource.API, QueueSource.MANUAL])
 def test_m1_call_failure_can_be_retried_without_redialing_success(
     m1_queue_runtime, dashboard_api, monkeypatch, source,

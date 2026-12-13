@@ -14,7 +14,6 @@ from contracts.models import (
 )
 from hall_service import DualSourceQueueService, load_default_knowledge_base
 from orchestrator import (
-    MissionOrchestrator,
     load_approved_actions,
     load_offline_timing_plans,
     load_site_config,
@@ -71,15 +70,20 @@ def build_demo_dashboard(
     kb = load_default_knowledge_base(allow_demo=True, model_dir=model_dir)
     queue = DualSourceQueueService(allowed_windows=[window.window_id for window in config.windows])
     traffic = SyntheticTraffic()
-    orchestrator = MissionOrchestrator(
-        config=config, approved_actions=load_approved_actions(config_dir / "approved_actions.yaml"),
-        motion_port=adapters.motion_port, audio_port=audio, nav_port=adapters.nav_port,
-        safety_port=safety, signal_port=adapters.signal_port, audit_port=store, hall_kb_port=kb,
-        queue_port=queue, perception_port=traffic, timing_advisor_port=traffic,
-        offline_timing_plans=plans,
-    )
     return {
-        "orchestrator": orchestrator,
+        "orchestrator_options": {
+            "config": config,
+            "approved_actions": load_approved_actions(config_dir / "approved_actions.yaml"),
+            "motion_port": adapters.motion_port,
+            "audio_port": audio,
+            "nav_port": adapters.nav_port,
+            "safety_port": safety,
+            "signal_port": adapters.signal_port,
+            "hall_kb_port": kb,
+            "perception_port": traffic,
+            "timing_advisor_port": traffic,
+            "offline_timing_plans": plans,
+        },
         "audit_store": store,
         "knowledge_base": kb,
         "queue_service": queue,
