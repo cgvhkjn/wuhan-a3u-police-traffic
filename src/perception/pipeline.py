@@ -104,7 +104,21 @@ class PerceptionService(OfflineTimingAdvisor):
         self, intersection_id: str, period_label: str
     ) -> TrafficFlowSnapshot:
         with self._lock:
-            return self.flow.snapshot(intersection_id, period_label)
+            snapshot = self.flow.snapshot(intersection_id, period_label)
+            # 源降级或无帧时返回"无效快照"（timestamp_ms=0），供下游
+            # recommend_plan 识别并拒绝输出正常建议与效果估计。
+            if not self.flow.last_update_ms or not self.health_check():
+                return TrafficFlowSnapshot(
+                    intersection_id=intersection_id,
+                    period_label=period_label,
+                    main_queue_len=0,
+                    branch_queue_len=0,
+                    pedestrian_count=0,
+                    obstruction_detected=False,
+                    line_pressing_count=0,
+                    timestamp_ms=0,
+                )
+            return snapshot
 
     def health_check(self) -> bool:
         source_ok = getattr(self.source, "health_check", lambda: True)()

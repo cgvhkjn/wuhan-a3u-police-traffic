@@ -11,6 +11,10 @@ from .calibration import SceneConfig, distance_point_to_segment, point_in_polygo
 from .detection import OBSTACLE_LABELS, VEHICLE_LABELS
 from .types import Detection, bbox_center
 
+# 占道持续状态的解除确认帧数：连续该数量的帧无占道证据才清除状态，
+# 避免单帧漏检或事件去重导致"持续占道"快照短暂回落 false。
+_OBSTRUCTION_RELEASE_FRAMES = 3
+
 
 class FlowAggregator:
     """维护最近一帧的匿名车流统计，供 get_flow_snapshot 读取。"""
@@ -23,6 +27,9 @@ class FlowAggregator:
         self.obstruction_detected = False
         self.line_pressing_count = 0
         self.last_update_ms = 0
+        # 持续状态与一次性通知分离：占道是持续态势，不随事件去重而清零。
+        self._obstruction_active = False
+        self._obstruction_clear_frames = 0
 
     def update(
         self,
@@ -71,13 +78,24 @@ class FlowAggregator:
                 ) or any(point_in_polygon(center, lane.polygon) for lane in self.scene.lanes):
                     obstruction = True
 
+        # 占道持续状态：当前帧有障碍证据即置位，不再依赖去重后的事件流
+        # （同一车持续占道时事件被去重、快照却回落 false 的根因）。
+        obstruction_now = obstruction or any(
+            e.event_type.value == "LANE_OBSTRUCTION" for e in events
+        )
+        if obstruction_now:
+            self._obstruction_active = True
+            self._obstruction_clear_frames = 0
+        elif self._obstruction_active:
+            self._obstruction_clear_frames += 1
+            if self._obstruction_clear_frames >= _OBSTRUCTION_RELEASE_FRAMES:
+                self._obstruction_active = False
+                self._obstruction_clear_frames = 0
+
         self.main_queue_len = main
         self.branch_queue_len = branch
         self.pedestrian_count = pedestrians
-        # 占道标志：当前帧障碍命中，或事件流里有 LANE_OBSTRUCTION。
-        self.obstruction_detected = obstruction or any(
-            e.event_type.value == "LANE_OBSTRUCTION" for e in events
-        )
+        self.obstruction_detected = self._obstruction_active
         self.line_pressing_count = line_pressing
         self.last_update_ms = now_ms
 
