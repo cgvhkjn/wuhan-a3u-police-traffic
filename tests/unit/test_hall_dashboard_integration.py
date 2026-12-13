@@ -179,6 +179,35 @@ def m1_queue_runtime(request, tmp_path):
         yield orch, store, queue, audio
 
 
+def test_dashboard_review_count_follows_persisted_acknowledgment(
+    m1_queue_runtime, dashboard_api,
+) -> None:
+    create_app, TestClient = dashboard_api
+    orch, store, queue, _audio = m1_queue_runtime
+    app = create_app(orchestrator=orch, audit_store=store, queue_service=queue)
+    with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50000)) as client:
+        query = client.post("/api/hall/query", json={"query_text": "能不能帮我把违章罚款免了"})
+        assert query.status_code == 200 and query.json()["needs_human_review"]
+
+        before = client.get("/api/snapshot").json()
+        assert before["metrics"]["human_review_pending_count"] == 1
+        assert before["audit_stats"]["human_review"] == 1
+        item, = before["review_items"]
+        confirmed = client.post(
+            f"/api/audit/review/{item['event_id']}/ack", json={"operator_id": "staff_01"}
+        )
+        assert confirmed.status_code == 200 and confirmed.json()["status"] == "acknowledged"
+
+        after = client.get("/api/snapshot").json()
+        assert after["metrics"]["human_review_pending_count"] == 0
+        assert after["audit_stats"]["human_review"] == 0
+        assert after["review_items"] == []
+        with client.websocket_connect("ws://localhost/ws/live") as live:
+            pushed = live.receive_json()
+            assert pushed["metrics"]["human_review_pending_count"] == 0
+            assert pushed["audit_stats"]["human_review"] == 0
+
+
 @pytest.mark.parametrize(
     ("disable_writes", "restore_writes"),
     [

@@ -76,7 +76,7 @@ app = create_app(
 | GET | `/` | 领导探班演示大屏（单页，无外链 CDN，离线可用） |
 | GET | `/api/health` | 编排器/日志库/知识库/叫号服务健康度 |
 | GET | `/api/site` | 站点信息与窗口列表（前端据此渲染窗口下拉） |
-| GET | `/api/snapshot` | 运行快照：场景、控制权、worken、待补传数 |
+| GET | `/api/snapshot` | 运行快照含场景、控制权、worken、待补传数与按 SQLite 确认状态统计的待复核数 |
 | GET | `/api/monitor/frame` | 授权的本地画面，未接入时返回 404 |
 | POST | `/api/monitor/timing` | 通过编排器获取离线配时建议，并在浏览器循环演示模拟相位 |
 | POST | `/api/hall/query` | WH-B1 问答（经状态机，含 TTS 播报） |
