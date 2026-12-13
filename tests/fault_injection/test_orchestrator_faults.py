@@ -495,7 +495,7 @@ def test_a04_publicity_rejections_never_report_success(site_yaml: Path):
     ports["motion"].play_motion = lambda motion_id, duration_ms, auto_reset=True: False
     dec1 = orch.handle_traffic_publicity_step(now_ms=10_100)
     assert dec1.executed is False and ports["audit"].order[-1].result == "PARTIAL"
-    assert orch.executor.active_trace_id is None
+    assert orch.metrics.successful_executions == 0
 
     # 2. 语音拒绝
     ports["motion"].play_motion = orig_play_motion

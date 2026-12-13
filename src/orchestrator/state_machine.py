@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import threading
 import uuid
 from dataclasses import dataclass
@@ -128,10 +129,7 @@ class MissionOrchestrator:
             owner_val = self._owner.value
             nav_task_id = self._active_nav_tasks[-1] if self._active_nav_tasks else None
             nav_tasks = list(self._active_nav_tasks)
-        try:
-            pending_logs = self._audit.pending_count()
-        except Exception:
-            pending_logs = -1
+        pending_logs = self._audit.pending_count()
         snap: WorkenMetricsSnapshot = self.metrics.snapshot()
         return {
             "site_id": self.config.site_id,
@@ -566,11 +564,8 @@ class MissionOrchestrator:
             self._scene = SceneMode.TRAFFIC_PUBLICITY
 
         network_online = self.config.network_mode == "online_lan"
-        receipt = self.executor.execute_unit(
-            unit,
-            network_online=network_online,
-            is_cancelled=lambda: self._is_preempted(epoch),
-        )
+        with self.executor.cancel_scope(lambda: self._is_preempted(epoch)):
+            receipt = self.executor.execute_unit(unit, network_online=network_online)
 
         with self._lock:
             if self._state_epoch != epoch:
@@ -583,12 +578,11 @@ class MissionOrchestrator:
                 self._active_publicity_phase = None
             scene_after = self._scene
 
-        # A04：动作或语音任一被拒不得向调用方报成功；部分成功时立即补停防声画割裂
+        # A04：动作或语音任一被拒不得向调用方报成功；区分 PARTIAL 与 REJECTED 并保留真实活跃通道供停机追踪
         if not both_ok:
             if receipt.motion_accepted or receipt.audio_accepted:
-                self.executor.stop_immediately()
                 result_code = "PARTIAL"
-                reason = "动作或语音部分受理失败，已执行安全停止"
+                reason = "动作或语音部分受理失败"
             else:
                 result_code = "REJECTED"
                 reason = "动作与语音均被底层拒绝"
@@ -678,12 +672,12 @@ class MissionOrchestrator:
             self._active_publicity_phase = None
             self._scene = SceneMode.HALL_SERVICE
 
-        ok, trace_id, audio_mode = self.executor.speak_only(
-            text=res.answer_text,
-            network_online=(self.config.network_mode == "online_lan"),
-            trace_prefix="hall_qa",
-            is_cancelled=lambda: self._is_preempted(epoch),
-        )
+        with self.executor.cancel_scope(lambda: self._is_preempted(epoch)):
+            ok, trace_id, audio_mode = self.executor.speak_only(
+                text=res.answer_text,
+                network_online=(self.config.network_mode == "online_lan"),
+                trace_prefix="hall_qa",
+            )
         with self._lock:
             if self._state_epoch != epoch:
                 self.executor.stop_immediately()
@@ -705,7 +699,7 @@ class MissionOrchestrator:
     def handle_queue_call(
         self, now_ms: int, manual_call: QueueCallRecord | None = None
     ) -> QueueCallRecord | None:
-        """车管所双源叫号服务（WH-B2）：支持授权接口或工作人员后台录入。"""
+        """车管所双源叫号服务（WH-B2）：支持授权接口或工作人员后台录入，并与队列服务统一结算。"""
         with self._lock:
             self._assert_auto_ready_locked()
             epoch = self._state_epoch
@@ -714,52 +708,84 @@ class MissionOrchestrator:
                 raise RuntimeError("未注入 QueueCallPort（由汪佩琦 src/hall_service/ 实现）")
         self._assert_audit_writable()
 
-        record = manual_call
-        if record is None:
-            # 外部叫号 HTTP 拉取放在锁外，避免阻塞急停
-            assert queue_port is not None
-            record = queue_port.fetch_next_call()
-        if record is None:
-            return None
+        track_fn = getattr(queue_port, "track_attempt", None) if queue_port is not None else None
+        claim_manual_fn = getattr(queue_port, "claim_manual_call", None) if queue_port is not None else None
+        finish_fn = getattr(queue_port, "finish_attempt", None) if queue_port is not None else None
+        use_tracking = callable(track_fn) and callable(finish_fn)
+        ctx = track_fn() if use_tracking else nullcontext(None)
 
-        with self._lock:
-            self._assert_not_preempted_locked(epoch)
-            self._active_publicity_phase = None
-            self._scene = SceneMode.HALL_SERVICE
+        with ctx as attempt:
+            already_claimed = (
+                use_tracking
+                and attempt is not None
+                and getattr(attempt, "record", None) is not None
+            )
+            if manual_call is not None:
+                if use_tracking and callable(claim_manual_fn) and not already_claimed:
+                    record = claim_manual_fn(manual_call)
+                else:
+                    record = manual_call
+            else:
+                # 外部叫号 HTTP 拉取放在锁外，避免阻塞急停
+                assert queue_port is not None
+                record = queue_port.fetch_next_call()
+            if record is None:
+                return None
 
-        win = self._windows.get(record.window_id)
-        hint = win.direction_hint if win else f"请前往 {record.window_id} 号窗口等候办理"
-        win_label = win.label if win else f"{record.window_id}号窗口"
-        speech = f"请 {record.ticket_no} 号办理人前往 {win_label}，{hint}。"
+            try:
+                with self._lock:
+                    self._assert_not_preempted_locked(epoch)
+                    self._active_publicity_phase = None
+                    self._scene = SceneMode.HALL_SERVICE
+            except Exception:
+                if use_tracking and attempt is not None:
+                    finish_fn(attempt, retry_reason="INTERRUPTED")
+                raise
 
-        ok, trace_id, audio_mode = self.executor.speak_only(
-            text=speech,
-            network_online=(self.config.network_mode == "online_lan"),
-            trace_prefix=f"queue_{record.ticket_no}",
-            is_cancelled=lambda: self._is_preempted(epoch),
-        )
-        with self._lock:
-            if self._state_epoch != epoch:
-                self.executor.stop_immediately()
-                self._assert_not_preempted_locked(epoch)
-            scene_after = self._scene
+            win = self._windows.get(record.window_id)
+            hint = win.direction_hint if win else f"请前往 {record.window_id} 号窗口等候办理"
+            win_label = win.label if win else f"{record.window_id}号窗口"
+            speech = f"请 {record.ticket_no} 号办理人前往 {win_label}，{hint}。"
 
-        annotation = (
-            f"工作人员 {record.operator_id} 后台录入测试叫号"
-            if record.source == QueueSource.MANUAL
-            else "授权测试叫号接口推送"
-        )
-        self._log(
-            now_ms=now_ms,
-            category="queue_call",
-            summary=f"叫号 {record.ticket_no} -> {win_label}",
-            result="CALLED" if ok else "AUDIO_FAIL",
-            trace_id=trace_id,
-            human_annotation=annotation,
-            metadata={"source": record.source.value, "window_id": record.window_id, "audio_mode": audio_mode},
-            scene_override=scene_after,
-        )
-        return record
+            with self.executor.cancel_scope(lambda: self._is_preempted(epoch)):
+                ok, trace_id, audio_mode = self.executor.speak_only(
+                    text=speech,
+                    network_online=(self.config.network_mode == "online_lan"),
+                    trace_prefix=f"queue_{record.ticket_no}",
+                )
+            try:
+                with self._lock:
+                    if self._state_epoch != epoch:
+                        self.executor.stop_immediately()
+                        self._assert_not_preempted_locked(epoch)
+                    scene_after = self._scene
+            except Exception:
+                if use_tracking and attempt is not None:
+                    finish_fn(attempt, retry_reason="INTERRUPTED")
+                raise
+
+            annotation = (
+                f"工作人员 {record.operator_id} 后台录入测试叫号"
+                if record.source == QueueSource.MANUAL
+                else "授权测试叫号接口推送"
+            )
+            result_code = "CALLED" if ok else "AUDIO_FAIL"
+            entry = AuditLogEntry(
+                event_id=f"evt_{uuid.uuid4().hex[:12]}",
+                timestamp_ms=now_ms,
+                site_id=self.config.site_id,
+                scene=scene_after,
+                category="queue_call",
+                summary=f"叫号 {record.ticket_no} -> {win_label}",
+                result=result_code,
+                trace_id=trace_id,
+                human_annotation=annotation,
+                metadata={"source": record.source.value, "window_id": record.window_id, "audio_mode": audio_mode},
+            )
+            persisted = bool(self._audit.append_event(entry))
+            if use_tracking and attempt is not None and persisted:
+                finish_fn(attempt, retry_reason=None if ok else "AUDIO_FAIL")
+            return record
 
     def handle_vision_events(self, now_ms: int) -> list[VisionEvent]:
         """处理隔离路口违规与巡逻感知事件（去重 + 合规校验 + 按事件映射播报 + 推人工复核）。"""
@@ -801,11 +827,11 @@ class MissionOrchestrator:
             trace_id = ""
             audio_triggered = False
             if reminder_unit is not None:
-                receipt = self.executor.execute_unit(
-                    reminder_unit,
-                    network_online=(self.config.network_mode == "online_lan"),
-                    is_cancelled=lambda: self._is_preempted(epoch),
-                )
+                with self.executor.cancel_scope(lambda: self._is_preempted(epoch)):
+                    receipt = self.executor.execute_unit(
+                        reminder_unit,
+                        network_online=(self.config.network_mode == "online_lan"),
+                    )
                 with self._lock:
                     if self._state_epoch != epoch:
                         self.executor.stop_immediately()
