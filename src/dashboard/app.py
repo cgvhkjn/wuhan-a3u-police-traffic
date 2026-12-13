@@ -275,7 +275,12 @@ def create_app(
         if app.state.orchestrator is not None:
             base.update(app.state.orchestrator.get_runtime_snapshot())
         if store:
-            base["audit_stats"] = store.stats()
+            audit_stats = store.stats()
+            base["audit_stats"] = audit_stats
+            base["metrics"] = {
+                **base["metrics"],
+                "human_review_pending_count": audit_stats["human_review"],
+            }
             base["review_items"] = store.query_recent(limit=8, only_review=True)
         base["timing"] = app.state.timing
         base["mode_label"] = mode_label
