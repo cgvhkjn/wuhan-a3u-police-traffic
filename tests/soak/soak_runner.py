@@ -205,6 +205,11 @@ class SoakSummary:
     failure_notes: list[str] = field(default_factory=list)
     periodic_snapshots: list[dict[str, object]] = field(default_factory=list)
 
+    audit_write_rejections: int = 0
+    audit_unique_writes: int = 0
+    missing_queue_calls: int = 0
+    expected_queue_calls: int = 0
+
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
 
@@ -750,6 +755,30 @@ def run_soak_test(
         )
 
     bound_port_types = {k: type(v).__name__ for k, v in resolved_ports.items()}
+    audit_ids: set[str] = set()
+    audit_write_rejections = 0
+    raw_audit = resolved_ports["audit"]
+
+    class _ObservedAudit:
+        def __getattr__(self, name: str) -> Any:
+            return getattr(raw_audit, name)
+
+        def append_event(self, entry: Any) -> bool:
+            nonlocal audit_write_rejections
+            try:
+                written = raw_audit.append_event(entry)
+            except Exception:
+                audit_write_rejections += 1
+                raise
+            if written is True:
+                audit_ids.add(entry.event_id)
+            elif entry.event_id not in audit_ids:
+                # A prior successful write in this run proves an idempotent duplicate;
+                # an unproved duplicate cannot justify acceptance.
+                audit_write_rejections += 1
+            return written
+
+    orch._audit = _ObservedAudit()
 
     # 虚拟时钟模式注入确定性微抖动时钟；realtime 模式使用真实单调时钟
     skew_pattern_ms = (25.0, 45.0, 60.0, 80.0, 95.0, 110.0, 130.0, 155.0, 185.0, 220.0)
@@ -795,7 +824,13 @@ def run_soak_test(
             raise RuntimeError(f"压测启动自检失败: {self_check.details}")
 
         step_ms = round(cfg.step_interval_sec * 1000)
-        total_cycles = max(1, int(cfg.duration_sec // cfg.step_interval_sec))
+        duration_ms = cfg.duration_sec * 1000
+        total_cycles, trailing_ms = divmod(duration_ms, step_ms)
+        if not total_cycles:
+            raise ValueError("duration_sec must cover at least one work cycle")
+        horizon_complete = False
+        expected_queue_calls = 0
+        missing_queue_calls = 0
         snapshot_every_cycles = max(
             1, int(cfg.snapshot_interval_sec // cfg.step_interval_sec)
         )
@@ -831,7 +866,7 @@ def run_soak_test(
         last_trusted_snap: dict[str, Any] | None = None
 
         action_busy_until_ms = start_ms
-        mono_origin = monotonic_fn() if cfg.realtime else 0.0
+        mono_origin = monotonic_fn()
         next_target_mono = mono_origin + cfg.step_interval_sec
         prev_now_ms = start_ms
 
@@ -987,7 +1022,7 @@ def run_soak_test(
             succ_exec = int(metrics["successful_executions"])
             exec_rate = round(succ_exec / total_exec, 4) if total_exec else 1.0
 
-            elapsed_sec = round(completed_cycles * cfg.step_interval_sec)
+            elapsed_sec = (completed_cycles * step_ms + (trailing_ms if horizon_complete else 0)) / 1000
             done_unavail = sum(
                 1 for cid in unavailable_cycle_ids if cid <= completed_cycles
             )
@@ -999,11 +1034,7 @@ def run_soak_test(
             raw_worken_ms = int(metrics["worken_active_ms"])
             worken_ms = min(raw_worken_ms, elapsed_sec * 1000)
 
-            actual_mono_sec = (
-                round(max(0.0, monotonic_fn() - mono_origin), 3)
-                if cfg.realtime
-                else float(elapsed_sec)
-            )
+            actual_mono_sec = round(max(0.0, monotonic_fn() - mono_origin), 3)
             mem_cur, mem_peak = _read_mem_kib()
             mem_growth = round(mem_cur - mem_start_kib, 2) if cfg.track_memory else 0.0
             safety_polls = int(
@@ -1072,6 +1103,10 @@ def run_soak_test(
                 bound_port_types=dict(bound_port_types),
                 failure_notes=list(failure_notes),
                 periodic_snapshots=list(periodic_snapshots),
+                audit_write_rejections=audit_write_rejections,
+                audit_unique_writes=len(audit_ids),
+                expected_queue_calls=expected_queue_calls,
+                missing_queue_calls=missing_queue_calls,
             )
 
         def _check_last_speak_failure(
@@ -1094,6 +1129,7 @@ def run_soak_test(
             return False
 
         def _execute_regular_workload(cycle_no: int, now_ts: int) -> None:
+            nonlocal expected_queue_calls, missing_queue_calls
             nonlocal action_busy_until_ms, patrol_waypoint_idx
             nonlocal hall_audio_failures, queue_audio_failures, nav_cleanup_failures
 
@@ -1197,7 +1233,11 @@ def run_soak_test(
                         )
                     )
                 calls_before = tracking_executor.speak_calls
-                orch.handle_queue_call(now_ms=now_ts + 100)
+                expected_queue_calls += 1
+                record = orch.handle_queue_call(now_ms=now_ts + 100)
+                if record is None or tracking_executor.speak_calls <= calls_before:
+                    missing_queue_calls += 1
+                    _record_unexpected(cycle_no, "planned queue call produced no ticket or speech attempt")
                 if _check_last_speak_failure(cycle_no, calls_before, "大厅叫号"):
                     queue_audio_failures += 1
 
@@ -1502,6 +1542,10 @@ def run_soak_test(
         # 4) 构建最终摘要并落盘 checkpoint（若磁盘拒写，保留旧文件并明确向外报错）
         # 即使最后一个周期已完成，周期快照仍为 running，只有结算后才发布终态。
         if run_status == "running":
+            # Cover a partial final interval without scheduling a too-early safety poll.
+            if cfg.realtime and trailing_ms:
+                sleep_fn(trailing_ms / 1000)
+            horizon_complete = True
             run_status = "completed"
         summary = _build_summary()
         if cfg.checkpoint_path is not None:
@@ -1529,6 +1573,16 @@ def evaluate_soak_acceptance(summary: SoakSummary) -> list[str]:
         violations.append(f"run_status={summary.run_status} ({summary.abort_reason})")
     if summary.total_cycles <= 0 or summary.completed_cycles != summary.total_cycles:
         violations.append(f"completed_cycles={summary.completed_cycles}/{summary.total_cycles}")
+    if summary.simulated_elapsed_sec != summary.planned_duration_sec:
+        violations.append(f"duration_coverage={summary.simulated_elapsed_sec}/{summary.planned_duration_sec}")
+    if summary.audit_write_rejections or not summary.audit_unique_writes:
+        violations.append(f"audit_writes={summary.audit_unique_writes}; rejected={summary.audit_write_rejections}")
+    if summary.missing_queue_calls:
+        violations.append(f"missing_queue_calls={summary.missing_queue_calls}/{summary.expected_queue_calls}")
+    if summary.planned_duration_sec >= 3600 and (
+        summary.availability_ratio < 0.90 or not summary.expected_queue_calls
+    ):
+        violations.append("long soak requires availability >= 90% and a scheduled queue call")
     if summary.in_progress_cycle is not None:
         violations.append(f"in_progress_cycle={summary.in_progress_cycle}")
     if summary.final_control_owner == ControlOwner.HUMAN.value or summary.final_scene in (

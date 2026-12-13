@@ -33,6 +33,15 @@ def _calc_p95(samples_ms: list[float]) -> float:
     return round(ordered[idx], 2)
 
 
+def _assert_queue_audio_accepted(log, ticket_no, audio, prior_tts_calls):
+    assert log.result == "CALLED", f"{ticket_no}: {log.result}"
+    calls = audio.tts_calls[prior_tts_calls:]
+    assert len(calls) == 1
+    speech, request_trace = calls[0]
+    assert ticket_no in speech
+    assert log.trace_id == f"{request_trace}_srv01"
+
+
 def test_dual_source_queue_calls_20_api_and_20_manual_with_offline_sync():
     orch, ports = build_scenario_orchestrator(SITE_8F_HALL, online_audit=False)
     assert orch.run_self_check(now_ms=1_000, operator_id="op_jh").passed is True
@@ -50,11 +59,13 @@ def test_dual_source_queue_calls_20_api_and_20_manual_with_offline_sync():
                 timestamp_ms=ts,
             )
         )
+        prior_tts_calls = len(ports["audio"].tts_calls)
         rec = orch.handle_queue_call(now_ms=ts + 100)
         assert rec is not None
         assert rec.ticket_no == f"A{i + 1:03d}"
         assert rec.source == QueueSource.API
         log = ports["audit"].order[-1]
+        _assert_queue_audio_accepted(log, rec.ticket_no, ports["audio"], prior_tts_calls)
         assert log.category == "queue_call"
         assert log.metadata["source"] == "api"
         assert "授权测试叫号" in log.human_annotation
@@ -70,11 +81,13 @@ def test_dual_source_queue_calls_20_api_and_20_manual_with_offline_sync():
             operator_id="staff_jiangan_01",
             timestamp_ms=ts,
         )
+        prior_tts_calls = len(ports["audio"].tts_calls)
         rec = orch.handle_queue_call(now_ms=ts + 100)
         assert rec is not None
         assert rec.ticket_no == f"M{i + 1:03d}"
         assert rec.source == QueueSource.MANUAL
         log = ports["audit"].order[-1]
+        _assert_queue_audio_accepted(log, rec.ticket_no, ports["audio"], prior_tts_calls)
         assert log.category == "queue_call"
         assert log.metadata["source"] == "manual"
         assert "staff_jiangan_01" in log.human_annotation
@@ -104,15 +117,40 @@ def test_manual_queue_call_direct_injection_path_without_queue_pollution():
         operator_id="staff_direct_02",
         timestamp_ms=12_000,
     )
+    prior_tts_calls = len(ports["audio"].tts_calls)
     rec = orch.handle_queue_call(now_ms=12_100, manual_call=direct_rec)
     assert rec is not None
     assert rec.ticket_no == "D001"
     assert rec.source == QueueSource.MANUAL
     assert ports["queue"].queue == []
     last_log = ports["audit"].order[-1]
+    _assert_queue_audio_accepted(last_log, rec.ticket_no, ports["audio"], prior_tts_calls)
     assert last_log.category == "queue_call"
     assert last_log.metadata["source"] == "manual"
     assert "staff_direct_02" in last_log.human_annotation
+
+
+def test_queue_audio_rejection_is_not_a_success(monkeypatch):
+    orch, ports = build_scenario_orchestrator(SITE_8F_HALL, online_audit=False)
+    assert orch.run_self_check(now_ms=1_000, operator_id="op_jh").passed
+    audio = ports["audio"]
+    original = audio.play_tts
+
+    def reject(text, trace_id, domain="wuhan_traffic"):
+        original(text, trace_id, domain)
+        return False, trace_id
+
+    monkeypatch.setattr(audio, "play_tts", reject)
+    record = QueueCallRecord(
+        ticket_no="NEG001", window_id="W03", source=QueueSource.API, timestamp_ms=12_000
+    )
+    ports["queue"].queue.append(record)
+    assert orch.handle_queue_call(now_ms=12_100) == record
+    log = ports["audit"].order[-1]
+    assert log.category == "queue_call"
+    assert log.result == "AUDIO_FAIL"
+    with pytest.raises(AssertionError, match="AUDIO_FAIL"):
+        _assert_queue_audio_accepted(log, record.ticket_no, audio, 0)
 
 
 def test_action_audio_sync_20_rounds_p95_within_500ms():

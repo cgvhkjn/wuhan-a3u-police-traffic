@@ -1128,3 +1128,32 @@ def test_planned_stop_error_rejects_cli_and_prevents_recovery(tmp_path):
     assert data["run_status"] == "aborted"
     assert data["shutdown_status"]["attempted"]
     assert data["unexpected_failures"] >= 1
+
+def test_qa_gate_observes_writes_and_queue_and_exact_duration():
+    from tests.fakes.in_memory_ports import FakeQueueCallPort
+
+    class RejectAudit(FakeAuditLogPort):
+        def append_event(self, entry):
+            return False
+
+    class EmptyQueue(FakeQueueCallPort):
+        def fetch_next_call(self):
+            return None
+
+    cfg = SoakConfig(
+        duration_sec=181,
+        step_interval_sec=10.0,
+        inject_planned_faults=False,
+        inject_manual_interventions=False,
+    )
+    ok = run_soak_test(cfg)
+    assert ok.completed_cycles == 18 and ok.simulated_elapsed_sec == 181
+    assert ok.actual_monotonic_elapsed_sec < ok.simulated_elapsed_sec
+    assert ok.expected_queue_calls == 1
+    assert not evaluate_soak_acceptance(ok)
+    bad = run_soak_test(cfg, ports={"audit": RejectAudit(), "queue": EmptyQueue()})
+    errors = evaluate_soak_acceptance(bad)
+    assert bad.pending_audit_logs_end == 0 and bad.audit_unique_writes == 0
+    assert bad.audit_write_rejections > 0 and bad.missing_queue_calls == 1
+    assert any("audit_writes=" in error for error in errors)
+    assert any("missing_queue_calls=" in error for error in errors)

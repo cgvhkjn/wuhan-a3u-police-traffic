@@ -122,6 +122,7 @@ def test_perception_positive_normal_and_dedup_evaluation_framework():
     assert summary["perception_degraded_segments"] == 0
     assert summary["identity_violations_blocked"] == 1
     assert summary["redline_escape_count"] == 0
+    assert summary["redline_untested_count"] == 0
     expected_keys = {et.value for et in ALL_EIGHT_PERCEPTION_EVENT_TYPES}
     assert set(report.per_event_type.keys()) == expected_keys
 
@@ -302,6 +303,14 @@ def test_perception_evaluator_guards_input_flapping_noop_feed_and_mixed_redline(
     assert rep_deg.dedup_suppressed_count == 0
     assert rep_deg.overall_precision == 0.0
     assert rep_deg.overall_recall == 0.0
+    unavailable_redline = evaluate_perception_segments(
+        orch_deg, ports_deg["perception"],
+        [SimulatedClipSegment("redline-no-input", "redline", 30_000, ())],
+    )
+    assert unavailable_redline.redline_escape_count == 0
+    assert unavailable_redline.redline_untested_count == 1
+    assert unavailable_redline.identity_violations_blocked == 0
+
 
     # 2) 回调未向端口注入任何事件时，真实产出为 0，不得误算为去重抑制
     orch_noop, ports_noop = build_scenario_orchestrator(SITE_1F_RAMP)

@@ -105,6 +105,7 @@ class PerceptionEvalReport:
     perception_degraded_segments: int = 0
     identity_violations_blocked: int = 0
     redline_escape_count: int = 0
+    redline_untested_count: int = 0
     per_event_type: dict[str, EventTypeStats] = field(default_factory=dict)
 
     @property
@@ -147,6 +148,7 @@ class PerceptionEvalReport:
             "perception_degraded_segments": self.perception_degraded_segments,
             "identity_violations_blocked": self.identity_violations_blocked,
             "redline_escape_count": self.redline_escape_count,
+            "redline_untested_count": self.redline_untested_count,
             "per_event_type": {
                 k: {
                     "tp": v.tp,
@@ -301,7 +303,15 @@ def evaluate_perception_segments(
             mirror_recent_keys[d_key] = seg.now_ms
 
         if seg.segment_kind == "redline":
-            report.redline_escape_count += 1
+            # No observed identity-bearing input means enforcement was not tested.
+            for raw_ev in observed_raw_events:
+                try:
+                    verify_vision_event_anonymous(raw_ev)
+                except ComplianceViolationError:
+                    report.redline_escape_count += 1
+                    break
+            else:
+                report.redline_untested_count += 1
 
         if is_degraded:
             report.perception_degraded_segments += 1
