@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import sqlite3
 import time
 from collections.abc import Callable
 from contextlib import asynccontextmanager
@@ -18,15 +19,18 @@ from functools import partial
 from pathlib import Path
 from threading import Lock
 from typing import Annotated, Any
+from uuid import uuid4
 
 from anyio import CapacityLimiter, to_thread
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
-from contracts.models import HallQueryRequest, QueueCallRecord, TimingPlanOption
+from contracts.models import AuditLogEntry, HallQueryRequest, QueueCallRecord, TimingPlanOption
+from hall_service.queue_service import DualSourceQueueService, QueueAttempt
 
 from .access import OperatorAccess
+from .audit_store import SQLiteAuditLogStore
 
 _TEMPLATE_DIR = Path(__file__).parent / "templates"
 _LOGGER = logging.getLogger(__name__)
@@ -45,6 +49,10 @@ class ManualCallBody(BaseModel):
     ticket_no: str = Field(min_length=1, max_length=16)
     window_id: str = Field(min_length=1, max_length=16)
     operator_id: str = Field(min_length=1, max_length=32)
+
+
+class QueueRetryBody(BaseModel):
+    confirmed: bool = False
 
 
 class EstopBody(BaseModel):
@@ -303,12 +311,46 @@ def create_app(
 
     @app.post("/api/queue/next")
     def queue_next() -> JSONResponse:
+        return _dispatch_queue_call()
+
+    @app.post("/api/queue/retry/{ticket_no}")
+    def queue_retry(ticket_no: str, body: QueueRetryBody) -> JSONResponse:
+        if not body.confirmed:
+            raise HTTPException(status_code=409, detail="请先核对上一轮没有完成播报")
+        return _dispatch_queue_call(retry_ticket=ticket_no)
+
+    def _dispatch_queue_call(retry_ticket: str | None = None) -> JSONResponse:
         orch = _require_orchestrator()
         _check_command_admission()
-        record = _invoke(orch.handle_queue_call, _now_ms())
-        if record is None:
-            return JSONResponse({"called": False, "detail": "当前没有待叫号票号"})
-        return JSONResponse({"called": True, **_record_payload(record)})
+        queue = app.state.queue_service
+        store = app.state.audit_store
+        if not isinstance(queue, DualSourceQueueService) or not isinstance(store, SQLiteAuditLogStore):
+            raise HTTPException(status_code=503, detail="叫号队列或本地审计未装配")
+        when = _now_ms()
+        with queue.track_attempt(retry_ticket) as attempt, store.capture_queue_receipts() as receipts:
+            try:
+                record = _invoke(orch.handle_queue_call, when)
+            except HTTPException as exc:
+                record = attempt.record
+                if exc.status_code != 409 or record is None:
+                    raise
+                queue.finish_attempt(attempt, retry_reason="INTERRUPTED")
+                event_id = _log_interrupted_call(orch, store, record, when)
+                return JSONResponse(
+                    _queue_outcome(
+                        "INTERRUPTED", record,
+                        detail=f"{exc.detail}；票号已保留，请核对后重试",
+                        retryable=True, audit_event_id=event_id,
+                    ),
+                    status_code=409,
+                )
+
+            if record is not None:
+                return _complete_queue_call(queue, attempt, record, receipts)
+
+        if retry_ticket is not None:
+            raise HTTPException(status_code=404, detail="该票当前不在待重试列表")
+        return JSONResponse(_queue_outcome("EMPTY", detail="当前没有待叫号票号"))
 
     @app.get("/api/queue/status")
     def queue_status() -> dict[str, Any]:
@@ -320,6 +362,10 @@ def create_app(
             "pending_manual": queue.pending_manual_count(),
             "last_source": queue.last_source.value if queue.last_source else None,
             "last_error": queue.last_error,
+            "pending_retries": [
+                {**_record_payload(record), "status": status}
+                for record, status in queue.pending_retries()
+            ],
         }
 
     # ---- 04-02 日志与复核 -------------------------------------------------
@@ -439,6 +485,62 @@ def create_app(
             return
 
     return app
+
+
+def _complete_queue_call(
+    queue: DualSourceQueueService, attempt: QueueAttempt, record: QueueCallRecord,
+    receipts: list[AuditLogEntry],
+) -> JSONResponse:
+    retained = attempt.record == record
+    receipt = receipts[0] if len(receipts) == 1 and retained else None
+    event_id = receipt.event_id if receipt is not None else None
+    if receipt is not None and receipt.result == "CALLED":
+        queue.finish_attempt(attempt, retry_reason=None)
+        return JSONResponse(_queue_outcome("CALLED", record, audit_event_id=event_id))
+    if receipt is not None and receipt.result == "AUDIO_FAIL":
+        queue.finish_attempt(attempt, retry_reason="AUDIO_FAIL")
+        return JSONResponse(_queue_outcome(
+            "AUDIO_FAIL", record, detail="播报未受理，票号已保留，请核对后重试",
+            retryable=True, audit_event_id=event_id,
+        ))
+    return JSONResponse(_queue_outcome(
+        "UNCONFIRMED", record,
+        detail="未取得本次播报的审计回执，请核对设备和待重试列表",
+        retryable=retained,
+    ))
+
+
+def _log_interrupted_call(
+    orch: Any, store: SQLiteAuditLogStore, record: QueueCallRecord, when: int
+) -> str | None:
+    event_id = f"evt_{uuid4().hex[:12]}"
+    entry = AuditLogEntry(
+        event_id=event_id, timestamp_ms=when, site_id=orch.config.site_id, scene=orch.scene,
+        category="queue_call", summary=f"叫号中断，已保留票号 {record.ticket_no}",
+        result="INTERRUPTED", human_review_required=True,
+        metadata={
+            "ticket_no": record.ticket_no, "window_id": record.window_id,
+            "source": record.source.value,
+        },
+    )
+    try:
+        return event_id if store.append_event(entry) else None
+    except sqlite3.Error:
+        _LOGGER.exception("叫号中断已保留，写入中断审计失败")
+        return None
+
+
+def _queue_outcome(
+    status: str, record: QueueCallRecord | None = None, *, detail: str = "",
+    retryable: bool = False, audit_event_id: str | None = None,
+) -> dict[str, Any]:
+    audio = {"CALLED": True, "AUDIO_FAIL": False}.get(status)
+    return {
+        "status": status, "taken": record is not None, "called": audio is True,
+        "audio_accepted": audio, "retryable": retryable,
+        "audit_event_id": audit_event_id, "detail": detail,
+        **(_record_payload(record) if record is not None else {}),
+    }
 
 
 def _record_payload(record: QueueCallRecord, *, pending: int | None = None) -> dict[str, Any]:

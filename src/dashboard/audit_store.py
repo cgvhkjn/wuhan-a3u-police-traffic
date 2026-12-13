@@ -14,7 +14,9 @@ import re
 import sqlite3
 import string
 import threading
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
@@ -93,6 +95,9 @@ class SQLiteAuditLogStore:
         self._batch_size = max(1, int(batch_size))
         self._lock = threading.Lock()
         self._sync_lock = threading.Lock()
+        self._queue_receipts: ContextVar[list[AuditLogEntry] | None] = ContextVar(
+            "queue_receipts", default=None
+        )
         self._conn = sqlite3.connect(
             str(self._path), check_same_thread=False, timeout=busy_timeout_ms / 1000
         )
@@ -108,7 +113,21 @@ class SQLiteAuditLogStore:
     def append_event(self, entry: AuditLogEntry) -> bool:
         """按 `event_id` 幂等写入，返回是否为新写入记录。"""
         with self._lock, self._conn:
-            return self._insert_event(entry)
+            inserted = self._insert_event(entry)
+        captures = self._queue_receipts.get()
+        if inserted and captures is not None and entry.category == "queue_call":
+            captures.append(entry)
+        return inserted
+
+    @contextmanager
+    def capture_queue_receipts(self) -> Iterator[list[AuditLogEntry]]:
+        """捕获本次同步请求内已持久化的叫号审计，避免按时间戳猜测回执。"""
+        receipts: list[AuditLogEntry] = []
+        token = self._queue_receipts.set(receipts)
+        try:
+            yield receipts
+        finally:
+            self._queue_receipts.reset(token)
 
     def _insert_event(self, entry: AuditLogEntry) -> bool:
         clean = _event_payload(entry)

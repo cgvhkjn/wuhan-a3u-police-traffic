@@ -14,11 +14,11 @@ from os import environ
 from pathlib import Path
 from subprocess import run
 from sys import executable
-from threading import Event
+from threading import Barrier, Event
 
 import pytest
 
-from contracts.models import HallQueryRequest, QueueSource, SceneMode
+from contracts.models import HallQueryRequest, QueueCallRecord, QueueSource, SceneMode
 from contracts.ports import PerceptionPort
 from dashboard.audit_store import SQLiteAuditLogStore
 from hall_service import ApprovedKnowledgeBase, DualSourceQueueService, load_default_knowledge_base
@@ -37,6 +37,7 @@ from tests.fakes.in_memory_ports import (
     FakeSignalSourcePort,
     FakeTimingAdvisorPort,
 )
+from tests.scenarios.helpers import SITE_1F_RAMP, SITE_8F_HALL, build_scenario_orchestrator
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -136,6 +137,7 @@ def test_dashboard_drives_orchestrator_and_locks_on_estop(runtime, dashboard_api
         client.post("/api/queue/manual", json={"ticket_no": "B020", "window_id": "W02", "operator_id": "staff_09"})
         called = client.post("/api/queue/next")
         assert called.json()["called"] is True
+        assert called.json()["audio_accepted"] is True
         assert called.json()["ticket_no"] == "B020"
 
         snapshot = client.get("/api/snapshot").json()
@@ -163,6 +165,147 @@ def test_dashboard_drives_orchestrator_and_locks_on_estop(runtime, dashboard_api
         )
         assert recovered.json()["recovered"] is True
         assert recovered.json()["scene"] == SceneMode.IDLE.value
+
+
+@pytest.fixture(params=[SITE_1F_RAMP, SITE_8F_HALL], ids=["1f", "8f"])
+def m1_queue_runtime(request, tmp_path):
+    config = load_site_config(request.param)
+    queue = DualSourceQueueService(allowed_windows=[window.window_id for window in config.windows])
+    audio = FakeAudioPort(tts_available=False)
+    with SQLiteAuditLogStore(tmp_path / "m1-audit.db") as store:
+        orch, _ports = build_scenario_orchestrator(
+            request.param, port_overrides={"queue": queue, "audit": store, "audio": audio}
+        )
+        yield orch, store, queue, audio
+
+
+@pytest.mark.parametrize("source", [QueueSource.API, QueueSource.MANUAL])
+def test_m1_call_failure_can_be_retried_without_redialing_success(
+    m1_queue_runtime, dashboard_api, monkeypatch, source,
+) -> None:
+    create_app, TestClient = dashboard_api
+    orch, store, queue, audio = m1_queue_runtime
+    carrier = QueueCallRecord(
+        ticket_no="A123", window_id="W01", timestamp_ms=1000, source=source,
+    )
+    if source == QueueSource.API:
+        monkeypatch.setattr(queue, "_fetch_from_api", lambda: carrier)
+    else:
+        queue.submit_manual_call(carrier.ticket_no, carrier.window_id, "staff_01", 1000)
+
+    app = create_app(orchestrator=orch, audit_store=store, queue_service=queue)
+    with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50000)) as client:
+        failed = client.post("/api/queue/next")
+        assert failed.status_code == 200
+        assert failed.json()["taken"] and not failed.json()["called"]
+        assert failed.json()["audio_accepted"] is False
+        assert failed.json()["status"] == "AUDIO_FAIL"
+        audited = store.query_recent(limit=1, category="queue_call")[0]
+        assert failed.json()["audit_event_id"] == audited["event_id"]
+        assert audited["result"] == "AUDIO_FAIL"
+        pending, = client.get("/api/queue/status").json()["pending_retries"]
+        assert pending["ticket_no"] == carrier.ticket_no and pending["source"] == source.value
+        assert client.post("/api/queue/next").json()["status"] == "EMPTY"
+        assert client.post("/api/queue/retry/A123", json={}).status_code == 409
+        assert len(audio.tts_calls) == 1
+
+        audio.tts_available = True
+        retried = client.post("/api/queue/retry/A123", json={"confirmed": True}).json()
+        assert retried["status"] == "CALLED" and retried["called"] and retried["audio_accepted"]
+        assert retried["source"] == source.value
+        assert client.get("/api/queue/status").json()["pending_retries"] == []
+        assert client.post("/api/queue/retry/A123", json={"confirmed": True}).status_code == 404
+        duplicate = client.post("/api/queue/manual", json={
+            "ticket_no": "A123", "window_id": "W01", "operator_id": "staff_01",
+        })
+        assert duplicate.status_code == 400
+        assert client.post("/api/queue/next").json()["status"] == "EMPTY"
+        assert len(audio.tts_calls) == 2
+
+
+def test_m1_takeover_keeps_ticket_for_retry_after_recovery(
+    m1_queue_runtime, dashboard_api, monkeypatch,
+) -> None:
+    create_app, TestClient = dashboard_api
+    orch, store, queue, audio = m1_queue_runtime
+    audio.tts_available = True
+    queue.submit_manual_call("B321", "W01", "staff_01", 1000)
+    started, release = Event(), Event()
+
+    def slow_api():
+        started.set()
+        assert release.wait(5)
+
+    monkeypatch.setattr(queue, "_fetch_from_api", slow_api)
+    app = create_app(orchestrator=orch, audit_store=store, queue_service=queue)
+    with (
+        TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50000)) as client,
+        ThreadPoolExecutor(max_workers=1) as worker,
+    ):
+        firing = worker.submit(client.post, "/api/queue/next")
+        try:
+            assert started.wait(3)
+            orch.takeover_manual("staff_01", "仿真接管", now_ms=1001)
+        finally:
+            release.set()
+        interrupted = firing.result(timeout=3)
+        assert interrupted.status_code == 409
+        assert interrupted.json()["status"] == "INTERRUPTED"
+        assert interrupted.json()["ticket_no"] == "B321"
+        assert store.query_recent(limit=1, category="queue_call")[0]["result"] == "INTERRUPTED"
+        assert audio.tts_calls == []
+        assert client.post("/api/queue/retry/B321", json={"confirmed": True}).status_code == 409
+        assert client.post("/api/recovery", json={}).json()["recovered"]
+        retried = client.post("/api/queue/retry/B321", json={"confirmed": True})
+        assert retried.json()["status"] == "CALLED"
+        assert len(audio.tts_calls) == 1
+
+
+def test_queue_does_not_report_success_without_correlated_receipt(
+    runtime, dashboard_api, monkeypatch,
+) -> None:
+    create_app, TestClient = dashboard_api
+    orch, store, queue, _safety = runtime
+    queue.submit_manual_call("A123", "W01", "staff_01", 1000)
+    monkeypatch.setattr(store, "append_event", lambda entry: True)
+    app = create_app(orchestrator=orch, audit_store=store, queue_service=queue)
+    with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50000)) as client:
+        result = client.post("/api/queue/next").json()
+        assert result["taken"] and not result["called"]
+        assert result["audio_accepted"] is None and result["status"] == "UNCONFIRMED"
+        pending, = client.get("/api/queue/status").json()["pending_retries"]
+        assert pending["ticket_no"] == "A123" and pending["status"] == "UNCONFIRMED"
+        assert client.post("/api/queue/next").json()["status"] == "EMPTY"
+
+
+def test_concurrent_calls_at_same_timestamp_keep_their_own_receipts(
+    runtime, dashboard_api, monkeypatch,
+) -> None:
+    create_app, TestClient = dashboard_api
+    orch, store, queue, _safety = runtime
+    simultaneous = Barrier(2, timeout=4)
+    for ticket in ("A101", "A102"):
+        queue.submit_manual_call(ticket, "W01", "staff_01", 1000)
+
+    def speak_only(*, trace_prefix: str, **_kwargs):
+        simultaneous.wait()
+        return trace_prefix.endswith("A102"), trace_prefix, "simulation"
+
+    monkeypatch.setattr("dashboard.app._now_ms", lambda: 1001)
+    monkeypatch.setattr(orch.executor, "speak_only", speak_only)
+    app = create_app(orchestrator=orch, audit_store=store, queue_service=queue)
+    with (
+        TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50000)) as client,
+        ThreadPoolExecutor(max_workers=2) as callers,
+    ):
+        requests = [callers.submit(client.post, "/api/queue/next") for _ in range(2)]
+        results = {row["ticket_no"]: row for row in (req.result(5).json() for req in requests)}
+    assert {ticket: row["status"] for ticket, row in results.items()} == {
+        "A101": "AUDIO_FAIL", "A102": "CALLED",
+    }
+    rows = {row["event_id"]: row for row in store.query_recent(category="queue_call")}
+    for ticket, result in results.items():
+        assert ticket in rows[result["audit_event_id"]]["summary"]
 
 
 @pytest.mark.parametrize("operation", ["queue", "hall"])

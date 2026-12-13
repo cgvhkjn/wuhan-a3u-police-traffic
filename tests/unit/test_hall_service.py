@@ -305,7 +305,8 @@ def test_queue_dedup_window_suppresses_repeat_call() -> None:
     queue = _make_queue(dedup_window_ms=30_000)
     queue.submit_manual_call("B007", "1", "staff_02", 1_000)
     assert queue.fetch_next_call() is not None
-    queue.submit_manual_call("B007", "1", "staff_02", 2_000)
+    with pytest.raises(QueueValidationError, match="近期已叫号"):
+        queue.submit_manual_call("B007", "1", "staff_02", 2_000)
     assert queue.fetch_next_call() is None, "同一票号在去重窗口内不得重复播报"
 
 

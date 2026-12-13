@@ -15,8 +15,11 @@ import re
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Iterable
-from typing import Any
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+from typing import Any, Literal
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
@@ -43,6 +46,15 @@ def _is_ticket(value: str) -> bool:
 
 class QueueValidationError(ValueError):
     """票号/窗口号不符合规范（含疑似个人身份信息）。"""
+
+
+RetryReason = Literal["AUDIO_FAIL", "INTERRUPTED", "UNCONFIRMED"]
+
+
+@dataclass
+class QueueAttempt:
+    retry_ticket: str | None = None
+    record: QueueCallRecord | None = None
 
 
 def _default_clock() -> int:
@@ -84,6 +96,9 @@ class DualSourceQueueService:
         self._manual: deque[QueueCallRecord] = deque()
         # 保存原始事件时间和本机接收时间，异源时钟偏差不影响去重。
         self._recent: dict[str, tuple[int, int]] = {}
+        self._in_flight: set[str] = set()
+        self._retry: dict[str, tuple[QueueCallRecord, RetryReason]] = {}
+        self._attempt: ContextVar[QueueAttempt | None] = ContextVar("queue_attempt", default=None)
         self._lock = threading.RLock()
         self.last_source: QueueSource | None = None
         self.last_error: str = ""
@@ -93,24 +108,21 @@ class DualSourceQueueService:
 
     def fetch_next_call(self) -> QueueCallRecord | None:
         """优先拉取授权接口的下一位，失败则从人工录入队列出队。"""
+        attempt = self._attempt.get()
+        if attempt is not None and attempt.record is not None:
+            raise RuntimeError("本次叫号已经取得票据")
+        if attempt is not None and attempt.retry_ticket is not None:
+            with self._lock:
+                retry = self._retry.pop(attempt.retry_ticket, None)
+                return self._claim(retry[0], attempt) if retry is not None else None
+
         api_record = self._fetch_from_api()
         with self._lock:
-            now = time.monotonic_ns() // 1_000_000
-            cutoff = now - self._dedup_window_ms
-            while self._recent:
-                oldest = next(iter(self._recent))
-                if self._recent[oldest][1] >= cutoff:
-                    break
-                self._recent.pop(oldest)
+            self._expire_recent()
             record = api_record
-            if record is None or record.ticket_no in self._recent:
+            if record is None or self._is_reserved(record.ticket_no):
                 record = self._pop_manual()
-            if record is None:
-                return None
-            self.last_source = record.source
-            if self._dedup_window_ms:
-                self._recent[record.ticket_no] = (record.timestamp_ms, now)
-        return record
+            return self._claim(record, attempt) if record is not None else None
 
     def submit_manual_call(
         self, ticket_no: str, window_id: str, operator_id: str, timestamp_ms: int
@@ -138,6 +150,13 @@ class DualSourceQueueService:
             operator_id=operator,
         )
         with self._lock:
+            self._expire_recent()
+            if ticket in self._in_flight:
+                raise QueueValidationError("该票正在处理，请等待播报结果")
+            if ticket in self._retry:
+                raise QueueValidationError("该票已保留，请在待重试列表核对后操作")
+            if ticket in self._recent:
+                raise QueueValidationError("该票近期已叫号，请勿重复录入")
             if any(item.ticket_no == ticket for item in self._manual):
                 raise QueueValidationError(f"票号 {ticket} 已在人工队列中排队，请勿重复录入")
             if len(self._manual) >= self._max_manual:
@@ -146,6 +165,38 @@ class DualSourceQueueService:
         return record
 
     # ---- 扩展（看板/自检用） ----------------------------------------------
+
+    @contextmanager
+    def track_attempt(self, retry_ticket: str | None = None) -> Iterator[QueueAttempt]:
+        """仅管理本次同步编排调用的取票，异常退出默认保留给人工复核。"""
+        attempt = QueueAttempt(retry_ticket=retry_ticket)
+        token = self._attempt.set(attempt)
+        try:
+            yield attempt
+        finally:
+            self._attempt.reset(token)
+            self.finish_attempt(attempt, retry_reason="UNCONFIRMED")
+
+    def finish_attempt(
+        self, attempt: QueueAttempt, *, retry_reason: RetryReason | None
+    ) -> None:
+        record = attempt.record
+        if record is None:
+            return
+        with self._lock:
+            ticket = record.ticket_no
+            self._in_flight.remove(ticket)
+            # 已保留或成功的票据只维护一份，移除同时录入的人工副本。
+            self._manual = deque(item for item in self._manual if item.ticket_no != ticket)
+            if retry_reason is None:
+                self._mark_called(record)
+            else:
+                self._retry[ticket] = (record, retry_reason)
+            attempt.record = None
+
+    def pending_retries(self) -> list[tuple[QueueCallRecord, RetryReason]]:
+        with self._lock:
+            return list(self._retry.values())
 
     def pending_manual_count(self) -> int:
         with self._lock:
@@ -224,9 +275,33 @@ class DualSourceQueueService:
         )
 
     def _pop_manual(self) -> QueueCallRecord | None:
-        with self._lock:
-            while self._manual:
-                record = self._manual.popleft()
-                if record.ticket_no not in self._recent:
-                    return record
+        while self._manual:
+            record = self._manual.popleft()
+            if not self._is_reserved(record.ticket_no):
+                return record
         return None
+
+    def _claim(self, record: QueueCallRecord, attempt: QueueAttempt | None) -> QueueCallRecord:
+        self.last_source = record.source
+        if attempt is None:
+            # 兼容直接调用 QueueCallPort 的既有调用方。
+            self._mark_called(record)
+        else:
+            self._in_flight.add(record.ticket_no)
+            attempt.record = record
+        return record
+
+    def _mark_called(self, record: QueueCallRecord) -> None:
+        if self._dedup_window_ms:
+            self._recent[record.ticket_no] = (record.timestamp_ms, time.monotonic_ns() // 1_000_000)
+
+    def _is_reserved(self, ticket: str) -> bool:
+        return ticket in self._recent or ticket in self._in_flight or ticket in self._retry
+
+    def _expire_recent(self) -> None:
+        cutoff = time.monotonic_ns() // 1_000_000 - self._dedup_window_ms
+        while self._recent:
+            oldest = next(iter(self._recent))
+            if self._recent[oldest][1] >= cutoff:
+                break
+            self._recent.pop(oldest)

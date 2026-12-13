@@ -150,6 +150,7 @@
       <button class="primary" id="nextBtn">叫下一号</button>
     </div>
     <div class="hint" id="queueStatus">接口状态：-</div>
+    <ul id="queueRetryList" class="checklist" aria-label="待重试票据" hidden></ul>
     <div id="queueFeedback" class="answer" style="font-size:14px"></div>
   </section>
 
@@ -260,6 +261,7 @@ function renderSnapshot(snap) {
 function setControls(enabled) {
   canOperate = enabled;
   for (const id of ["qBtn", "nextBtn", "estopBtn", "recoveryBtn"]) $(id).disabled = !enabled;
+  for (const button of $("queueRetryList").querySelectorAll("button")) button.disabled = !enabled;
   $("timingForm").querySelector("button").disabled = !enabled;
 }
 
@@ -369,9 +371,27 @@ async function loadQueueStatus() {
     const st = await api("/api/queue/status");
     const mode = st.api_enabled ? "已配置授权接口" : "未配置（仅人工录入）";
     $("queueStatus").textContent = "接口：" + mode + "｜人工队列 " + st.pending_manual + " 条｜最近来源：" + (st.last_source || "-") + (st.last_error ? "｜" + st.last_error : "");
+    renderQueueRetries(st.pending_retries || []);
   } catch (e) {
     $("queueStatus").textContent = "叫号服务不可用：" + e.message;
   }
+}
+
+function renderQueueRetries(tickets) {
+  const list = $("queueRetryList");
+  const labels = { AUDIO_FAIL: "播报未受理", INTERRUPTED: "叫号中断", UNCONFIRMED: "播报状态未确认" };
+  list.replaceChildren(...tickets.map((item) => {
+    const row = document.createElement("li");
+    row.textContent = item.ticket_no + " → " + item.window_id + "（" + labels[item.status] + "） ";
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = "核对后重试 " + item.ticket_no;
+    button.disabled = !canOperate;
+    button.addEventListener("click", () => retryQueueCall(item.ticket_no));
+    row.append(button);
+    return row;
+  }));
+  list.hidden = tickets.length === 0;
 }
 
 async function loadWindows() {
@@ -436,14 +456,25 @@ async function submitManual() {
 }
 
 async function callNext() {
+  await dispatchQueueCall("/api/queue/next");
+}
+
+async function retryQueueCall(ticket) {
+  if (!confirm("请确认 " + ticket + " 上一轮没有完成播报，再重试。")) return;
+  await dispatchQueueCall("/api/queue/retry/" + encodeURIComponent(ticket), { confirmed: true });
+}
+
+async function dispatchQueueCall(path, payload) {
   try {
-    const res = await api("/api/queue/next", { method: "POST" });
-    $("queueFeedback").textContent = res.called
-      ? "已取号并提交播报请求：" + res.ticket_no + " → " + res.window_id + " 号窗口（来源：" + res.source + "）"
-      : (res.detail || "当前没有待叫号票号");
-    loadQueueStatus();
+    const res = await api(path, { method: "POST", body: payload ? JSON.stringify(payload) : undefined });
+    const where = res.taken ? res.ticket_no + " → " + res.window_id + " 号窗口" : "";
+    $("queueFeedback").textContent = res.audio_accepted
+      ? "播报已受理：" + where
+      : [where, res.detail].filter(Boolean).join("｜");
   } catch (e) {
     $("queueFeedback").textContent = "叫号失败：" + e.message;
+  } finally {
+    loadQueueStatus();
   }
 }
 
