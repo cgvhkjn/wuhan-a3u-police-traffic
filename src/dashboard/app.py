@@ -1,0 +1,625 @@
+"""04-02 本地复核看板 + WH-B1/WH-B2 后端服务（FastAPI）。
+
+接口分层（重要）：看板只调用 `MissionOrchestrator` 的公开方法，绝不直接调用
+`src/adapters/` 的硬件接口，否则会绕过状态机的合规仲裁与急停联锁。
+`orchestrator` 允许为 None，此时看板退化为"日志与知识库只读模式"，
+用于没有真机/未完成集成的联调阶段。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import sqlite3
+import time
+from collections.abc import Callable
+from contextlib import asynccontextmanager
+from functools import partial
+from pathlib import Path
+from threading import Lock
+from typing import Annotated, Any
+from uuid import uuid4
+
+from anyio import CapacityLimiter, to_thread
+from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from pydantic import BaseModel, Field
+
+from contracts.models import AuditLogEntry, HallQueryRequest, QueueCallRecord, TimingPlanOption
+from hall_service.queue_service import DualSourceQueueService, QueueAttempt
+
+from .access import OperatorAccess
+from .audit_store import SQLiteAuditLogStore
+
+_TEMPLATE_DIR = Path(__file__).parent / "templates"
+_LOGGER = logging.getLogger(__name__)
+
+
+def _now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+class HallQueryBody(BaseModel):
+    query_text: str = Field(min_length=1, max_length=200)
+    session_id: str = Field(default="dashboard", max_length=64)
+
+
+class ManualCallBody(BaseModel):
+    ticket_no: str = Field(min_length=1, max_length=16)
+    window_id: str = Field(min_length=1, max_length=16)
+    operator_id: str = Field(min_length=1, max_length=32)
+
+
+class QueueRetryBody(BaseModel):
+    confirmed: bool = False
+
+
+class EstopBody(BaseModel):
+    operator_id: str = Field(default="dashboard_operator", pattern=r"^[A-Za-z][A-Za-z0-9_-]{0,31}$")
+    reason: str = Field(default="看板人工触发急停", max_length=100)
+
+
+class RecoveryBody(BaseModel):
+    operator_id: str = Field(default="dashboard_operator", pattern=r"^[A-Za-z][A-Za-z0-9_-]{0,31}$")
+    note: str = Field(default="人工确认现场安全", max_length=200)
+
+
+class TimingBody(BaseModel):
+    intersection_id: str = Field(min_length=1, max_length=64)
+    period_label: str = Field(min_length=1, max_length=64)
+
+
+class ReviewBody(BaseModel):
+    operator_id: str = Field(pattern=r"^[A-Za-z][A-Za-z0-9_-]{0,31}$")
+
+
+def create_app(
+    *,
+    orchestrator: Any = None,
+    audit_store: Any = None,
+    knowledge_base: Any = None,
+    queue_service: Any = None,
+    live_interval_s: float = 2.0,
+    sync_interval_s: float = 5.0,
+    timing_plans: tuple[TimingPlanOption, ...] = (),
+    frame_path: str | Path | None = None,
+    frame_max_age_s: float = 10.0,
+    operator_credentials: tuple[str, str] | None = None,
+    mode_label: str = "",
+    reset_simulated_estop: Callable[[], None] | None = None,
+    owns_audit_store: bool = False,
+) -> FastAPI:
+    # 急停使用独立容量，叫号、检索或普通请求占满工作线程后仍可受理。
+    emergency_capacity = CapacityLimiter(1)
+    emergency_lock = Lock()
+    emergency_pending = 0
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        stop = asyncio.Event()
+
+        async def retry_pending() -> None:
+            while not stop.is_set():
+                try:
+                    await asyncio.to_thread(audit_store.sync_pending)
+                except Exception:
+                    _LOGGER.exception("后台审计补传失败，将在下一轮重试")
+                try:
+                    await asyncio.wait_for(stop.wait(), timeout=sync_interval_s)
+                except asyncio.TimeoutError:
+                    pass
+
+        task = None
+        if getattr(audit_store, "sync_enabled", False) and sync_interval_s > 0:
+            task = asyncio.create_task(retry_pending())
+        try:
+            yield
+        finally:
+            try:
+                if task is not None:
+                    stop.set()
+                    await task
+            finally:
+                if owns_audit_store and audit_store is not None:
+                    await asyncio.to_thread(audit_store.close)
+
+    source_frame = Path(frame_path).resolve() if frame_path else None
+    image_types = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png"}
+    plans_by_id = {plan.plan_id: plan for plan in timing_plans}
+    app = FastAPI(
+        title="车管大厅复核看板",
+        description="元苼具身智能挑战赛·武汉赛区赛题3：本地化复核看板与大厅业务后端",
+        version="0.1.0",
+        lifespan=lifespan,
+        docs_url=None,
+        redoc_url=None,
+    )
+    app.add_middleware(OperatorAccess, credentials=operator_credentials)
+    app.state.orchestrator = orchestrator
+    app.state.audit_store = audit_store
+    app.state.knowledge_base = knowledge_base
+    app.state.queue_service = queue_service
+    app.state.live_interval_s = max(0.5, float(live_interval_s))
+    app.state.timing = None
+
+    def _invoke(fn: Any, *args: Any, **kwargs: Any) -> Any:
+        """把状态机的运行时拒绝（急停锁定、人工接管）翻译成 409，而不是 500。"""
+        try:
+            return fn(*args, **kwargs)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    def _require_orchestrator() -> Any:
+        if app.state.orchestrator is None:
+            raise HTTPException(
+                status_code=503,
+                detail="编排器未装配：当前为只读看板模式，请注入 MissionOrchestrator 后再操作",
+            )
+        return app.state.orchestrator
+
+    def _operator(request: Request, fallback: str) -> str:
+        return getattr(request.state, "operator_id", fallback)
+
+    def _check_command_admission() -> None:
+        # 这里只保护看板的准入状态。慢调用由编排器在锁外执行，并在返回后校验急停代次。
+        with emergency_lock:
+            if emergency_pending:
+                raise HTTPException(status_code=409, detail="急停请求处理中")
+        store = app.state.audit_store
+        if store is not None and not store.health_check():
+            raise HTTPException(status_code=503, detail="本地审计不可写，暂无法执行业务操作")
+
+    # ---- 页面 -------------------------------------------------------------
+
+    @app.get("/", response_class=HTMLResponse)
+    def index() -> HTMLResponse:
+        page = _TEMPLATE_DIR / "index.html"
+        return HTMLResponse(page.read_text(encoding="utf-8"))
+
+    @app.get("/api/monitor/frame")
+    def monitor_frame() -> FileResponse:
+        if not source_frame:
+            raise HTTPException(status_code=404, detail="暂无经授权的本地画面")
+        try:
+            updated = source_frame.stat().st_mtime
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="暂无经授权的本地画面") from exc
+        if time.time() - updated > frame_max_age_s:
+            raise HTTPException(status_code=503, detail="本地画面已过期")
+        media_type = image_types.get(source_frame.suffix.lower())
+        if media_type is None:
+            raise HTTPException(status_code=404, detail="本地画面必须为 JPEG 或 PNG")
+        return FileResponse(source_frame, media_type=media_type, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/monitor/timing")
+    def monitor_timing(body: TimingBody) -> dict[str, Any]:
+        orch = _require_orchestrator()
+        _check_command_admission()
+        rec = _invoke(orch.handle_traffic_timing_step, body.intersection_id, body.period_label, _now_ms())
+        if not rec.simulation_only:
+            raise HTTPException(status_code=409, detail="只允许显示模拟配时方案")
+        plan = plans_by_id.get(rec.recommended_plan_id)
+        phases = [] if plan is None else [
+            {"label": "主路通行", "seconds": plan.main_green_sec},
+            {"label": "支路通行", "seconds": plan.branch_green_sec},
+            {"label": "行人通行", "seconds": plan.pedestrian_green_sec},
+        ]
+        if plan is not None:
+            remaining = plan.cycle_sec - sum(phase["seconds"] for phase in phases)
+            if remaining < 0:
+                phases = []
+            elif remaining:
+                phases.append({"label": "全红", "seconds": remaining})
+        result = {"recommendation": rec.model_dump(mode="json"), "phases": phases}
+        app.state.timing = result
+        return result
+
+    # ---- 健康与状态 -------------------------------------------------------
+
+    @app.get("/api/health")
+    def health() -> dict[str, Any]:
+        store = app.state.audit_store
+        kb = app.state.knowledge_base
+        audit_writable = store is not None and store.health_check()
+        try:
+            audit_stats = store.stats() if store is not None else {}
+        except sqlite3.Error:
+            audit_writable = False
+            audit_stats = {}
+        return {
+            "status": "degraded" if store is not None and not audit_writable else "ok",
+            "orchestrator_bound": app.state.orchestrator is not None,
+            "audit_store": audit_writable,
+            "audit_stats": audit_stats,
+            "kb_docs": getattr(kb, "doc_count", 0),
+            "queue_pending": (
+                app.state.queue_service.pending_manual_count()
+                if app.state.queue_service
+                else 0
+            ),
+        }
+
+    @app.get("/api/site")
+    def site_info() -> dict[str, Any]:
+        orch = app.state.orchestrator
+        if orch is None:
+            return {"site_id": "", "windows": []}
+        cfg = orch.config
+        return {
+            "site_id": cfg.site_id,
+            "site_name": cfg.site_name,
+            "robot_model": cfg.robot_model,
+            "mode": cfg.mode,
+            "network_mode": cfg.network_mode,
+            "windows": [
+                {"window_id": w.window_id, "label": w.label, "direction_hint": w.direction_hint}
+                for w in cfg.windows
+            ],
+        }
+
+    @app.get("/api/snapshot")
+    def snapshot() -> dict[str, Any]:
+        store = app.state.audit_store
+        base: dict[str, Any] = {
+            "scene": "UNBOUND",
+            "control_owner": "UNKNOWN",
+            "pending_audit_logs": store.pending_count() if store else 0,
+            "metrics": {},
+        }
+        if app.state.orchestrator is not None:
+            base.update(app.state.orchestrator.get_runtime_snapshot())
+        if store:
+            base["audit_stats"] = store.stats()
+            base["review_items"] = store.query_recent(limit=8, only_review=True)
+        base["timing"] = app.state.timing
+        base["mode_label"] = mode_label
+        base["orchestrator_bound"] = app.state.orchestrator is not None
+        base["synthetic_frame"] = reset_simulated_estop is not None
+        base["frame_configured"] = bool(
+            source_frame and source_frame.suffix.lower() in image_types
+        )
+        return base
+
+    # ---- WH-B1 大厅问答 ---------------------------------------------------
+
+    @app.post("/api/hall/query")
+    def hall_query(body: HallQueryBody) -> dict[str, Any]:
+        orch = _require_orchestrator()
+        _check_command_admission()
+        req = HallQueryRequest(
+            query_text=body.query_text, session_id=body.session_id, timestamp_ms=_now_ms()
+        )
+        result = _invoke(orch.handle_hall_query, req)
+        return {
+            "answer_text": result.answer_text,
+            "confidence": result.confidence,
+            "matched_doc_ids": result.matched_doc_ids,
+            "checklist_items": result.checklist_items,
+            "needs_human_review": result.needs_human_review,
+            "fallback_reason": result.fallback_reason,
+        }
+
+    # ---- WH-B2 双源叫号 ---------------------------------------------------
+
+    @app.post("/api/queue/manual")
+    def queue_manual(body: ManualCallBody, request: Request) -> dict[str, Any]:
+        queue = app.state.queue_service
+        if queue is None:
+            raise HTTPException(status_code=503, detail="叫号服务未装配")
+        try:
+            record = queue.submit_manual_call(
+                ticket_no=body.ticket_no,
+                window_id=body.window_id,
+                operator_id=_operator(request, body.operator_id),
+                timestamp_ms=_now_ms(),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return _record_payload(record, pending=queue.pending_manual_count())
+
+    @app.post("/api/queue/next")
+    def queue_next() -> JSONResponse:
+        return _dispatch_queue_call()
+
+    @app.post("/api/queue/retry/{ticket_no}")
+    def queue_retry(ticket_no: str, body: QueueRetryBody) -> JSONResponse:
+        if not body.confirmed:
+            raise HTTPException(status_code=409, detail="请先核对上一轮没有完成播报")
+        return _dispatch_queue_call(retry_ticket=ticket_no)
+
+    def _dispatch_queue_call(retry_ticket: str | None = None) -> JSONResponse:
+        orch = _require_orchestrator()
+        _check_command_admission()
+        queue = app.state.queue_service
+        store = app.state.audit_store
+        if not isinstance(queue, DualSourceQueueService) or not isinstance(store, SQLiteAuditLogStore):
+            raise HTTPException(status_code=503, detail="叫号队列或本地审计未装配")
+        when = _now_ms()
+        with queue.track_attempt(retry_ticket) as attempt, store.capture_queue_receipts() as receipts:
+            try:
+                record = _invoke(orch.handle_queue_call, when)
+            except HTTPException as exc:
+                record = attempt.record
+                if exc.status_code != 409 or record is None:
+                    raise
+                queue.finish_attempt(attempt, retry_reason="INTERRUPTED")
+                event_id = _log_interrupted_call(orch, store, record, when)
+                return JSONResponse(
+                    _queue_outcome(
+                        "INTERRUPTED", record,
+                        detail=f"{exc.detail}；票号已保留，请核对后重试",
+                        retryable=True, audit_event_id=event_id,
+                    ),
+                    status_code=409,
+                )
+
+            if record is not None:
+                return _complete_queue_call(queue, attempt, record, receipts)
+
+        if retry_ticket is not None:
+            raise HTTPException(status_code=404, detail="该票当前不在待重试列表")
+        return JSONResponse(_queue_outcome("EMPTY", detail="当前没有待叫号票号"))
+
+    @app.get("/api/queue/status")
+    def queue_status() -> dict[str, Any]:
+        queue = app.state.queue_service
+        if queue is None:
+            raise HTTPException(status_code=503, detail="叫号服务未装配")
+        return {
+            "api_enabled": queue.api_enabled,
+            "pending_manual": queue.pending_manual_count(),
+            "last_source": queue.last_source.value if queue.last_source else None,
+            "last_error": queue.last_error,
+            "pending_retries": [
+                {**_record_payload(record), "status": status}
+                for record, status in queue.pending_retries()
+            ],
+        }
+
+    # ---- 04-02 日志与复核 -------------------------------------------------
+
+    @app.get("/api/audit/recent")
+    def audit_recent(
+        limit: Annotated[int, Query(ge=1, le=500)] = 30, only_pending: bool = False
+    ) -> dict[str, Any]:
+        store = app.state.audit_store
+        if store is None:
+            raise HTTPException(status_code=503, detail="日志库未装配")
+        return {
+            "stats": store.stats(),
+            "items": store.query_recent(limit=limit, only_pending=only_pending),
+        }
+
+    @app.post("/api/audit/sync")
+    def audit_sync() -> dict[str, Any]:
+        store = app.state.audit_store
+        if store is None:
+            raise HTTPException(status_code=503, detail="日志库未装配")
+        synced = store.sync_pending()
+        return {
+            "synced": synced, "pending": store.pending_count(), "configured": store.sync_enabled,
+        }
+
+    @app.post("/api/audit/review/{event_id}/ack")
+    def review_ack(event_id: str, body: ReviewBody, request: Request) -> dict[str, str]:
+        store = app.state.audit_store
+        if store is None:
+            raise HTTPException(status_code=503, detail="日志库未装配")
+        status = store.acknowledge_review(event_id, _operator(request, body.operator_id), _now_ms())
+        if status == "not_found":
+            raise HTTPException(status_code=404, detail="没有找到需要人工复核的记录")
+        return {"status": status}
+
+    # ---- 安全：急停与恢复（仅经编排器） -----------------------------------
+
+    @app.post("/api/estop")
+    async def estop(body: EstopBody, request: Request) -> dict[str, Any]:
+        nonlocal emergency_pending
+        orch = _require_orchestrator()
+        operator_id = _operator(request, body.operator_id)
+        with emergency_lock:
+            emergency_pending += 1
+        try:
+            return await to_thread.run_sync(
+                partial(_trigger_estop, orch, body.reason, operator_id), limiter=emergency_capacity
+            )
+        finally:
+            with emergency_lock:
+                emergency_pending -= 1
+
+    def _trigger_estop(orch: Any, reason: str, operator_id: str) -> dict[str, Any]:
+        when = _now_ms()
+        accepted = None
+        try:
+            _invoke(orch.trigger_estop, reason=reason, now_ms=when, operator_id=operator_id)
+            store = app.state.audit_store
+            events = store.query_recent(limit=1, category="estop") if store is not None else []
+            if events and events[0]["timestamp_ms"] == when:
+                accepted = events[0]["metadata"].get("software_estop_ok")
+        except sqlite3.Error:
+            _LOGGER.exception("无法通过本地审计确认软件急停回执")
+        return {
+            "scene": orch.scene.value, "control_owner": orch.control_owner.value,
+            "software_estop_accepted": accepted,
+        }
+
+    @app.post("/api/recovery")
+    def recovery(body: RecoveryBody, request: Request) -> dict[str, Any]:
+        orch = _require_orchestrator()
+        _check_command_admission()
+        if reset_simulated_estop is not None:
+            reset_simulated_estop()
+        ok = _invoke(
+            orch.confirm_recovery,
+            operator_id=_operator(request, body.operator_id),
+            note=body.note,
+            now_ms=_now_ms(),
+        )
+        return {
+            "recovered": ok,
+            "scene": orch.scene.value,
+            "control_owner": orch.control_owner.value,
+        }
+
+    # ---- 大屏实时推送 -----------------------------------------------------
+
+    @app.websocket("/ws/live")
+    async def live(ws: WebSocket) -> None:
+        def live_payload() -> dict[str, Any]:
+            payload = snapshot()
+            queue = app.state.queue_service
+            store = app.state.audit_store
+            payload["queue_pending"] = queue.pending_manual_count() if queue else 0
+            if store:
+                payload["recent"] = store.query_recent(limit=8)
+            return payload
+
+        await ws.accept()
+        interval = app.state.live_interval_s
+        try:
+            while True:
+                payload = await asyncio.to_thread(live_payload)
+                await ws.send_json(payload)
+                try:
+                    message = await asyncio.wait_for(ws.receive(), timeout=interval)
+                    if message["type"] == "websocket.disconnect":
+                        return
+                except asyncio.TimeoutError:
+                    pass
+        except (WebSocketDisconnect, RuntimeError):
+            return
+
+    return app
+
+
+def _complete_queue_call(
+    queue: DualSourceQueueService, attempt: QueueAttempt, record: QueueCallRecord,
+    receipts: list[AuditLogEntry],
+) -> JSONResponse:
+    retained = attempt.record == record
+    receipt = receipts[0] if len(receipts) == 1 and retained else None
+    event_id = receipt.event_id if receipt is not None else None
+    if receipt is not None and receipt.result == "CALLED":
+        queue.finish_attempt(attempt, retry_reason=None)
+        return JSONResponse(_queue_outcome("CALLED", record, audit_event_id=event_id))
+    if receipt is not None and receipt.result == "AUDIO_FAIL":
+        queue.finish_attempt(attempt, retry_reason="AUDIO_FAIL")
+        return JSONResponse(_queue_outcome(
+            "AUDIO_FAIL", record, detail="播报未受理，票号已保留，请核对后重试",
+            retryable=True, audit_event_id=event_id,
+        ))
+    return JSONResponse(_queue_outcome(
+        "UNCONFIRMED", record,
+        detail="未取得本次播报的审计回执，请核对设备和待重试列表",
+        retryable=retained,
+    ))
+
+
+def _log_interrupted_call(
+    orch: Any, store: SQLiteAuditLogStore, record: QueueCallRecord, when: int
+) -> str | None:
+    event_id = f"evt_{uuid4().hex[:12]}"
+    entry = AuditLogEntry(
+        event_id=event_id, timestamp_ms=when, site_id=orch.config.site_id, scene=orch.scene,
+        category="queue_call", summary=f"叫号中断，已保留票号 {record.ticket_no}",
+        result="INTERRUPTED", human_review_required=True,
+        metadata={
+            "ticket_no": record.ticket_no, "window_id": record.window_id,
+            "source": record.source.value,
+        },
+    )
+    try:
+        return event_id if store.append_event(entry) else None
+    except sqlite3.Error:
+        _LOGGER.exception("叫号中断已保留，写入中断审计失败")
+        return None
+
+
+def _queue_outcome(
+    status: str, record: QueueCallRecord | None = None, *, detail: str = "",
+    retryable: bool = False, audit_event_id: str | None = None,
+) -> dict[str, Any]:
+    audio = {"CALLED": True, "AUDIO_FAIL": False}.get(status)
+    return {
+        "status": status, "taken": record is not None, "called": audio is True,
+        "audio_accepted": audio, "retryable": retryable,
+        "audit_event_id": audit_event_id, "detail": detail,
+        **(_record_payload(record) if record is not None else {}),
+    }
+
+
+def _record_payload(record: QueueCallRecord, *, pending: int | None = None) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "ticket_no": record.ticket_no,
+        "window_id": record.window_id,
+        "source": record.source.value,
+        "timestamp_ms": record.timestamp_ms,
+        "operator_id": record.operator_id,
+    }
+    if pending is not None:
+        payload["pending_manual"] = pending
+    return payload
+
+
+def build_default_app() -> FastAPI:
+    """按环境变量装配默认应用，供 `uvicorn dashboard.app:build_default_app --factory` 启动。
+
+    环境变量：
+    - `AUDIT_DB`：SQLite 路径，默认 `runtime/audit.db`（已被 .gitignore 忽略）
+    - `QUEUE_API_URL`：授权叫号接口地址，缺省时只走人工录入通道
+    """
+    from hall_service import (
+        DualSourceQueueService,
+        load_default_knowledge_base,
+    )
+
+    from .audit_store import SQLiteAuditLogStore
+
+    demo = os.environ.get("HALL_DASHBOARD_DEMO") == "1"
+    user, password = os.environ.get("DASHBOARD_OPERATOR_ID"), os.environ.get("DASHBOARD_PASSWORD")
+    if (user is None) != (password is None):
+        raise ValueError("必须同时配置 DASHBOARD_OPERATOR_ID 与 DASHBOARD_PASSWORD")
+    credentials = (user, password) if user is not None and password is not None else None
+    db_path = os.environ.get("AUDIT_DB", "runtime/demo-audit.db" if demo else "runtime/audit.db")
+    store = SQLiteAuditLogStore(db_path)
+    model_dir = os.environ.get("HALL_BGE_MODEL_DIR")
+    try:
+        if demo:
+            from .demo import build_demo_dashboard
+
+            config_dir = Path(os.environ.get("DASHBOARD_DEMO_CONFIG_DIR", "configs"))
+            return create_app(
+                **build_demo_dashboard(config_dir, store, model_dir),
+                operator_credentials=credentials, owns_audit_store=True,
+            )
+        kb = load_default_knowledge_base(
+            os.environ.get("HALL_KB_DIR"),
+            allow_demo=os.environ.get("HALL_DEMO_KB") == "1",
+            model_dir=model_dir,
+        )
+        queue = DualSourceQueueService(
+            api_url=os.environ.get("QUEUE_API_URL"),
+            allowed_windows=_site_window_ids(
+                os.environ.get("SITE_CONFIG", "configs/scene_template.yaml")
+            ),
+        )
+        return create_app(
+            audit_store=store, knowledge_base=kb, queue_service=queue,
+            frame_path=os.environ.get("DASHBOARD_FRAME_PATH"),
+            operator_credentials=credentials, mode_label="只读预览 · 编排器未装配",
+            owns_audit_store=True,
+        )
+    except Exception:
+        store.close()
+        raise
+
+
+def _site_window_ids(config_path: str) -> list[str] | None:
+    """从声明式站点配置读取窗口号，保证叫号录入的窗口号与现场一致；缺省时不做限制。"""
+    try:
+        from orchestrator import load_site_config
+
+        return [w.window_id for w in load_site_config(config_path).windows] or None
+    except Exception:  # noqa: BLE001 - 缺配置时降级为不限制窗口，不影响看板启动
+        return None

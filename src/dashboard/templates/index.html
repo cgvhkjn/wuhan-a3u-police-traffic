@@ -1,0 +1,565 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>车管大厅复核看板 · 念头通达队</title>
+<style>
+  :root {
+    --bg: #0b1220; --panel: #131c2e; --line: #22304a; --txt: #e6edf7;
+    --muted: #8ea0bd; --accent: #38bdf8; --ok: #34d399; --warn: #fbbf24; --bad: #f87171;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: radial-gradient(1200px 600px at 20% -10%, #17243c 0%, var(--bg) 60%);
+    color: var(--txt); font-family: "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  }
+  header {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 18px 28px; border-bottom: 1px solid var(--line);
+  }
+  header h1 { font-size: 20px; margin: 0; letter-spacing: 1px; }
+  header .sub { color: var(--muted); font-size: 12px; margin-top: 4px; }
+  #conn { font-size: 13px; display: flex; align-items: center; gap: 8px; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--warn); }
+  .dot.on { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+  main { padding: 20px 28px 40px; display: grid; gap: 18px; grid-template-columns: repeat(12, 1fr); }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 16px 18px; }
+  .card h2 { font-size: 14px; margin: 0 0 12px; color: var(--muted); font-weight: 600; letter-spacing: .5px; }
+  .kpis { grid-column: span 12; display: grid; gap: 14px; grid-template-columns: repeat(5, 1fr); }
+  .kpi { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; }
+  .kpi .label { color: var(--muted); font-size: 12px; }
+  .kpi .value { font-size: 26px; font-weight: 700; margin-top: 6px; font-variant-numeric: tabular-nums; }
+  .kpi .value.small { font-size: 18px; }
+  .span4 { grid-column: span 4; } .span5 { grid-column: span 5; }
+  .span6 { grid-column: span 6; } .span7 { grid-column: span 7; } .span8 { grid-column: span 8; }
+  .row { display: flex; gap: 8px; align-items: center; }
+  input, select, button, textarea {
+    font: inherit; color: var(--txt); background: #0e1728; border: 1px solid var(--line);
+    border-radius: 8px; padding: 9px 11px; outline: none;
+  }
+  input:focus { border-color: var(--accent); }
+  button { cursor: pointer; background: #1b2a44; transition: .15s; }
+  button:hover { border-color: var(--accent); }
+  button.primary { background: #1d4ed8; border-color: #2563eb; }
+  button.danger { background: #7f1d1d; border-color: #b91c1c; font-weight: 700; }
+  button.danger:hover { background: #991b1b; }
+  .row > input { flex: 1; min-width: 0; }
+  .answer { margin-top: 12px; font-size: 15px; line-height: 1.6; white-space: pre-wrap; }
+  .tag { display: inline-block; font-size: 12px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); margin-right: 6px; }
+  .tag.human { color: var(--warn); border-color: #6b5518; }
+  .tag.ok { color: var(--ok); border-color: #14532d; }
+  ul.checklist { margin: 10px 0 0; padding-left: 18px; color: var(--txt); font-size: 14px; line-height: 1.7; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; }
+  td.mono { font-family: ui-monospace, Menlo, monospace; font-size: 12px; color: var(--muted); }
+  .badge { font-size: 11px; padding: 1px 7px; border-radius: 6px; }
+  .badge.sync { color: var(--ok); background: #06281c; }
+  .badge.pending { color: var(--warn); background: #2a210a; }
+  .badge.review { color: var(--bad); background: #2c0f0f; }
+  .hint { color: var(--muted); font-size: 12px; margin-top: 8px; line-height: 1.6; }
+  .empty { color: var(--muted); font-size: 13px; padding: 10px 0; }
+  .frame {
+    display: grid; place-items: center; aspect-ratio: 16 / 8; overflow: hidden;
+    background: #080e19; border: 1px solid var(--line); border-radius: 8px;
+  }
+  .frame img { width: 100%; height: 100%; object-fit: contain; }
+  .frame canvas { width: 100%; height: 100%; object-fit: contain; }
+  .timing-controls { flex-wrap: wrap; }
+  .timing-controls input { min-width: 11ch; }
+  .signals { display: flex; gap: 8px; flex-wrap: wrap; margin: 12px 0 0; }
+  .signals[hidden] { display: none; }
+  .signal { color: #ffd3d3; background: #421d2a; padding: 6px 10px; border-radius: 6px; }
+  .signal.go { color: #c3ffe6; background: #15533f; }
+  #reviewList { margin: 10px 0 0; padding-left: 18px; overflow-wrap: anywhere; }
+  #reviewList li { margin-bottom: 8px; }
+  #reviewList button { margin-left: 8px; padding: 4px 7px; }
+  button:disabled { opacity: .45; cursor: default; }
+  footer { grid-column: span 12; color: var(--muted); font-size: 12px; text-align: center; padding-top: 4px; }
+  @media (max-width: 950px) {
+    .kpis { grid-template-columns: repeat(3, 1fr); }
+    .span4, .span5, .span6, .span7, .span8 { grid-column: span 12; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>车管所业务大厅 · 本地复核看板</h1>
+    <div class="sub" id="siteInfo">赛题3｜机器人警务辅助与交通管理｜本地运行，不依赖公网</div>
+  </div>
+  <div id="conn"><span class="dot" id="connDot"></span><span id="connText">连接中…</span></div>
+</header>
+
+<main>
+  <section class="kpis">
+    <div class="kpi"><div class="label">运行场景</div><div class="value small" id="kScene">-</div></div>
+    <div class="kpi"><div class="label">控制权</div><div class="value small" id="kOwner">-</div></div>
+    <div class="kpi"><div class="label">有效作业时长 worken</div><div class="value" id="kWorken">0s</div></div>
+    <div class="kpi"><div class="label">待补传日志</div><div class="value" id="kPending">0</div></div>
+    <div class="kpi"><div class="label">待人工复核</div><div class="value" id="kReview">0</div></div>
+  </section>
+
+  <section class="card span7">
+    <h2>现场画面与语音动作同步</h2>
+    <div class="frame">
+      <span id="frameHint" class="empty">暂未接入授权的本地画面</span>
+      <img id="monitorFrame" alt="经过现场授权的本地复核画面" hidden />
+      <canvas id="demoFrame" width="760" height="380" aria-label="合成模拟路口画面" hidden></canvas>
+    </div>
+    <div class="hint" id="motionSync">暂无运行快照</div>
+  </section>
+
+  <section class="card span5">
+    <h2>离线红绿灯配时 · 仅限模拟</h2>
+    <form id="timingForm" class="row timing-controls">
+      <input id="intersection" aria-label="模拟路口编号" placeholder="模拟路口编号" maxlength="64" required />
+      <input id="period" aria-label="方案时段" placeholder="方案时段" maxlength="64" required />
+      <button type="submit">获取模拟建议</button>
+    </form>
+    <div class="answer" id="timingResult">暂无模拟方案</div>
+    <div class="signals" id="signals" hidden>
+      <span class="signal" id="mainLamp">主路 · 红</span>
+      <span class="signal" id="branchLamp">支路 · 红</span>
+      <span class="signal" id="pedLamp">行人 · 红</span>
+    </div>
+    <div class="hint" id="timingClock"></div>
+    <div class="hint" id="timingFeedback" role="status"></div>
+  </section>
+
+  <section class="card span7">
+    <h2>窗口业务辅助办理（依据审核知识库答复，越界转人工）</h2>
+    <div class="row">
+      <input id="qInput" placeholder="例如：驾驶证到期了怎么换证" maxlength="200" />
+      <button class="primary" id="qBtn">提问</button>
+    </div>
+    <div id="qResult" class="answer">请输入需要办理的业务，机器人只会播报经审核的口径。</div>
+    <div class="hint">转人工时仅播报兜底话术，材料清单仍会显示，避免群众白跑一趟。</div>
+  </section>
+
+  <section class="card span5">
+    <h2>叫号服务（授权接口 + 工作人员后台录入）</h2>
+    <div class="row" style="margin-bottom:8px">
+      <input id="ticket" placeholder="票号 A012" maxlength="16" />
+      <select id="window" style="width:130px"></select>
+    </div>
+    <div class="row">
+      <input id="operator" placeholder="工号" value="staff_01" maxlength="32" />
+      <button id="manualBtn">录入叫号</button>
+      <button class="primary" id="nextBtn">叫下一号</button>
+    </div>
+    <div class="hint" id="queueStatus">接口状态：-</div>
+    <ul id="queueRetryList" class="checklist" aria-label="待重试票据" hidden></ul>
+    <div id="queueFeedback" class="answer" style="font-size:14px"></div>
+  </section>
+
+  <section class="card span8">
+    <h2>任务与事件留痕（本地 SQLite，断网留存，复连去重补传）</h2>
+    <table>
+      <thead>
+        <tr><th style="width:82px">时间</th><th style="width:110px">类别</th><th>摘要</th><th style="width:96px">结果</th><th style="width:70px">同步</th></tr>
+      </thead>
+      <tbody id="logBody"><tr><td colspan="5" class="empty">暂无记录</td></tr></tbody>
+    </table>
+    <div class="row" style="margin-top:12px">
+      <button id="syncBtn">立即补传</button>
+      <span class="hint" id="syncHint" style="margin:0"></span>
+    </div>
+  </section>
+
+  <section class="card span4">
+    <h2>安全与人工介入</h2>
+    <button class="danger" id="estopBtn" style="width:100%; padding:16px; font-size:16px">发送软件急停请求</button>
+    <div class="hint">紧急情况请优先操作设备原生急停。人员在现场确认安全并解除设备急停后方可请求恢复。</div>
+    <button id="recoveryBtn" style="width:100%; margin-top:10px">人工确认现场安全后恢复</button>
+    <div class="hint" id="safetyHint">当前状态：-</div>
+    <div class="hint" id="safetyFeedback" role="status"></div>
+    <h2 style="margin-top:18px">待人工复核记录</h2>
+    <ul id="reviewList"><li class="empty">暂无待复核记录</li></ul>
+    <div class="hint" id="reviewFeedback" role="status"></div>
+  </section>
+
+  <footer>元苼具身智能部署态应用挑战赛 · 武汉赛区 · 赛题 3（申报编号 04）｜念头通达队</footer>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let timingPhases = [];
+let timingKey = "";
+let cycleStart = 0;
+let hasFrame = false;
+let canOperate = false;
+
+function fmtDuration(ms) {
+  const s = Math.max(0, Math.round(ms / 1000));
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+  if (h) return h + "h" + m + "m";
+  return m ? m + "m" + sec + "s" : sec + "s";
+}
+function fmtTime(ms) {
+  const d = new Date(ms);
+  const p = (n) => String(n).padStart(2, "0");
+  return p(d.getHours()) + ":" + p(d.getMinutes()) + ":" + p(d.getSeconds());
+}
+function escapeHtml(str) {
+  return String(str || "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+async function api(path, options) {
+  const resp = await fetch(path, Object.assign({ headers: { "Content-Type": "application/json" } }, options));
+  const text = await resp.text();
+  let data = {};
+  try { data = text ? JSON.parse(text) : {}; } catch (e) { data = { detail: text }; }
+  if (!resp.ok) {
+    const detail = data?.detail;
+    const message = Array.isArray(detail)
+      ? detail.map((item) => item?.msg).filter(Boolean).join("；")
+      : typeof detail === "string" ? detail : "";
+    throw new Error(message || ("HTTP " + resp.status));
+  }
+  return data;
+}
+
+function renderSnapshot(snap) {
+  $("kScene").textContent = snap.scene || "-";
+  $("kOwner").textContent = snap.control_owner || "-";
+  const worken = (snap.metrics && snap.metrics.worken_active_ms) || 0;
+  $("kWorken").textContent = fmtDuration(worken);
+  $("kPending").textContent = snap.pending_audit_logs ?? 0;
+  const stats = snap.audit_stats || {};
+  $("kReview").textContent = stats.human_review ?? 0;
+  $("siteInfo").textContent = [snap.mode_label, snap.site_id, "本地运行"].filter(Boolean).join("｜");
+  setControls(Boolean(snap.orchestrator_bound));
+  $("safetyHint").textContent = "当前状态：" + (snap.scene || "-") + " / 控制权 " + (snap.control_owner || "-");
+  const metrics = snap.metrics || {};
+  $("motionSync").textContent = (snap.active_trace_id ? "活动播报追踪 " + snap.active_trace_id : "无活动播报追踪")
+    + "｜语音动作同步时差 P95：" + (metrics.sync_skew_samples ? metrics.sync_skew_p95_ms + " ms" : "暂无样本");
+  $("reviewList").replaceChildren(...(snap.review_items?.length ? snap.review_items : [
+    { summary: "暂无待复核记录" }
+  ]).map((item) => {
+    const row = document.createElement("li");
+    row.textContent = item.summary;
+    if (item.event_id) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = "标记已查看";
+      button.addEventListener("click", () => acknowledgeReview(item.event_id));
+      row.append(button);
+    }
+    return row;
+  }));
+  hasFrame = Boolean(snap.frame_configured);
+  if (snap.synthetic_frame && $("demoFrame").hidden) {
+    $("frameHint").hidden = true;
+    $("demoFrame").hidden = false;
+    drawDemoFrame();
+  }
+  if (snap.timing) renderTiming(snap.timing);
+}
+
+function setControls(enabled) {
+  canOperate = enabled;
+  for (const id of ["qBtn", "nextBtn", "estopBtn", "recoveryBtn"]) $(id).disabled = !enabled;
+  for (const button of $("queueRetryList").querySelectorAll("button")) button.disabled = !enabled;
+  $("timingForm").querySelector("button").disabled = !enabled;
+}
+
+function drawDemoFrame() {
+  const canvas = $("demoFrame");
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#0f2231";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.fillStyle = "#273e50";
+  ctx.fillRect(0, 126, 760, 142);
+  ctx.fillRect(302, 196, 158, 184);
+  ctx.strokeStyle = "#a2bfcc";
+  ctx.setLineDash([14, 16]);
+  ctx.beginPath();
+  ctx.moveTo(0, 197);
+  ctx.lineTo(760, 197);
+  ctx.moveTo(381, 268);
+  ctx.lineTo(381, 380);
+  ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.fillStyle = "#a9def1";
+  ctx.font = "18px system-ui";
+  ctx.fillText("合成演示画面｜模拟路口", 25, 40);
+  for (const [x, y, label] of [[98, 148, "模拟目标 01"], [510, 218, "模拟目标 02"]]) {
+    ctx.strokeStyle = "#6ed4c2";
+    ctx.lineWidth = 2;
+    ctx.strokeRect(x, y, 132, 34);
+    ctx.fillText(label, x, y - 7);
+  }
+}
+
+function renderTiming(value, restart = false) {
+  const rec = value.recommendation;
+  const key = JSON.stringify([rec.recommended_plan_id, value.phases]);
+  if (restart || key !== timingKey) {
+    timingKey = key;
+    timingPhases = value.phases;
+    cycleStart = performance.now();
+  }
+  $("timingResult").textContent = rec.recommended_plan_name + "｜" + rec.rationale;
+  $("signals").hidden = !timingPhases.length;
+  renderPhase();
+}
+
+function renderPhase() {
+  const cycle = timingPhases.reduce((sum, phase) => sum + phase.seconds, 0);
+  if (!cycle) {
+    $("timingClock").textContent = timingKey ? "未装配有效的模拟相位时长" : "";
+    return;
+  }
+  let elapsed = Math.max(0, (performance.now() - cycleStart) / 1000) % cycle;
+  const current = timingPhases.find((phase) => {
+    if (elapsed < phase.seconds) return true;
+    elapsed -= phase.seconds;
+    return false;
+  }) || timingPhases[timingPhases.length - 1];
+  for (const [id, label] of [["mainLamp", "主路"], ["branchLamp", "支路"], ["pedLamp", "行人"]]) {
+    const green = current.label === label + "通行";
+    $(id).classList.toggle("go", green);
+    $(id).textContent = label + (green ? " · 绿" : " · 红");
+  }
+  const remaining = Math.max(0, current.seconds - Math.max(0, elapsed));
+  $("timingClock").textContent = current.label + "｜剩余 " + Math.ceil(remaining) + " 秒";
+}
+
+async function requestTiming(event) {
+  event.preventDefault();
+  try {
+    const value = await api("/api/monitor/timing", {
+      method: "POST",
+      body: JSON.stringify({
+        intersection_id: $("intersection").value.trim(),
+        period_label: $("period").value.trim()
+      })
+    });
+    renderTiming(value, true);
+    $("timingFeedback").textContent = "";
+  } catch (error) {
+    $("timingFeedback").textContent = "模拟建议不可用：" + error.message;
+  }
+}
+
+function refreshFrame() {
+  if (!hasFrame || document.hidden) return;
+  $("monitorFrame").src = "/api/monitor/frame?t=" + Date.now();
+}
+
+function renderLogs(items) {
+  const body = $("logBody");
+  if (!items || !items.length) {
+    body.innerHTML = '<tr><td colspan="5" class="empty">暂无记录</td></tr>';
+    return;
+  }
+  body.innerHTML = items.map((it) => {
+    const sync = it.synced ? '<span class="badge sync">已同步</span>' : '<span class="badge pending">待补传</span>';
+    const review = it.human_review_required ? ' <span class="badge review">需复核</span>' : '';
+    return '<tr><td class="mono">' + fmtTime(it.timestamp_ms) + '</td>' +
+      '<td>' + escapeHtml(it.category) + '</td>' +
+      '<td>' + escapeHtml(it.summary) + '</td>' +
+      '<td>' + escapeHtml(it.result) + review + '</td>' +
+      '<td>' + sync + '</td></tr>';
+  }).join("");
+}
+
+async function loadQueueStatus() {
+  try {
+    const st = await api("/api/queue/status");
+    const mode = st.api_enabled ? "已配置授权接口" : "未配置（仅人工录入）";
+    $("queueStatus").textContent = "接口：" + mode + "｜人工队列 " + st.pending_manual + " 条｜最近来源：" + (st.last_source || "-") + (st.last_error ? "｜" + st.last_error : "");
+    renderQueueRetries(st.pending_retries || []);
+  } catch (e) {
+    $("queueStatus").textContent = "叫号服务不可用：" + e.message;
+  }
+}
+
+function renderQueueRetries(tickets) {
+  const list = $("queueRetryList");
+  const labels = { AUDIO_FAIL: "播报未受理", INTERRUPTED: "叫号中断", UNCONFIRMED: "播报状态未确认" };
+  list.replaceChildren(...tickets.map((item) => {
+    const row = document.createElement("li");
+    row.textContent = item.ticket_no + " → " + item.window_id + "（" + labels[item.status] + "） ";
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = "核对后重试 " + item.ticket_no;
+    button.disabled = !canOperate;
+    button.addEventListener("click", () => retryQueueCall(item.ticket_no));
+    row.append(button);
+    return row;
+  }));
+  list.hidden = tickets.length === 0;
+}
+
+async function loadWindows() {
+  let options = [];
+  try {
+    const site = await api("/api/site");
+    options = (site.windows || []).map((w) => ({
+      value: w.window_id,
+      label: w.label || (w.window_id + " 号窗口")
+    }));
+  } catch (e) { /* 未装配编排器时无窗口配置 */ }
+  if (!options.length) {
+    options = [{ value: "", label: "未配置窗口（请注入编排器）" }];
+  }
+  $("window").replaceChildren(...options.map((o) => new Option(o.label, o.value)));
+}
+
+async function init() {
+  try {
+    const snap = await api("/api/snapshot");
+    renderSnapshot(snap);
+  } catch (e) { /* WebSocket 会补上 */ }
+  await loadWindows();
+  loadQueueStatus();
+}
+
+async function hallQuery() {
+  if (!canOperate) return;
+  const text = $("qInput").value.trim();
+  if (!text) return;
+  const box = $("qResult");
+  box.textContent = "检索审核知识库中…";
+  try {
+    const res = await api("/api/hall/query", { method: "POST", body: JSON.stringify({ query_text: text }) });
+    const tag = res.needs_human_review
+      ? '<span class="tag human">转人工：' + escapeHtml(res.fallback_reason || "需人工核验") + '</span>'
+      : '<span class="tag ok">审核知识库命中</span>';
+    const list = (res.checklist_items || []).length
+      ? '<ul class="checklist">' + res.checklist_items.map((i) => "<li>" + escapeHtml(i) + "</li>").join("") + "</ul>"
+      : "";
+    box.innerHTML = tag + '<span class="tag">置信度 ' + Number(res.confidence || 0).toFixed(2) + '</span>' +
+      '<div style="margin-top:8px">' + escapeHtml(res.answer_text) + "</div>" + list;
+  } catch (e) {
+    box.innerHTML = '<span class="tag human">失败</span> ' + escapeHtml(e.message);
+  }
+}
+
+async function submitManual() {
+  const ticket = $("ticket").value.trim();
+  if (!ticket) { $("queueFeedback").textContent = "请先填写票号"; return; }
+  try {
+    const res = await api("/api/queue/manual", {
+      method: "POST",
+      body: JSON.stringify({ ticket_no: ticket, window_id: $("window").value, operator_id: $("operator").value })
+    });
+    $("queueFeedback").textContent = "已录入：" + res.ticket_no + " → " + res.window_id + " 号窗口，待叫 " + res.pending_manual + " 条";
+    $("ticket").value = "";
+    loadQueueStatus();
+  } catch (e) {
+    $("queueFeedback").textContent = "录入失败：" + e.message;
+  }
+}
+
+async function callNext() {
+  await dispatchQueueCall("/api/queue/next");
+}
+
+async function retryQueueCall(ticket) {
+  if (!confirm("请确认 " + ticket + " 上一轮没有完成播报，再重试。")) return;
+  await dispatchQueueCall("/api/queue/retry/" + encodeURIComponent(ticket), { confirmed: true });
+}
+
+async function dispatchQueueCall(path, payload) {
+  try {
+    const res = await api(path, { method: "POST", body: payload ? JSON.stringify(payload) : undefined });
+    const where = res.taken ? res.ticket_no + " → " + res.window_id + " 号窗口" : "";
+    $("queueFeedback").textContent = res.audio_accepted
+      ? "播报已受理：" + where
+      : [where, res.detail].filter(Boolean).join("｜");
+  } catch (e) {
+    $("queueFeedback").textContent = "叫号失败：" + e.message;
+  } finally {
+    loadQueueStatus();
+  }
+}
+
+async function syncNow() {
+  try {
+    const res = await api("/api/audit/sync", { method: "POST" });
+    $("syncHint").textContent = res.configured
+      ? "本次补传 " + res.synced + " 条，剩余待补传 " + res.pending + " 条"
+      : "未配置接收端，日志继续在本地留存";
+  } catch (e) {
+    $("syncHint").textContent = "补传失败：" + e.message;
+  }
+}
+
+async function acknowledgeReview(eventId) {
+  try {
+    await api("/api/audit/review/" + encodeURIComponent(eventId) + "/ack", {
+      method: "POST",
+      body: JSON.stringify({ operator_id: $("operator").value }),
+    });
+    $("reviewFeedback").textContent = "已记录查看确认。";
+    renderSnapshot(await api("/api/snapshot"));
+  } catch (e) {
+    $("reviewFeedback").textContent = "记录未更新：" + e.message;
+  }
+}
+
+async function estop() {
+  if (!confirm("确认发送软件急停请求？现场需要紧急停机时请使用原生急停。")) return;
+  try {
+    const res = await api("/api/estop", { method: "POST", body: JSON.stringify({ operator_id: $("operator").value, reason: "大屏人工触发急停" }) });
+    $("safetyFeedback").textContent = res.software_estop_accepted === true
+      ? "软件急停请求已被接收。请在现场核对设备状态。"
+      : "无法确认设备已接收软件急停。请立即核对原生急停和设备状态。";
+  } catch (e) {
+    $("safetyFeedback").textContent = "急停请求失败：" + e.message;
+  }
+}
+
+async function recovery() {
+  if (!confirm("确认现场安全并请求恢复？")) return;
+  try {
+    const res = await api("/api/recovery", { method: "POST", body: JSON.stringify({ operator_id: $("operator").value, note: "现场已确认安全" }) });
+    $("safetyFeedback").textContent = res.recovered ? "已恢复，当前场景 " + res.scene : "恢复失败：请先确认现场安全";
+  } catch (e) {
+    $("safetyFeedback").textContent = "恢复失败：" + e.message;
+  }
+}
+
+function connectWs() {
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  const ws = new WebSocket(proto + "://" + location.host + "/ws/live");
+  ws.onopen = () => { $("connDot").classList.add("on"); $("connText").textContent = "实时连接"; };
+  ws.onclose = () => { $("connDot").classList.remove("on"); $("connText").textContent = "已断开，重连中…"; setTimeout(connectWs, 3000); };
+  ws.onmessage = (evt) => {
+    try {
+      const snap = JSON.parse(evt.data);
+      renderSnapshot(snap);
+      if (snap.recent) renderLogs(snap.recent);
+    } catch (e) { /* 忽略单个脏包 */ }
+  };
+}
+
+$("qBtn").addEventListener("click", hallQuery);
+$("qInput").addEventListener("keydown", (e) => { if (e.key === "Enter") hallQuery(); });
+$("manualBtn").addEventListener("click", submitManual);
+$("nextBtn").addEventListener("click", callNext);
+$("syncBtn").addEventListener("click", syncNow);
+$("estopBtn").addEventListener("click", estop);
+$("recoveryBtn").addEventListener("click", recovery);
+$("timingForm").addEventListener("submit", requestTiming);
+$("monitorFrame").addEventListener("load", () => {
+  $("monitorFrame").hidden = false;
+  $("frameHint").hidden = true;
+});
+$("monitorFrame").addEventListener("error", () => {
+  $("monitorFrame").hidden = true;
+  $("frameHint").hidden = false;
+});
+
+init();
+setControls(false);
+connectWs();
+setInterval(refreshFrame, 2000);
+setInterval(() => { if (timingPhases.length) renderPhase(); }, 250);
+</script>
+</body>
+</html>
