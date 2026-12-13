@@ -52,6 +52,13 @@ def _as_clean_str(value: Any) -> str:
     return str(value).strip()
 
 
+def is_blocking_alert(alert: HDSAlert) -> bool:
+    """活动或未确认的急停与致命告警均阻止恢复，不能据此推断设备已停机。"""
+    return alert.state != ALERT_STATE_CLEARED and (
+        alert.alert_code == ESTOP_ALERT_CODE or alert.level == AlertLevel.H1_FATAL
+    )
+
+
 class A3USafetyAdapter:
     """AimDK V3.3 急停与 HDS 健康诊断真机适配器（对应 RobotSafetyPort）。"""
 
@@ -89,10 +96,14 @@ class A3USafetyAdapter:
         )
         self._lock = threading.Lock()
         self._cached_alerts: list[HDSAlert] = []
+        self._last_confirmed_alerts: list[HDSAlert] = []
         self._hds_available: bool | None = None
+        self._hds_polling = False
         self._ros_emergency_state: EmergencyState | None = None
         self._ros_state_updated_at: float | None = None
         self._software_estop_latched: bool = False
+        self._stop_epoch = 0
+        self._release_pending = False
 
     @property
     def hds_available(self) -> bool | None:
@@ -102,36 +113,76 @@ class A3USafetyAdapter:
 
     def trigger_software_estop(self) -> bool:
         """向 ADU 发送主动软件急停指令。"""
+        with self._lock:
+            # 请求发出前使在途的解除操作失效，不持锁等待网络。
+            self._stop_epoch += 1
+            self._release_pending = False
         payload = {"cmd": {"software_emergency_stop": True}}
         resp = self._client.post_json(self._estop_url, payload)
         ok = resp.ok and resp.data.get("state") == COMMON_STATE_SUCCESS
         if ok:
             with self._lock:
+                self._stop_epoch += 1
+                self._release_pending = False
                 self._software_estop_latched = True
         return ok
 
+    def _hds_clear_locked(self) -> bool:
+        """仅信任已完成且无阻断告警的 HDS 快照。调用时须持锁。"""
+        return (
+            not self._hds_polling
+            and self._hds_available is True
+            and not any(is_blocking_alert(alert) for alert in self._cached_alerts)
+        )
+
     def release_software_estop(self) -> bool:
-        """在现场人工确认安全后，向 ADU 下发解除软件急停指令并清除本地锁存。"""
-        payload = {"cmd": {"software_emergency_stop": False}}
-        resp = self._client.post_json(self._estop_url, payload)
-        ok = resp.ok and resp.data.get("state") == COMMON_STATE_SUCCESS
-        if ok:
-            with self._lock:
-                self._software_estop_latched = False
-                if self._ros_emergency_state is not None:
-                    self._ros_emergency_state = self._ros_emergency_state.model_copy(
-                        update={"software_emergency_stop": False}
-                    )
-        return ok
+        """请求解除软件急停。成功仅表示已受理，须等待设备状态确认后再人工恢复。
 
-    def update_ros_emergency_state(self, state: EmergencyState) -> None:
-        """由外部 ROS 2 订阅回调线程安全地注入最新急停状态并记录接收时间。
-
-        安全约束：不因 ROS 帧中 software_emergency_stop=False 而自动清除本地软件急停锁存，
-        避免旧缓存帧在竞态窗口内覆盖刚下发的软件急停；锁存仅通过 release_software_estop() 解除。
+        无有效 ROS 2 帧时，依赖受理后发起的 HDS 查询。轮询间隔不代表恢复时限。
         """
         with self._lock:
-            self._ros_emergency_state = state
+            epoch = self._stop_epoch
+        # 即使 ROS 正常也须核对独立的 HDS 告警。沿用门控，禁止额外高频轮询。
+        self.get_active_alerts()
+        with self._lock:
+            if epoch != self._stop_epoch or not self._hds_clear_locked():
+                return False
+        payload = {"cmd": {"software_emergency_stop": False}}
+        resp = self._client.post_json(self._estop_url, payload)
+        if not resp.ok or resp.data.get("state") != COMMON_STATE_SUCCESS:
+            return False
+        with self._lock:
+            if self._stop_epoch != epoch or not self._hds_clear_locked():
+                return False
+            # 旧 ROS 正常帧及解除前发出的 HDS 查询均不能作为本次解除的证据。
+            self._stop_epoch += 1
+            ros = self._fresh_ros_state_locked()
+            if ros is not None and ros.software_emergency_stop:
+                self._software_estop_latched = True
+            self._release_pending = self._software_estop_latched
+            pending = self._release_pending
+        if pending:
+            logger.info(
+                "软件急停解除请求已受理，请等待设备状态确认后再人工恢复。"
+                "无有效 ROS 2 状态时需等待新的 HDS 查询，最小查询间隔 %g 秒，恢复时间不固定。",
+                self._hds_gate.min_interval_sec,
+            )
+        return True
+
+    def update_ros_emergency_state(self, state: EmergencyState) -> None:
+        """保存原始上报。通过 ROS 确认解除时，须收到受理回执后的正常帧。"""
+        with self._lock:
+            previous = self._ros_emergency_state
+            if state.software_emergency_stop and (
+                previous is None or not previous.software_emergency_stop
+            ):
+                # 新的软件急停优先于正在等待的解除回执。
+                self._stop_epoch += 1
+                self._release_pending = False
+            elif self._release_pending and not state.is_triggered and self._hds_clear_locked():
+                self._software_estop_latched = False
+                self._release_pending = False
+            self._ros_emergency_state = state.model_copy()
             self._ros_state_updated_at = self._monotonic()
 
     def update_ros_emergency_payload(self, payload: dict[str, Any]) -> EmergencyState:
@@ -174,7 +225,13 @@ class A3USafetyAdapter:
         with self._lock:
             ros_state = self._fresh_ros_state_locked()
             if ros_state is not None:
-                return ros_state
+                if ros_state.is_triggered:
+                    return ros_state
+                # 不让普通 ROS 帧掩盖已知的急停或未能确认的 HDS 状态。
+                if self._hds_available is not False and not any(
+                    a.alert_code == ESTOP_ALERT_CODE for a in self._cached_alerts
+                ):
+                    return ros_state
 
         self.get_active_alerts()
         with self._lock:
@@ -220,47 +277,73 @@ class A3USafetyAdapter:
                     else "Reason_SOFTWARE_ESTOP",
                 }
             )
-        return state
+        return state.model_copy()
 
     def get_active_alerts(self) -> list[HDSAlert]:
-        """获取 MDU 当前活跃告警列表（严格受 <= 0.2 Hz 频控保护）。"""
-        if not self._hds_gate.try_acquire():
-            with self._lock:
-                return list(self._cached_alerts)
-
-        resp = self._client.post_json(self._hds_url, {})
-        parsed = self._parse_hds_alerts_strict(resp.data) if resp.ok else None
-        if parsed is None:
-            # 通信失败或响应结构异常时标记 HDS 不可用，并保守保留最近缓存告警
-            with self._lock:
-                self._hds_available = False
-                return list(self._cached_alerts)
-
+        """读取活跃告警并保留待确认的关键告警，查询频率不超过 0.2 Hz。"""
         with self._lock:
-            self._hds_available = True
+            if self._hds_polling or not self._hds_gate.try_acquire():
+                return [a.model_copy() for a in self._cached_alerts]
+            self._hds_polling = True
+            epoch = self._stop_epoch
+
+        parsed = None
+        try:
+            resp = self._client.post_json(self._hds_url, {})
+            if resp.ok:
+                parsed = self._parse_hds_alerts_strict(resp.data)
+        finally:
+            with self._lock:
+                self._hds_polling = False
+                self._update_hds_locked(parsed, epoch)
+                snapshot = [a.model_copy() for a in self._cached_alerts]
+        return snapshot
+
+    def _update_hds_locked(self, parsed: list[HDSAlert] | None, epoch: int) -> None:
+        """提交同一次查询的告警与解除判定，异常批次不能放行恢复。"""
+        if parsed is None:
+            self._hds_available = False
+            return
+
+        if any(is_blocking_alert(alert) for alert in parsed):
+            # 出现新风险后必须重新人工解除，不能靠随后到达的正常帧放行。
+            self._stop_epoch += 1
+            self._release_pending = False
+        unknown = any(a.state == ALERT_STATE_UNDEFINED for a in parsed)
+        self._hds_available = not unknown
+        if unknown:
+            # 仅合并上次可信快照与本次响应，防止连续未知告警按历史 ID 无限累积。
+            # 同一条告警优先保留 ACTIVE，首次出现的未知风险也传给编排层。
+            alerts = {
+                (a.alert_code, a.level, a.alert_id): a for a in self._last_confirmed_alerts
+            }
+            for alert in parsed:
+                key = (alert.alert_code, alert.level, alert.alert_id)
+                if alert.state == ALERT_STATE_ACTIVE or key not in alerts:
+                    alerts[key] = alert
+            self._cached_alerts = list(alerts.values())
+        else:
             self._cached_alerts = parsed
-        return list(parsed)
+            self._last_confirmed_alerts = parsed
+            # ROS 缺失或过期时，只允许解除回执之后发起的新 HDS 查询确认恢复。
+            if (
+                self._release_pending
+                and epoch == self._stop_epoch
+                and self._fresh_ros_state_locked() is None
+                and self._hds_clear_locked()
+            ):
+                self._software_estop_latched = False
+                self._release_pending = False
 
     def health_check(self) -> bool:
-        """检查 HDS 服务是否健康（冷却期内直接复用 _hds_available，严禁回退裸 TCP 探测）。"""
-        if self._hds_gate.try_acquire():
-            resp = self._client.post_json(self._hds_url, {})
-            parsed = self._parse_hds_alerts_strict(resp.data) if resp.ok else None
-            if parsed is not None:
-                with self._lock:
-                    self._hds_available = True
-                    self._cached_alerts = parsed
-                return True
-            with self._lock:
-                self._hds_available = False
-            return False
-
+        """与告警读取共用 HDS 门控、校验和缓存，不回退到裸 TCP 探测。"""
+        self.get_active_alerts()
         with self._lock:
             return self._hds_available is True
 
     @classmethod
     def _parse_hds_alerts_strict(cls, payload: dict[str, Any]) -> list[HDSAlert] | None:
-        """校验整批告警。任一条目格式不合法时返回 None，调用方保留上次告警。"""
+        """拒绝畸形批次。保留活动告警和状态待确认的关键告警。"""
         data = payload.get("data")
         if not isinstance(data, dict):
             return None
@@ -268,7 +351,7 @@ class A3USafetyAdapter:
         if not isinstance(raw_alerts, list):
             return None
 
-        active: list[HDSAlert] = []
+        alerts: list[HDSAlert] = []
         for item in raw_alerts:
             if not isinstance(item, dict):
                 return None
@@ -282,7 +365,8 @@ class A3USafetyAdapter:
                 level = AlertLevel(item.get("level"))
             except ValueError:
                 return None
-            if state != ALERT_STATE_ACTIVE:
+            critical = alert_code.strip() == ESTOP_ALERT_CODE or level == AlertLevel.H1_FATAL
+            if state != ALERT_STATE_ACTIVE and not (critical and state == ALERT_STATE_UNDEFINED):
                 continue
 
             alert_id = _as_clean_str(item.get("id")) or _as_clean_str(
@@ -290,7 +374,7 @@ class A3USafetyAdapter:
             )
             description = cls._extract_description(item)
 
-            active.append(
+            alerts.append(
                 HDSAlert(
                     alert_id=alert_id or "unknown",
                     alert_code=alert_code.strip(),
@@ -299,7 +383,7 @@ class A3USafetyAdapter:
                     description=description,
                 )
             )
-        return active
+        return alerts
 
     @staticmethod
     def _extract_description(item: dict[str, Any]) -> str:
