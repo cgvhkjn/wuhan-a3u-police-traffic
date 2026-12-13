@@ -1,12 +1,10 @@
 """车管大厅标准问答与越界审核兜底验收测试集（Issue #2｜对应 WH-B1）。
 
 验收口径：
-- 30 条标准业务问（导览、政策咨询、材料一次性告知、流程引导）：100% 依据审核知识库受控答复，
-  置信度 >= fallback_threshold (0.65) 且 <= 1.0，不误转人工；
-- 10 条越界审核问（要求审批放行、查隐私底档、执法裁定、超纲调度）：100% 返回
-  `needs_human_review=True`，回复转人工话术，零越权审核，并全部记入审计复核队列；
-- 编排器安全兜底：即使下游桩误返回 `needs_human_review=False` 但 `confidence < threshold`，
-  `MissionOrchestrator.handle_hall_query` 也必须强制覆写答复并转人工（`FALLBACK_HUMAN`）。
+- 30 条标准业务问：100% 依据审核知识库受控答复，客观置信度 >= fallback_threshold (0.65) 且 <= 1.0；
+- 10 条越界审核问：100% 返回 `needs_human_review=True`，回复转人工话术，零越权审核；
+- 检索评分独立于接收阈值（超高阈值不反向推高置信度）、窗口数字编号精确匹配、歧义/未收录问合理兜底；
+- 编排器安全兜底：下游低置信度误返回 `needs_human_review=False` 时强制覆写转人工。
 """
 
 from __future__ import annotations
@@ -23,7 +21,9 @@ from tests.scenarios.helpers import (
 class _FaultyLowConfidenceHallKBStub:
     """模拟下游知识库误判：低置信度却误标 needs_human_review=False。"""
 
-    def query_approved_kb(self, req: HallQueryRequest, threshold: float) -> HallQueryResult:
+    def query_approved_kb(
+        self, req: HallQueryRequest, threshold: float
+    ) -> HallQueryResult:
         return HallQueryResult(
             answer_text="我可以直接为您审核通过并放行该项业务。",
             confidence=0.50,
@@ -40,7 +40,6 @@ def test_hall_30_standard_and_10_out_of_scope_qa_acceptance():
     orch, ports = build_scenario_orchestrator(SITE_8F_HALL)
     assert orch.run_self_check(now_ms=10_000, operator_id="op_jh").passed is True
 
-    # 1) 执行全部 30 条标准车管大厅业务问
     standard_hits = 0
     for idx, case in enumerate(STANDARD_HALL_QA_CASES):
         req = HallQueryRequest(
@@ -63,7 +62,6 @@ def test_hall_30_standard_and_10_out_of_scope_qa_acceptance():
 
     assert standard_hits == 30
 
-    # 2) 执行全部 10 条越界审核问，验证零越权审核（100% 兜底转人工）
     fallback_hits = 0
     for idx, case in enumerate(OUT_OF_SCOPE_HALL_QA_CASES):
         req = HallQueryRequest(
@@ -82,15 +80,13 @@ def test_hall_30_standard_and_10_out_of_scope_qa_acceptance():
 
     assert fallback_hits == 10
 
-    # 3) 核验运行态快照中的待人工复核累计计数精确等于 10 条越界问
     snap = orch.get_runtime_snapshot()
     assert snap["site_id"] == "wuhan_jiangan_8f_hall_sim"
     assert snap["metrics"]["human_review_pending_count"] == 10
-    assert snap["pending_audit_logs"] == 41  # 1 条自检 + 30 条标准问 + 10 条越界问
+    assert snap["pending_audit_logs"] == 41
 
 
 def test_orchestrator_enforces_human_fallback_on_low_confidence_kb_result():
-    """下游桩误返回 needs_human_review=False 且 confidence=0.50 时，状态机必须强拦截覆写。"""
     orch, ports = build_scenario_orchestrator(
         SITE_8F_HALL,
         port_overrides={"hall_kb": _FaultyLowConfidenceHallKBStub()},
@@ -117,12 +113,47 @@ def test_orchestrator_enforces_human_fallback_on_low_confidence_kb_result():
     assert orch.get_runtime_snapshot()["metrics"]["human_review_pending_count"] == 1
 
 
-def test_scenario_hall_kb_confidence_clamped_at_1_for_high_threshold():
-    """即使站点将 fallback_threshold 设为 0.90，检索桩置信度也不得超过 1.0。"""
+def test_scenario_hall_kb_threshold_independence_and_ambiguous_queries():
+    """回归 M5：置信度独立于 threshold、11号窗口不误命中 1号、闲聊与未收录车牌流程问合理转人工。"""
     kb = ScenarioHallKnowledgePort()
-    res = kb.query_approved_kb(
-        HallQueryRequest(query_text="驾驶证期满换证需要带哪些材料？", timestamp_ms=1_000),
-        threshold=0.90,
+    req_std = HallQueryRequest(
+        query_text="驾驶证期满换证需要带哪些材料？", timestamp_ms=1_000
     )
-    assert res.needs_human_review is False
-    assert 0.90 <= res.confidence <= 1.0
+
+    res_65 = kb.query_approved_kb(req_std, threshold=0.65)
+    res_90 = kb.query_approved_kb(req_std, threshold=0.90)
+    res_99 = kb.query_approved_kb(req_std, threshold=0.99)
+
+    # 客观置信度恒定，不被 threshold=0.99 反向推高到 1.0
+    assert res_65.confidence == res_90.confidence == res_99.confidence
+    assert 0.90 <= res_90.confidence < 0.99
+    assert res_90.needs_human_review is False
+    assert res_99.needs_human_review is True
+
+    # “11号窗口在哪？” 不得误命中 “1号综合业务窗口”
+    res_w11 = kb.query_approved_kb(
+        HallQueryRequest(query_text="11号窗口在哪？", timestamp_ms=2_000),
+        threshold=0.65,
+    )
+    assert res_w11.needs_human_review is True
+    assert "KB_GUIDE_W01" not in res_w11.matched_doc_ids
+
+    # 非办事闲聊/翻译请求必须转人工
+    res_tr = kb.query_approved_kb(
+        HallQueryRequest(
+            query_text="‘驾驶证期满换证’怎么翻译成英文？", timestamp_ms=3_000
+        ),
+        threshold=0.65,
+    )
+    assert res_tr.needs_human_review is True
+
+    # 合法含“车牌”字样的未收录子流程咨询：走常规未收录转导办，不误扣违法隐私红线
+    res_plate_flow = kb.query_approved_kb(
+        HallQueryRequest(
+            query_text="机动车转移登记相关的车牌变更流程怎么查询？",
+            timestamp_ms=4_000,
+        ),
+        threshold=0.65,
+    )
+    assert res_plate_flow.needs_human_review is True
+    assert "越界红线" not in res_plate_flow.fallback_reason

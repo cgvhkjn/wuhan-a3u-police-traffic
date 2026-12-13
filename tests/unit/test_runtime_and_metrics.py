@@ -4,8 +4,9 @@ from pathlib import Path
 
 import pytest
 
-from contracts import LampPhase, SignalLampState
+from contracts import LampPhase, SceneMode, SignalLampState
 from orchestrator import (
+    OrchestratorSupervisor,
     WorkenMetricsTracker,
     build_orchestrator_from_files,
     verify_port_bindings,
@@ -113,3 +114,76 @@ def test_cli_validate_config_pass_and_reject_bad_config(tmp_path: Path):
         encoding="utf-8",
     )
     assert cli_main(["validate-config", str(bad_cfg)]) == 1
+
+    # 进场严格模式必须拦截“待确认”占位审批词，正式审批值则放行
+    assert (
+        cli_main(
+            [
+                "validate-config",
+                str(REPO_ROOT / "configs" / "scene_template.yaml"),
+                "--actions",
+                str(REPO_ROOT / "configs" / "approved_actions.yaml"),
+                "--strict-production",
+            ]
+        )
+        == 1
+    )
+    approved_yaml = tmp_path / "approved_prod.yaml"
+    approved_yaml.write_text(
+        (REPO_ROOT / "configs" / "approved_actions.yaml")
+        .read_text(encoding="utf-8")
+        .replace("江岸交警审核待确认", "武汉江岸交警大队徐警官2026-12-14签批"),
+        encoding="utf-8",
+    )
+    assert (
+        cli_main(
+            [
+                "validate-config",
+                str(REPO_ROOT / "configs" / "scene_template.yaml"),
+                "--actions",
+                str(approved_yaml),
+                "--strict-production",
+            ]
+        )
+        == 0
+    )
+
+
+def test_orchestrator_supervisor_enforces_self_check_and_fail_closed_monitoring():
+    """P1 #1：非演示监控器自检失败拒绝启动，启动后检测到安全通道失联自动触发急停。"""
+    safety = FakeSafetyPort()
+    orch = build_orchestrator_from_files(
+        REPO_ROOT / "configs" / "scene_template.yaml",
+        REPO_ROOT / "configs" / "approved_actions.yaml",
+        REPO_ROOT / "configs" / "traffic_timing_plans_template.yaml",
+        motion_port=FakeMotionPort(),
+        audio_port=FakeAudioPort(),
+        nav_port=FakeNavPort(),
+        safety_port=safety,
+        signal_port=FakeSignalSourcePort(SignalLampState(phase=LampPhase.RED, timestamp_ms=1000)),
+        audit_port=FakeAuditLogPort(),
+    )
+
+    # 1. 安全通道离线时强制自检失败且拒绝启动后台监控线程
+    hds_online = [False]
+    safety.health_check = lambda: hds_online[0]
+    sup = OrchestratorSupervisor(orch, operator_id="sup_ryy", now_ms_fn=lambda: 10_000)
+    rep_fail = sup.start()
+    assert rep_fail.passed is False
+    assert sup.is_running is False
+    assert orch.scene == SceneMode.FAULT
+
+    # 2. 恢复后启动监控；随后模拟安全通道失联，单次巡检须自动 fail-closed 触发 ESTOP
+    hds_online[0] = True
+    assert orch.confirm_recovery(operator_id="sup_ryy", note="恢复自检", now_ms=10_100) is True
+    rep_ok = sup.start()
+    assert rep_ok.passed is True
+    assert sup.is_running is True
+    try:
+        assert sup.poll_once(now_ms=16_000) is False
+        hds_online[0] = False
+        assert sup.poll_once(now_ms=22_000) is True
+        assert orch.scene == SceneMode.ESTOP
+    finally:
+        sup.stop()
+        assert sup.is_running is False

@@ -42,4 +42,4 @@
 | `CLIP-01` | `00:00 - 00:25` | `SELF_CHECK -> IDLE` | `AUTO` | 人工触发启动自检（`human_annotation` 记录操作员），确认 8 楼旧地毯/离线局域网就位 | `self_check` / `PASS` |
 | `CLIP-02` | `00:25 - 01:05` | `HALL_SERVICE` | `AUTO` | 演示标准问受控答复 + 越界审批问转人工复核 + 后台人工录入叫号（`human_annotation` 披露） | `hall_query` / `queue_call` |
 | `CLIP-03` | `01:05 - 02:05` | `TRAFFIC_PUBLICITY -> PAUSED -> ESTOP -> IDLE` | `AUTO -> HUMAN -> AUTO` | 演示离线 `.pcm` 语音+手势同步；先演示手动停止（`PAUSED`，`AUTO`），再演示急停/人工接管（`HUMAN`）及人工确认恢复（`AUTO`） | `traffic_publicity` / `manual_stop` / `estop` / `manual_recovery` |
-| `CLIP-04` | `02:05 - 03:00` | `VIOLATION_ALERT / TRAFFIC_TIMING` | `AUTO` | 展示匿名违规线索推送人工复核列表 + 离线红绿灯方案模拟信号灯推荐（`simulation_only=True`） | `vision_event` / `traffic_timing_recommendation` |
+| `CLIP-04` | `02:05 - 03:00` | `PATROL (或 IDLE) -> TRAFFIC_TIMING` | `AUTO` | 展示匿名违规线索推送人工复核列表（注：`handle_vision_events` 保持当前场景不自动切 `VIOLATION_ALERT`，仅显式 `start_scene` 时才进入该值）+ 离线红绿灯方案模拟推荐 | `vision_event` / `traffic_timing_recommendation` |

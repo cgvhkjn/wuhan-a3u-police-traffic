@@ -67,10 +67,24 @@ traffic_publicity:
 perception:
   camera_topic: "/hal/head_stereo_left_fisheye_camera/rgb"
   dedup_window_sec: 10.0
+  # 同时兼容 orchestrator.cli validate-config 与 src/perception/calibration.py load_scene_config
+  # 统一采用 640x480 图像像素坐标系（左上角原点）、显式车道多边形、两点线段停止线与多边形列表区域
+  lanes:
+    - roi_id: "hall_8f_sim_lane_main"
+      polygon: [[100, 120], [540, 120], [540, 460], [100, 460]]
+      allowed_direction: [0.0, -1.0]
+      stop_line: [[120, 420], [520, 420]]
+      stop_line_kind: "signal_stop"
+      max_vehicles: 6
+      is_main: true
   roi_polygons:
-    stop_line: [[120, 420], [520, 420], [520, 460], [120, 460]]
-    helmet_zone: [[100, 120], [540, 120], [540, 420], [100, 420]]
-    no_parking_zone: [[60, 260], [240, 260], [240, 440], [60, 440]]
+    stop_line: [[120, 420], [520, 420]]
+    helmet_zone:
+      - [[100, 120], [540, 120], [540, 420], [100, 420]]
+    no_parking_zone:
+      - [[60, 260], [240, 260], [240, 440], [60, 440]]
+    crowd_zone:
+      - [[100, 140], [540, 140], [540, 440], [100, 440]]
 
 patrol:
   map_id: 1
