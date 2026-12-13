@@ -11,6 +11,7 @@ from contracts import (
     AuthorizedCommand,
     ControlOwner,
     EmergencyState,
+    EventType,
     HallQueryRequest,
     HallQueryResult,
     HDSAlert,
@@ -19,12 +20,16 @@ from contracts import (
     QueueSource,
     SceneMode,
     SignalLampState,
+    TTSStatus,
+    VisionEvent,
 )
 from orchestrator import (
     MissionOrchestrator,
+    SyncActionAudioExecutor,
     load_approved_actions,
     load_site_config,
 )
+from orchestrator.cli import main as cli_main
 from tests.fakes.in_memory_ports import (
     FakeAudioPort,
     FakeAuditLogPort,
@@ -359,4 +364,459 @@ def test_concurrent_estop_during_action_rpc_triggers_fallback_stop():
     assert orch.scene == SceneMode.ESTOP
     assert orch.executor.active_trace_id is None
     assert orch.executor.active_motion_id is None
-    assert ports["audio"].hal_stops >= 2  # trigger_estop 一次 + 兜底补停一次
+    # 既有 #1：动作等待中急停后，严禁再向音频通道发起任何新播放请求
+    assert ports["audio"].media_calls == []
+    assert ports["audio"].tts_calls == []
+
+
+SITE_CONFIG_FILES = [
+    REPO_ROOT / "configs" / "sites" / "jiangan_8f_hall_sim.yaml",
+    REPO_ROOT / "configs" / "sites" / "jiangan_1f_ramp_junction_sim.yaml",
+]
+
+
+def _make_site_orch(site_yaml: Path):
+    cfg = load_site_config(site_yaml)
+    actions = load_approved_actions(REPO_ROOT / "configs" / "approved_actions.yaml")
+    ports = {
+        "motion": FakeMotionPort(),
+        "audio": FakeAudioPort(),
+        "nav": FakeNavPort(),
+        "safety": FakeSafetyPort(),
+        "signal": FakeSignalSourcePort(SignalLampState(phase=LampPhase.GREEN, timestamp_ms=10_000)),
+        "audit": FakeAuditLogPort(online=False),
+        "perception": FakePerceptionPort(),
+    }
+    orch = MissionOrchestrator(
+        config=cfg,
+        approved_actions=actions,
+        motion_port=ports["motion"],
+        audio_port=ports["audio"],
+        nav_port=ports["nav"],
+        safety_port=ports["safety"],
+        signal_port=ports["signal"],
+        audit_port=ports["audit"],
+        perception_port=ports["perception"],
+    )
+    return orch, ports
+
+
+@pytest.mark.parametrize("site_yaml", SITE_CONFIG_FILES)
+def test_a01_stop_does_not_downgrade_fault_lock(site_yaml: Path):
+    """A01：两站灯态无效进入 FAULT 后，普通停止不得降级为 PAUSED，恢复前拒绝新任务。"""
+    orch, ports = _make_site_orch(site_yaml)
+    ports["signal"].lamp = SignalLampState(phase=LampPhase.RED, timestamp_ms=1_000)
+    dec = orch.handle_traffic_publicity_step(now_ms=10_000)
+    assert dec.executed is False
+    assert orch.scene == SceneMode.FAULT
+
+    orch.stop_current_execution(operator_id="op_ryy", now_ms=10_100)
+    assert orch.scene == SceneMode.FAULT
+    with pytest.raises(RuntimeError):
+        orch.handle_traffic_publicity_step(now_ms=10_200)
+
+    assert orch.confirm_recovery(operator_id="op_ryy", note="确认故障清除", now_ms=10_300) is True
+    assert orch.scene == SceneMode.IDLE
+
+
+@pytest.mark.parametrize("site_yaml", SITE_CONFIG_FILES)
+def test_a02_h1_fatal_alert_blocks_self_check_and_recovery(site_yaml: Path):
+    """A02：非急停码 H1_FATAL 活跃告警存在时，两站自检与恢复均必须拒绝。"""
+    orch, ports = _make_site_orch(site_yaml)
+    ports["safety"].alerts = [
+        HDSAlert(
+            alert_id="fatal_1",
+            alert_code="A9990001",
+            level=AlertLevel.H1_FATAL,
+            description="底盘致命故障",
+        )
+    ]
+    report = orch.run_self_check(now_ms=10_000, operator_id="op_ryy")
+    assert report.passed is False
+    assert report.checks["safety_alerts_clear"] is False
+    assert orch.scene == SceneMode.FAULT
+    assert orch.confirm_recovery(operator_id="op_ryy", note="带致命告警尝试恢复", now_ms=10_100) is False
+    assert orch.scene == SceneMode.FAULT
+
+    ports["safety"].alerts = []
+    assert orch.confirm_recovery(operator_id="op_ryy", note="致命告警已清除", now_ms=10_200) is True
+    assert orch.scene == SceneMode.IDLE
+
+
+@pytest.mark.parametrize("site_yaml", SITE_CONFIG_FILES)
+def test_a03_a05_nav_tracking_cancel_receipt_and_empty_task_id(site_yaml: Path):
+    """A03/A05：拒收空 task_id；连续两单均追踪；取消失败不丢 ID 且不报 STOPPED。"""
+    orch, ports = _make_site_orch(site_yaml)
+    orig_nav = ports["nav"].navigate_to_goal
+
+    # A05：底层回报成功但 task_id 为空
+    ports["nav"].navigate_to_goal = lambda map_id, target_id, task_id=0: (True, "  ")
+    ok, tid = orch.dispatch_patrol_waypoint(map_id=1, target_id=1, operator_id="op_ryy", now_ms=10_000)
+    assert ok is False and tid == ""
+    assert orch.scene == SceneMode.IDLE
+    assert orch.active_nav_task_id is None
+    assert ports["audit"].order[-1].result == "UNCONFIRMED"
+
+    # A03：连续派两单并让第一单取消失败，验证第一单不丢失且结果标 STOP_INCOMPLETE
+    ports["nav"].navigate_to_goal = orig_nav
+    ok1, tid1 = orch.dispatch_patrol_waypoint(map_id=1, target_id=1, operator_id="op_ryy", now_ms=10_100)
+    ok2, tid2 = orch.dispatch_patrol_waypoint(map_id=1, target_id=2, operator_id="op_ryy", now_ms=10_200)
+    assert ok1 and ok2 and orch.active_nav_task_ids == [tid1, tid2]
+
+    orig_cancel = ports["nav"].cancel_task
+
+    def _flaky_cancel(task_id: str) -> bool:
+        if task_id == tid1:
+            return False
+        return orig_cancel(task_id)
+
+    ports["nav"].cancel_task = _flaky_cancel
+    orch.stop_current_execution(operator_id="op_ryy", now_ms=10_300)
+    assert orch.active_nav_task_ids == [tid1]
+    assert orch.active_nav_task_id == tid1
+    assert ports["audit"].order[-1].result == "STOP_INCOMPLETE"
+
+    # 再次取消全部成功则清空
+    ports["nav"].cancel_task = orig_cancel
+    orch.stop_current_execution(operator_id="op_ryy", now_ms=10_400)
+    assert orch.active_nav_task_ids == []
+    assert ports["audit"].order[-1].result == "STOPPED"
+
+
+@pytest.mark.parametrize("site_yaml", SITE_CONFIG_FILES)
+def test_a04_publicity_rejections_never_report_success(site_yaml: Path):
+    """A04：动作拒绝、语音拒绝与双拒绝均不得报 executed=True，并保留正常对照。"""
+    orch, ports = _make_site_orch(site_yaml)
+    ports["signal"].lamp = SignalLampState(phase=LampPhase.GREEN, timestamp_ms=10_000)
+    orig_play_motion = ports["motion"].play_motion
+    orig_play_media = ports["audio"].play_media_file
+
+    # 1. 动作拒绝
+    ports["motion"].play_motion = lambda motion_id, duration_ms, auto_reset=True: False
+    dec1 = orch.handle_traffic_publicity_step(now_ms=10_100)
+    assert dec1.executed is False and ports["audit"].order[-1].result == "PARTIAL"
+    assert orch.executor.active_trace_id is None
+
+    # 2. 语音拒绝
+    ports["motion"].play_motion = orig_play_motion
+    ports["audio"].play_media_file = lambda file_name, trace_id: (False, "")
+    dec2 = orch.handle_traffic_publicity_step(now_ms=10_200)
+    assert dec2.executed is False and ports["audit"].order[-1].result == "PARTIAL"
+
+    # 3. 双拒绝
+    ports["motion"].play_motion = lambda motion_id, duration_ms, auto_reset=True: False
+    dec3 = orch.handle_traffic_publicity_step(now_ms=10_300)
+    assert dec3.executed is False and ports["audit"].order[-1].result == "REJECTED"
+
+    # 4. 正常对照组
+    ports["motion"].play_motion = orig_play_motion
+    ports["audio"].play_media_file = orig_play_media
+    dec4 = orch.handle_traffic_publicity_step(now_ms=10_400)
+    assert dec4.executed is True and ports["audit"].order[-1].result == "EXECUTED"
+
+
+@pytest.mark.parametrize("site_yaml", SITE_CONFIG_FILES)
+def test_a08_phase_mismatch_cancels_running_publicity_action(site_yaml: Path):
+    """A08：绿灯活动后切黄灯无匹配动作，或红灯收到绿灯动作时，须撤销旧动作。"""
+    orch, ports = _make_site_orch(site_yaml)
+    ports["signal"].lamp = SignalLampState(phase=LampPhase.GREEN, timestamp_ms=10_000)
+    ok_dec = orch.handle_traffic_publicity_step(now_ms=10_100)
+    assert ok_dec.executed is True
+    assert orch.executor.active_trace_id is not None
+
+    # 切黄灯（无匹配动作）：应撤销原绿灯活动动作
+    ports["signal"].lamp = SignalLampState(phase=LampPhase.YELLOW, timestamp_ms=10_200)
+    dec_yellow = orch.handle_traffic_publicity_step(now_ms=10_300)
+    assert dec_yellow.executed is False
+    assert orch.executor.active_trace_id is None
+    assert orch.executor.active_motion_id is None
+    assert orch.scene == SceneMode.PAUSED
+
+    # 重新绿灯执行后，切红灯但下发未填 target_phase 的绿灯 action_id
+    ports["signal"].lamp = SignalLampState(phase=LampPhase.GREEN, timestamp_ms=10_400)
+    assert orch.handle_traffic_publicity_step(now_ms=10_500).executed is True
+    ports["signal"].lamp = SignalLampState(phase=LampPhase.RED, timestamp_ms=10_600)
+    mismatch_cmd = AuthorizedCommand(
+        command_id="cmd_mismatch",
+        operator_id="op_ryy",
+        target_phase=None,
+        action_id="traffic_go_publicity",
+        issued_at_ms=10_650,
+    )
+    dec_red = orch.handle_traffic_publicity_step(now_ms=10_700, command=mismatch_cmd)
+    assert dec_red.executed is False
+    assert orch.executor.active_trace_id is None
+    assert orch.scene == SceneMode.PAUSED
+
+
+def test_s01_unwritable_audit_blocks_business_but_not_estop():
+    """S01：审计不可写时自检落 FAULT、业务被拒且零播报，但急停仍正常锁定。"""
+    orch, ports = _make_orch()
+    ports["audit"].health_check = lambda: False
+
+    rep = orch.run_self_check(now_ms=10_000, operator_id="op_ryy")
+    assert rep.passed is False
+    assert rep.checks["audit_log"] is False
+    assert orch.scene == SceneMode.FAULT
+
+    # 人工复位至 IDLE 后审计仍不可写：业务操作不得先播报再报错
+    assert orch.confirm_recovery(operator_id="op_ryy", note="恢复测试", now_ms=10_100) is True
+    with pytest.raises(RuntimeError, match="审计存储不可写"):
+        orch.handle_traffic_publicity_step(now_ms=10_200)
+    assert ports["audio"].media_calls == [] and ports["audio"].tts_calls == []
+
+    # 即使 append_event 抛异常，trigger_estop 仍须锁定 ESTOP 并完成停机
+    def _boom(_entry):
+        raise OSError("readonly sqlite")
+
+    ports["audit"].append_event = _boom
+    orch.trigger_estop(reason="只读盘急停测试", now_ms=10_300, operator_id="op_ryy")
+    assert orch.scene == SceneMode.ESTOP
+    assert orch.control_owner == ControlOwner.HUMAN
+    assert orch.metrics.estop_count == 1
+
+
+def test_s03_offline_fallback_skew_measures_actual_accepted_channel():
+    """S03：在线 TTS 耗时 760ms 失败后回退离线媒体，start_skew_ms 须反映真实 760ms。"""
+    cfg = load_site_config(REPO_ROOT / "configs" / "scene_template.yaml")
+    actions = load_approved_actions(REPO_ROOT / "configs" / "approved_actions.yaml")
+    now_clock = [1_000.0]
+
+    class SlowFailTTSAudio(FakeAudioPort):
+        def play_tts(self, text: str, trace_id: str):
+            now_clock[0] += 760.0
+            return False, ""
+
+    executor = SyncActionAudioExecutor(
+        motion_port=FakeMotionPort(),
+        audio_port=SlowFailTTSAudio(),
+        polling_guard=cfg.polling_guard,
+        prefer_offline_audio=False,
+        monotonic_ms_fn=lambda: now_clock[0],
+    )
+    receipt = executor.execute_unit(actions["traffic_stop_publicity"], network_online=True)
+    assert receipt.audio_mode == "offline_media"
+    assert receipt.audio_accepted is True
+    assert receipt.start_skew_ms >= 760.0
+
+
+def test_q04_cli_rejects_empty_tables_duplicate_ids_and_string_booleans(tmp_path: Path, capsys):
+    """Q04：空动作/配时表、重复 action_id、字符串 'false'/'true' 均须非零退出并指出字段。"""
+    base_site = (REPO_ROOT / "configs" / "scene_template.yaml").read_text(encoding="utf-8")
+    bad_bool_site = tmp_path / "bad_bool_site.yaml"
+    bad_bool_site.write_text(
+        base_site.replace("allow_auto_enforcement: false", 'allow_auto_enforcement: "false"'),
+        encoding="utf-8",
+    )
+    assert cli_main(["validate-config", str(bad_bool_site)]) == 1
+    assert "allow_auto_enforcement" in capsys.readouterr().err
+
+    empty_actions = tmp_path / "empty_actions.yaml"
+    empty_actions.write_text("actions: []\n", encoding="utf-8")
+    assert (
+        cli_main(
+            [
+                "validate-config",
+                str(REPO_ROOT / "configs" / "scene_template.yaml"),
+                "--actions",
+                str(empty_actions),
+            ]
+        )
+        == 1
+    )
+    assert "actions" in capsys.readouterr().err
+
+    dup_actions = tmp_path / "dup_actions.yaml"
+    raw_act = (REPO_ROOT / "configs" / "approved_actions.yaml").read_text(encoding="utf-8")
+    dup_actions.write_text(
+        raw_act + "\n  - action_id: \"helmet_reminder\"\n    name: \"dup\"\n    lamp_phase: \"ANY\"\n"
+        "    motion_id: \"m\"\n    duration_ms: 1000\n    tts_text: \"hi\"\n"
+        "    offline_audio_file: \"a.pcm\"\n    approved_by: \"x\"\n",
+        encoding="utf-8",
+    )
+    assert (
+        cli_main(
+            [
+                "validate-config",
+                str(REPO_ROOT / "configs" / "scene_template.yaml"),
+                "--actions",
+                str(dup_actions),
+            ]
+        )
+        == 1
+    )
+    assert "helmet_reminder" in capsys.readouterr().err
+
+    empty_plans = tmp_path / "empty_plans.yaml"
+    empty_plans.write_text("simulation_only: true\nplans: []\n", encoding="utf-8")
+    assert (
+        cli_main(
+            [
+                "validate-config",
+                str(REPO_ROOT / "configs" / "scene_template.yaml"),
+                "--timing-plans",
+                str(empty_plans),
+            ]
+        )
+        == 1
+    )
+    assert "plans" in capsys.readouterr().err
+
+    str_bool_plans = tmp_path / "str_bool_plans.yaml"
+    str_bool_plans.write_text('simulation_only: "true"\nplans: []\n', encoding="utf-8")
+    assert (
+        cli_main(
+            [
+                "validate-config",
+                str(REPO_ROOT / "configs" / "scene_template.yaml"),
+                "--timing-plans",
+                str(str_bool_plans),
+            ]
+        )
+        == 1
+    )
+    assert "simulation_only" in capsys.readouterr().err
+
+
+def test_stale_recovery_cannot_override_new_takeover_and_fast_recovery_blocks_old_requests():
+    """既有 #2 + #3 + 评论 4 #1：旧恢复不得覆盖新接管；接管后快恢复须拦截旧叫号与旧导航。"""
+    orch, ports = _make_orch()
+    orch.takeover_manual(operator_id="op_a", reason="先接管", now_ms=10_000)
+
+    # 1. 操作员 A 恢复读硬件状态期间，操作员 B 再次接管
+    read_started = threading.Event()
+    read_release = threading.Event()
+    orig_get_emg = ports["safety"].get_emergency_state
+
+    def _slow_emg():
+        read_started.set()
+        read_release.wait(timeout=2.0)
+        return orig_get_emg()
+
+    ports["safety"].get_emergency_state = _slow_emg
+    rec_res: list[bool] = []
+    t_rec = threading.Thread(
+        target=lambda: rec_res.append(orch.confirm_recovery("op_a", "旧恢复", now_ms=10_100))
+    )
+    t_rec.start()
+    assert read_started.wait(timeout=1.0)
+    orch.takeover_manual(operator_id="op_b", reason="新接管覆盖", now_ms=10_200)
+    read_release.set()
+    t_rec.join(timeout=2.0)
+    assert rec_res == [False]
+    assert orch.control_owner == ControlOwner.HUMAN
+    assert orch.scene == SceneMode.MANUAL_OVERRIDE
+
+    # 恢复正常后测 2. 巡逻导航等待期间先接管再快恢复：迟到导航必须取消且不得登记为 PATROL
+    ports["safety"].get_emergency_state = orig_get_emg
+    assert orch.confirm_recovery("op_b", "恢复正常", now_ms=10_300) is True
+    nav_started = threading.Event()
+    nav_release = threading.Event()
+    orig_nav = ports["nav"].navigate_to_goal
+
+    def _slow_nav(map_id: int, target_id: int, task_id: int = 0):
+        nav_started.set()
+        nav_release.wait(timeout=2.0)
+        return orig_nav(map_id=map_id, target_id=target_id, task_id=task_id)
+
+    ports["nav"].navigate_to_goal = _slow_nav
+    nav_errs: list[Exception] = []
+
+    def _nav_worker():
+        try:
+            orch.dispatch_patrol_waypoint(map_id=1, target_id=9, operator_id="op_b", now_ms=10_400)
+        except Exception as exc:
+            nav_errs.append(exc)
+
+    t_nav = threading.Thread(target=_nav_worker)
+    t_nav.start()
+    assert nav_started.wait(timeout=1.0)
+    orch.takeover_manual(operator_id="op_b", reason="中途接管", now_ms=10_450)
+    assert orch.confirm_recovery("op_b", "快速恢复", now_ms=10_500) is True
+    nav_release.set()
+    t_nav.join(timeout=2.0)
+
+    assert len(nav_errs) == 1 and isinstance(nav_errs[0], RuntimeError)
+    assert orch.scene == SceneMode.IDLE
+    assert orch.active_nav_task_id is None
+    assert len(ports["nav"].cancelled_tasks) == 1
+
+
+def test_stop_channel_exception_does_not_abort_remaining_cleanup():
+    """既有 #4：stop_tts 抛超时异常时，HAL 停音、动作复位、导航取消与急停计数仍全部执行。"""
+    orch, ports = _make_orch()
+    ports["signal"].lamp = SignalLampState(phase=LampPhase.RED, timestamp_ms=10_000)
+    assert orch.handle_traffic_publicity_step(now_ms=10_100).executed is True
+    ok, nav_id = orch.dispatch_patrol_waypoint(map_id=1, target_id=5, operator_id="op_ryy", now_ms=10_200)
+    assert ok and nav_id
+
+    def _timeout_stop_tts(_trace_id: str) -> bool:
+        raise TimeoutError("stop_tts RPC timeout")
+
+    ports["audio"].stop_tts = _timeout_stop_tts
+    orch.trigger_estop(reason="单通道异常急停", now_ms=10_300, operator_id="op_ryy")
+
+    assert orch.scene == SceneMode.ESTOP
+    assert orch.metrics.estop_count == 1
+    assert ports["audio"].hal_stops >= 1
+    assert len(ports["motion"].resets) >= 1
+    assert nav_id in ports["nav"].cancelled_tasks
+    assert orch.active_nav_task_id is None
+    assert ports["audit"].order[-1].metadata["tts_stopped"] is False
+    assert ports["audit"].order[-1].metadata["hal_audio_stopped"] is True
+    assert ports["audit"].order[-1].metadata["motion_reset"] is True
+
+
+@pytest.mark.parametrize("site_yaml", SITE_CONFIG_FILES)
+def test_vision_events_only_play_helmet_reminder_for_no_helmet(site_yaml: Path):
+    """既有 #5：两站注入全部 8 类视觉事件，仅 NO_HELMET 播头盔提醒，其余 7 类不误播。"""
+    orch, ports = _make_site_orch(site_yaml)
+    all_types = list(EventType)
+    ports["perception"].events = [
+        VisionEvent(
+            event_type=et,
+            zone_id="zone_test",
+            track_id=f"T{idx:03d}",
+            confidence=0.92,
+            timestamp_ms=20_000 + idx * 10,
+        )
+        for idx, et in enumerate(all_types)
+    ]
+
+    accepted = orch.handle_vision_events(now_ms=20_500)
+    assert len(accepted) == len(all_types)
+    assert len(ports["audio"].media_calls) == 1
+    assert ports["audio"].media_calls[0][0] == "helmet_reminder.pcm"
+    non_helmet_logs = [
+        e for e in ports["audit"].order if e.category == "vision_event" and e.metadata["event_type"] != "NO_HELMET"
+    ]
+    assert len(non_helmet_logs) == len(all_types) - 1
+    assert all(e.metadata["audio_triggered"] is False and e.trace_id == "" for e in non_helmet_logs)
+
+
+def test_poll_audio_status_isolates_new_trace_from_previous_cache():
+    """既有 #6：新播报启动后 100ms 内查状态不得沿用旧任务的 NOT_IN_QUE，超限流窗后正常更新。"""
+    cfg = load_site_config(REPO_ROOT / "configs" / "scene_template.yaml")
+    audio = FakeAudioPort()
+    status_map: dict[str, TTSStatus] = {}
+    audio.get_audio_status = lambda tid: status_map.get(tid, TTSStatus.UNKNOWN)
+    executor = SyncActionAudioExecutor(
+        motion_port=FakeMotionPort(),
+        audio_port=audio,
+        polling_guard=cfg.polling_guard,
+        prefer_offline_audio=True,
+    )
+
+    ok1, tid1, _ = executor.speak_only(text="第一条", offline_file="a.pcm", trace_prefix="q1")
+    assert ok1 and tid1
+    status_map[tid1] = TTSStatus.NOT_IN_QUE
+    assert executor.poll_audio_status(now_ms=10_000.0) == TTSStatus.NOT_IN_QUE
+
+    ok2, tid2, _ = executor.speak_only(text="第二条", offline_file="b.pcm", trace_prefix="q2")
+    assert ok2 and tid2
+    status_map[tid2] = TTSStatus.PLAYING
+    # 100ms 后仍在 1.25s 限流窗内，绝不得返回上一条的 NOT_IN_QUE
+    assert executor.poll_audio_status(now_ms=10_100.0) == TTSStatus.IN_QUE
+    assert executor.active_trace_id == tid2
+    # 超过 1.25s 限流窗后正常读到底层 PLAYING
+    assert executor.poll_audio_status(now_ms=11_300.0) == TTSStatus.PLAYING

@@ -43,7 +43,9 @@ class SyncActionAudioExecutor:
         self._active_trace_id: str | None = None
         self._active_motion_id: str | None = None
         self._last_audio_poll_ms: float | None = None
+        self._last_audio_poll_trace_id: str | None = None
         self._last_audio_status: TTSStatus = TTSStatus.UNKNOWN
+        self._last_stop_info: dict[str, bool] = {}
 
     @property
     def active_trace_id(self) -> str | None:
@@ -55,11 +57,34 @@ class SyncActionAudioExecutor:
         with self._lock:
             return self._active_motion_id
 
+    @property
+    def last_stop_info(self) -> dict[str, bool]:
+        with self._lock:
+            return dict(self._last_stop_info)
+
     def execute_unit(
-        self, unit: ApprovedActionUnit, network_online: bool = False
+        self,
+        unit: ApprovedActionUnit,
+        network_online: bool = False,
+        is_cancelled: Callable[[], bool] | None = None,
     ) -> SyncExecutionReceipt:
-        """同步触发动作与播报，离线或无网时自动选择 PlayMediaFile，避免 PlayTTS 失败。"""
+        """同步触发动作与播报，离线或无网时自动选择 PlayMediaFile，避免 PlayTTS 失败。
+
+        - 若提供 `is_cancelled`，在动作调用前后及音频回退前核对抢占状态，急停后绝不再发新播放请求；
+        - 若在线 TTS 失败回退离线媒体，按实际受理通道发起时刻计算 start_skew_ms（S03）。
+        """
         req_trace = f"{unit.action_id}_{uuid.uuid4().hex[:8]}"
+
+        if is_cancelled and is_cancelled():
+            return SyncExecutionReceipt(
+                action_id=unit.action_id,
+                motion_id=unit.motion_id,
+                trace_id="",
+                audio_mode="cancelled",
+                motion_accepted=False,
+                audio_accepted=False,
+                start_skew_ms=0.0,
+            )
 
         t_motion = self._clock_ms()
         motion_ok = self._motion.play_motion(
@@ -67,6 +92,23 @@ class SyncActionAudioExecutor:
             duration_ms=unit.duration_ms,
             auto_reset=True,
         )
+
+        if is_cancelled and is_cancelled():
+            # 动作等待期间已被急停/接管/手动停止抢占：立即复位动作且绝不发起任何音频请求
+            if motion_ok:
+                try:
+                    self._motion.reset_motion(unit.motion_id)
+                except Exception:
+                    pass
+            return SyncExecutionReceipt(
+                action_id=unit.action_id,
+                motion_id=unit.motion_id,
+                trace_id="",
+                audio_mode="cancelled",
+                motion_accepted=False,
+                audio_accepted=False,
+                start_skew_ms=0.0,
+            )
 
         use_online_tts = (not self._prefer_offline) and network_online
         audio_mode = "offline_media"
@@ -76,7 +118,23 @@ class SyncActionAudioExecutor:
             if audio_ok:
                 audio_mode = "online_tts"
             else:
-                # 在线 TTS 异常时自动回退离线音频文件
+                if is_cancelled and is_cancelled():
+                    if motion_ok:
+                        try:
+                            self._motion.reset_motion(unit.motion_id)
+                        except Exception:
+                            pass
+                    return SyncExecutionReceipt(
+                        action_id=unit.action_id,
+                        motion_id=unit.motion_id,
+                        trace_id="",
+                        audio_mode="cancelled",
+                        motion_accepted=False,
+                        audio_accepted=False,
+                        start_skew_ms=0.0,
+                    )
+                # 在线 TTS 异常时自动回退离线音频文件，并按实际受理通道发起时刻重新计时（S03）
+                t_audio = self._clock_ms()
                 audio_ok, actual_trace = self._audio.play_media_file(
                     unit.offline_audio_file, req_trace
                 )
@@ -89,6 +147,7 @@ class SyncActionAudioExecutor:
         with self._lock:
             self._active_motion_id = unit.motion_id if motion_ok else None
             self._active_trace_id = actual_trace if audio_ok else None
+            self._last_audio_poll_trace_id = None
             self._last_audio_status = TTSStatus.IN_QUE if audio_ok else TTSStatus.ERROR
 
         return SyncExecutionReceipt(
@@ -107,28 +166,39 @@ class SyncActionAudioExecutor:
         offline_file: str = "",
         network_online: bool = False,
         trace_prefix: str = "speech",
+        is_cancelled: Callable[[], bool] | None = None,
     ) -> tuple[bool, str, str]:
-        """纯语音播报（如大厅问答/叫号），同样遵循无网降级规则。"""
+        """纯语音播报（如大厅问答/叫号），同样遵循无网降级与抢占拦截规则。"""
+        if is_cancelled and is_cancelled():
+            return False, "", "cancelled"
         req_trace = f"{trace_prefix}_{uuid.uuid4().hex[:8]}"
         if (not self._prefer_offline) and network_online and len(text.encode("utf-8")) <= 1024:
             ok, actual_trace = self._audio.play_tts(text, req_trace)
             if ok:
                 with self._lock:
                     self._active_trace_id = actual_trace
+                    self._last_audio_poll_trace_id = None
+                    self._last_audio_status = TTSStatus.IN_QUE
                 return True, actual_trace, "online_tts"
+            if is_cancelled and is_cancelled():
+                return False, "", "cancelled"
         if offline_file:
             ok, actual_trace = self._audio.play_media_file(offline_file, req_trace)
             with self._lock:
                 self._active_trace_id = actual_trace if ok else None
+                self._last_audio_poll_trace_id = None
+                self._last_audio_status = TTSStatus.IN_QUE if ok else TTSStatus.ERROR
             return ok, actual_trace, "offline_media"
         # 无离线文件且非首选在线时仍尝试 TTS（由适配层决定本地合成或回退）
         ok, actual_trace = self._audio.play_tts(text[:200], req_trace)
         with self._lock:
             self._active_trace_id = actual_trace if ok else None
+            self._last_audio_poll_trace_id = None
+            self._last_audio_status = TTSStatus.IN_QUE if ok else TTSStatus.ERROR
         return ok, actual_trace, "online_tts_fallback"
 
     def poll_audio_status(self, now_ms: float | None = None) -> TTSStatus:
-        """遵守 AimDK < 1 Hz 安全限流查询当前播报状态，未到间隔返回缓存值。"""
+        """遵守 AimDK < 1 Hz 安全限流查询当前播报状态，并按 trace_id 隔离缓存避免串读旧任务。"""
         with self._lock:
             trace_id = self._active_trace_id
             if not trace_id:
@@ -136,32 +206,59 @@ class SyncActionAudioExecutor:
             ts = now_ms if now_ms is not None else self._clock_ms()
             min_gap_ms = self._guard.audio_poll_interval_sec * 1000.0
             if self._last_audio_poll_ms is not None and (ts - self._last_audio_poll_ms) < min_gap_ms:
-                return self._last_audio_status
+                if self._last_audio_poll_trace_id == trace_id:
+                    return self._last_audio_status
+                # 新启动的播报处于全局限流冷却期内：返回新任务初始态，绝不返回旧任务的 NOT_IN_QUE/END
+                return TTSStatus.IN_QUE
             self._last_audio_poll_ms = ts
 
-        status = self._audio.get_audio_status(trace_id)
+        try:
+            status = self._audio.get_audio_status(trace_id)
+        except Exception:
+            return TTSStatus.UNKNOWN
+
         with self._lock:
+            if self._active_trace_id != trace_id:
+                # 查询在途时已切换/停止任务，拒绝过期旧回包覆盖新任务状态
+                return self._last_audio_status if self._active_trace_id else TTSStatus.STOP
+            self._last_audio_poll_trace_id = trace_id
             self._last_audio_status = status
             if status in (TTSStatus.END, TTSStatus.STOP, TTSStatus.NOT_IN_QUE, TTSStatus.ERROR):
-                if self._active_trace_id == trace_id:
-                    self._active_trace_id = None
+                self._active_trace_id = None
         return status
 
     def stop_immediately(self) -> dict[str, bool]:
-        """立即打断当前语音并复位动作（支持手动停止、冲突中止与急停）。"""
+        """立即打断当前语音并复位动作；逐通道独立执行，单通道异常绝不中断其余清理。"""
         with self._lock:
             trace_id = self._active_trace_id
             motion_id = self._active_motion_id or ""
             self._active_trace_id = None
             self._active_motion_id = None
+            self._last_audio_poll_trace_id = None
             self._last_audio_status = TTSStatus.STOP
+
         tts_stopped = True
         if trace_id:
-            tts_stopped = self._audio.stop_tts(trace_id)
-        hal_stopped = self._audio.stop_hal_audio()
-        motion_reset = self._motion.reset_motion(motion_id)
-        return {
+            try:
+                tts_stopped = bool(self._audio.stop_tts(trace_id))
+            except Exception:
+                tts_stopped = False
+
+        try:
+            hal_stopped = bool(self._audio.stop_hal_audio())
+        except Exception:
+            hal_stopped = False
+
+        try:
+            motion_reset = bool(self._motion.reset_motion(motion_id))
+        except Exception:
+            motion_reset = False
+
+        info = {
             "tts_stopped": tts_stopped,
             "hal_audio_stopped": hal_stopped,
             "motion_reset": motion_reset,
         }
+        with self._lock:
+            self._last_stop_info = dict(info)
+        return info
