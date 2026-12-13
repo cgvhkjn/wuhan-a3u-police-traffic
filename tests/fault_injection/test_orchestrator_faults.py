@@ -820,3 +820,118 @@ def test_poll_audio_status_isolates_new_trace_from_previous_cache():
     assert executor.active_trace_id == tid2
     # 超过 1.25s 限流窗后正常读到底层 PLAYING
     assert executor.poll_audio_status(now_ms=11_300.0) == TTSStatus.PLAYING
+
+
+def test_p0_1_stop_in_flight_and_unconfirmed_stop_block_recovery_and_new_tasks():
+    """P0 #1：停止仍在途或停机/导航取消未确认时，严禁恢复或下发新自动任务；重新确认停机后才可恢复。"""
+    orch, ports = _make_orch()
+    ok, tid = orch.dispatch_patrol_waypoint(map_id=1, target_id=4, operator_id="op_ryy", now_ms=10_000)
+    assert ok and tid
+
+    # 1. 停止仍在途（stop_hal_audio 阻塞）：并发恢复与新任务均必须被拒绝
+    stop_entered = threading.Event()
+    stop_release = threading.Event()
+    orig_hal_stop = ports["audio"].stop_hal_audio
+
+    def _slow_hal_stop() -> bool:
+        stop_entered.set()
+        stop_release.wait(timeout=2.0)
+        return orig_hal_stop()
+
+    ports["audio"].stop_hal_audio = _slow_hal_stop
+    t_stop = threading.Thread(
+        target=lambda: orch.stop_current_execution(operator_id="op_ryy", now_ms=10_100)
+    )
+    t_stop.start()
+    assert stop_entered.wait(timeout=1.0)
+    assert orch.get_runtime_snapshot()["stop_in_flight"] == 1
+    assert orch.confirm_recovery(operator_id="op_ryy", note="停机在途尝试恢复", now_ms=10_150) is False
+    with pytest.raises(RuntimeError, match="停机指令仍在执行中"):
+        orch.handle_traffic_publicity_step(now_ms=10_160)
+    stop_release.set()
+    t_stop.join(timeout=2.0)
+    assert orch.get_runtime_snapshot()["stop_in_flight"] == 0
+
+    # 2. 普通停止遇导航取消失败：不得停在 PAUSED 放行新任务，必须锁 FAULT 并拒恢复；再次停机全部确认后方可恢复
+    ports["audio"].stop_hal_audio = orig_hal_stop
+    ok2, tid2 = orch.dispatch_patrol_waypoint(map_id=1, target_id=5, operator_id="op_ryy", now_ms=10_200)
+    assert ok2 and tid2
+    orig_cancel = ports["nav"].cancel_task
+    ports["nav"].cancel_task = lambda _tid: False
+    orch.stop_current_execution(operator_id="op_ryy", now_ms=10_300)
+    assert orch.scene == SceneMode.FAULT
+    assert orch.active_nav_task_ids == [tid2]
+    assert orch.get_runtime_snapshot()["stop_unconfirmed_reason"] != ""
+    assert orch.confirm_recovery(operator_id="op_ryy", note="导航未取消尝试恢复", now_ms=10_350) is False
+    with pytest.raises(RuntimeError):
+        orch.handle_traffic_publicity_step(now_ms=10_360)
+
+    # 恢复取消通道并重新执行停机全部确认后，允许人工恢复
+    ports["nav"].cancel_task = orig_cancel
+    orch.stop_current_execution(operator_id="op_ryy", now_ms=10_400)
+    assert orch.active_nav_task_ids == []
+    assert orch.get_runtime_snapshot()["stop_unconfirmed_reason"] == ""
+    assert orch.confirm_recovery(operator_id="op_ryy", note="停机确认后恢复", now_ms=10_450) is True
+    assert orch.scene == SceneMode.IDLE
+
+
+def test_p0_2_nav_receipt_late_cancel_failure_retains_id_and_blocks_recovery():
+    """P0 #2：导航在途期间并发停机且迟到回执取消失败时，保留任务 ID、标记停止未确认并阻断恢复。"""
+    orch, ports = _make_orch()
+    nav_started = threading.Event()
+    nav_release = threading.Event()
+    orig_nav = ports["nav"].navigate_to_goal
+    orig_cancel = ports["nav"].cancel_task
+
+    def _slow_nav(map_id: int, target_id: int, task_id: int = 0):
+        nav_started.set()
+        nav_release.wait(timeout=2.0)
+        return orig_nav(map_id=map_id, target_id=target_id, task_id=task_id)
+
+    ports["nav"].navigate_to_goal = _slow_nav
+    ports["nav"].cancel_task = lambda _tid: False  # 迟到回执取消失败
+    errs: list[Exception] = []
+
+    def _worker():
+        try:
+            orch.dispatch_patrol_waypoint(map_id=1, target_id=6, operator_id="op_ryy", now_ms=20_000)
+        except Exception as exc:
+            errs.append(exc)
+
+    t = threading.Thread(target=_worker)
+    t.start()
+    assert nav_started.wait(timeout=1.0)
+    orch.takeover_manual(operator_id="op_ryy", reason="导航在途人工接管", now_ms=20_100)
+    nav_release.set()
+    t.join(timeout=2.0)
+
+    assert len(errs) == 1 and isinstance(errs[0], RuntimeError)
+    assert len(orch.active_nav_task_ids) == 1  # 未确认取消的迟到任务被完整保留追踪
+    assert orch.confirm_recovery(operator_id="op_ryy", note="存在未取消迟到导航尝试恢复", now_ms=20_200) is False
+
+    # 恢复取消通道并重新停机清空后允许恢复
+    ports["nav"].cancel_task = orig_cancel
+    orch.stop_current_execution(operator_id="op_ryy", now_ms=20_300)
+    assert orch.active_nav_task_ids == []
+    assert orch.confirm_recovery(operator_id="op_ryy", note="清空迟到导航后恢复", now_ms=20_400) is True
+
+
+def test_p0_3_unhealthy_safety_monitor_with_empty_alerts_fails_closed():
+    """P0 #3（编排层双保险）：ROS 正常且告警列表为空，但 safety.health_check() 为 False 时自检与恢复必须拒绝。"""
+    orch, ports = _make_orch()
+    ports["safety"].emergency = EmergencyState()
+    ports["safety"].alerts = []
+    hds_online = [False]
+    ports["safety"].health_check = lambda: hds_online[0]
+
+    rep = orch.run_self_check(now_ms=30_000, operator_id="op_ryy")
+    assert rep.passed is False
+    assert rep.checks["estop_clear"] is False
+    assert rep.checks["safety_alerts_clear"] is False
+    assert orch.scene == SceneMode.FAULT
+    assert orch.confirm_recovery(operator_id="op_ryy", note="HDS 离线尝试恢复", now_ms=30_100) is False
+    assert orch.scene == SceneMode.FAULT
+
+    hds_online[0] = True
+    assert orch.confirm_recovery(operator_id="op_ryy", note="HDS 恢复在线后确认", now_ms=30_200) is True
+    assert orch.scene == SceneMode.IDLE

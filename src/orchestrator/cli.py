@@ -20,6 +20,9 @@ from .config_loader import (
 )
 
 
+_PLACEHOLDER_APPROVAL_MARKERS = ("待确认", "TBD", "TODO", "PLACEHOLDER")
+
+
 def cmd_validate_config(args: argparse.Namespace) -> int:
     site = load_site_config(Path(args.site_config))
     summary: dict[str, object] = {
@@ -32,10 +35,21 @@ def cmd_validate_config(args: argparse.Namespace) -> int:
         "alert_poll_interval_sec": site.polling_guard.alert_poll_interval_sec,
         "audio_poll_interval_sec": site.polling_guard.audio_poll_interval_sec,
         "compliance_verified": True,
+        "strict_production": bool(args.strict_production),
     }
     if args.actions:
         actions = load_approved_actions(Path(args.actions))
+        if args.strict_production:
+            for unit in actions.values():
+                approver = unit.approved_by.strip()
+                upper = approver.upper()
+                if not approver or any(m in upper or m in approver for m in _PLACEHOLDER_APPROVAL_MARKERS):
+                    raise ValueError(
+                        f"进场严格校验失败：动作 {unit.action_id} 的 approved_by={unit.approved_by!r} 仍为待确认占位值"
+                    )
         summary["approved_actions_count"] = len(actions)
+    elif args.strict_production:
+        raise ValueError("进场严格校验模式必须提供 --actions 审核动作表")
     if args.timing_plans:
         plans = load_offline_timing_plans(Path(args.timing_plans))
         summary["offline_timing_plans_count"] = len(plans)
@@ -55,6 +69,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_val.add_argument("site_config", help="站点配置文件路径（如 configs/scene_template.yaml）")
     p_val.add_argument("--actions", default="", help="审核动作话术表路径（如 configs/approved_actions.yaml）")
     p_val.add_argument("--timing-plans", default="", help="交警离线红绿灯方案路径")
+    p_val.add_argument(
+        "--strict-production",
+        action="store_true",
+        help="进场严格校验模式：拒绝含“待确认/TBD/TODO”占位审批词的动作物料",
+    )
     p_val.set_defaults(func=cmd_validate_config)
     return parser
 
