@@ -56,6 +56,7 @@ class QueueAttempt:
     retry_ticket: str | None = None
     record: QueueCallRecord | None = None
     require_receipt: bool = False
+    settled_retry_reason: RetryReason | None = None
 
 
 def _default_clock() -> int:
@@ -233,6 +234,7 @@ class DualSourceQueueService:
                 self._mark_called(record)
             else:
                 self._retry[record.ticket_no] = (record, retry_reason)
+            attempt.settled_retry_reason = retry_reason
 
     def resolve_retry(
         self, ticket_no: str, persist_resolution: Callable[[QueueCallRecord], None]

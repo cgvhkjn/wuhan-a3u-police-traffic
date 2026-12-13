@@ -456,6 +456,74 @@ def test_operator_resolves_unconfirmed_ticket_without_replaying_audio(
         assert len(audio.tts_calls) == 1
 
 
+def test_queue_call_reports_unknown_when_receipt_write_fails_after_playback(
+    m1_queue_runtime, dashboard_api,
+) -> None:
+    create_app, TestClient = dashboard_api
+    orch, store, queue, audio = m1_queue_runtime
+    audio.tts_available = True
+    registered = queue.submit_manual_call("A113", orch.config.windows[0].window_id, "staff_01", 1000)
+    store._conn.execute(
+        "CREATE TEMP TRIGGER reject_call_receipt BEFORE INSERT ON main.audit_log "
+        "WHEN NEW.category = 'queue_call' "
+        "BEGIN SELECT RAISE(ABORT, 'simulated receipt write failure'); END"
+    )
+    app = create_app(orchestrator=orch, audit_store=store, queue_service=queue)
+    with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50000)) as client:
+        assert client.get("/api/health").json()["audit_store"] is True
+        response = client.post("/api/queue/next")
+        assert response.status_code == 200
+        outcome = response.json()
+        assert outcome["status"] == "UNCONFIRMED" and outcome["retryable"]
+        assert outcome["taken"] and not outcome["called"] and outcome["audio_accepted"] is None
+        assert "票号已保留" in outcome["detail"] and "现场核对" in outcome["detail"]
+        assert outcome["audit_event_id"] is None
+        assert queue.pending_retries() == [(registered, "UNCONFIRMED")]
+        assert len(audio.tts_calls) == 1
+        assert store.query_recent() == []
+
+        store._conn.execute("DROP TRIGGER reject_call_receipt")
+        resolved = client.post("/api/queue/resolve/A113", json={
+            "confirmed": True, "operator_id": "staff_02",
+        })
+        assert resolved.status_code == 200 and resolved.json()["status"] == "RESOLVED"
+        assert queue.pending_retries() == [] and len(audio.tts_calls) == 1
+
+
+def test_dashboard_preserves_unconfirmed_interruption_reported_by_orchestrator(
+    m1_queue_runtime, dashboard_api, monkeypatch,
+) -> None:
+    create_app, TestClient = dashboard_api
+    orch, store, queue, audio = m1_queue_runtime
+    audio.tts_available = True
+    registered = queue.submit_manual_call("A114", orch.config.windows[0].window_id, "staff_01", 1000)
+
+    def report_interruption_after_acceptance(now_ms):
+        with queue.track_attempt() as attempt:
+            assert queue.fetch_next_call() is registered
+            ok, _trace, _mode = orch.executor.speak_only(
+                text="请 A114 号到窗口", network_online=False, trace_prefix="queue_A114",
+            )
+            assert ok
+            orch.takeover_manual("staff_01", "模拟受理后接管", now_ms)
+            queue.finish_attempt(attempt, retry_reason="UNCONFIRMED")
+            raise RuntimeError("人工接管已中断任务")
+
+    monkeypatch.setattr(orch, "handle_queue_call", report_interruption_after_acceptance)
+    app = create_app(orchestrator=orch, audit_store=store, queue_service=queue)
+    with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50000)) as client:
+        response = client.post("/api/queue/next")
+        assert response.status_code == 200 and response.json()["status"] == "UNCONFIRMED"
+        assert queue.pending_retries() == [(registered, "UNCONFIRMED")]
+        event, = store.query_recent(category="queue_call")
+        assert event["result"] == "UNCONFIRMED"
+        resolved = client.post("/api/queue/resolve/A114", json={
+            "confirmed": True, "operator_id": "staff_02",
+        })
+        assert resolved.status_code == 200 and resolved.json()["status"] == "RESOLVED"
+        assert len(audio.tts_calls) == 1
+
+
 def test_concurrent_calls_at_same_timestamp_keep_their_own_receipts(
     runtime, dashboard_api, monkeypatch,
 ) -> None:

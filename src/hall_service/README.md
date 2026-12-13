@@ -39,6 +39,7 @@ queue = DualSourceQueueService(
 普通取号使用 `fetch_next_call()`，直传票使用 `claim_manual_call(manual_call)`，返回空时结束该次叫号。
 成功写入本次 `CALLED` 审计后调用 `finish_attempt(attempt, retry_reason=None)`。
 本次已落库回执为 `AUDIO_FAIL` 或已确定中断时，按对应原因结算。缺少已落库回执时，由最外层退出保留为 `UNCONFIRMED`，等待人工核对后重试。
+已受理播报后发生中断时，编排层用 `UNCONFIRMED` 结算，让看板保留现场核对和人工结案入口。发出播报前发生的中断使用 `INTERRUPTED`。
 看板发起的调用和编排器内部的嵌套跟踪共享同一票据。
 
 ## 知识库维护

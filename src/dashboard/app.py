@@ -389,6 +389,9 @@ def create_app(
                 record = attempt.record
                 if exc.status_code != 409 or record is None:
                     raise
+                if attempt.settled_retry_reason == "UNCONFIRMED":
+                    event_id = _log_interrupted_call(orch, store, record, when, result="UNCONFIRMED")
+                    return _unconfirmed_queue_call(record, retryable=True, audit_event_id=event_id)
                 queue.finish_attempt(attempt, retry_reason="INTERRUPTED")
                 event_id = _log_interrupted_call(orch, store, record, when)
                 return JSONResponse(
@@ -399,6 +402,13 @@ def create_app(
                     ),
                     status_code=409,
                 )
+            except sqlite3.Error as exc:
+                _LOGGER.exception("叫号审计写入失败")
+                record = attempt.record
+                if record is None:
+                    raise HTTPException(status_code=503, detail="本地审计暂不可用") from exc
+                queue.finish_attempt(attempt, retry_reason="UNCONFIRMED")
+                return _unconfirmed_queue_call(record, retryable=True)
 
             if record is not None:
                 return _complete_queue_call(queue, attempt, record, receipts)
@@ -555,21 +565,27 @@ def _complete_queue_call(
             "AUDIO_FAIL", record, detail="播报未受理，票号已保留，请核对后重试",
             retryable=True, audit_event_id=event_id,
         ))
+    return _unconfirmed_queue_call(record, retryable=retained)
+
+
+def _unconfirmed_queue_call(
+    record: QueueCallRecord, *, retryable: bool, audit_event_id: str | None = None,
+) -> JSONResponse:
+    detail = "播报状态未确认，票号已保留，请先在现场核对" if retryable else "播报状态未确认，请先在现场核对"
     return JSONResponse(_queue_outcome(
-        "UNCONFIRMED", record,
-        detail="未取得本次播报的审计回执，请核对设备和待重试列表",
-        retryable=retained,
+        "UNCONFIRMED", record, detail=detail, retryable=retryable, audit_event_id=audit_event_id,
     ))
 
 
 def _log_interrupted_call(
-    orch: Any, store: SQLiteAuditLogStore, record: QueueCallRecord, when: int
+    orch: Any, store: SQLiteAuditLogStore, record: QueueCallRecord, when: int,
+    *, result: str = "INTERRUPTED",
 ) -> str | None:
     event_id = f"evt_{uuid4().hex[:12]}"
     entry = AuditLogEntry(
         event_id=event_id, timestamp_ms=when, site_id=orch.config.site_id, scene=orch.scene,
         category="queue_call", summary=f"叫号中断，已保留票号 {record.ticket_no}",
-        result="INTERRUPTED", human_review_required=True,
+        result=result, human_review_required=True,
         metadata={
             "ticket_no": record.ticket_no, "window_id": record.window_id,
             "source": record.source.value,
