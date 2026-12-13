@@ -772,7 +772,8 @@ class MissionOrchestrator:
         track_fn = getattr(queue_port, "track_attempt", None) if queue_port is not None else None
         claim_manual_fn = getattr(queue_port, "claim_manual_call", None) if queue_port is not None else None
         finish_fn = getattr(queue_port, "finish_attempt", None) if queue_port is not None else None
-        use_tracking = callable(track_fn) and callable(finish_fn)
+        # 仅当队列服务实现了支持嵌套的统一结算协议（含 claim_manual_call）时启用内层 track_attempt
+        use_tracking = callable(track_fn) and callable(claim_manual_fn) and callable(finish_fn)
         ctx = track_fn() if use_tracking else nullcontext(None)
 
         with ctx as attempt:
