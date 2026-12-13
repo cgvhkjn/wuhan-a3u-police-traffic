@@ -119,6 +119,8 @@ class MissionOrchestrator:
         self._owner: ControlOwner = ControlOwner.AUTO
         self._active_nav_tasks: list[str] = []
         self._active_publicity_phase: LampPhase | None = None
+        self._active_worken_start_ms: int | None = None
+        self._active_worken_planned_ms: int = 0
         self._last_safety_poll_ms: int | None = None
         self._recent_vision_keys: dict[tuple[str, str, str], int] = {}
         self._windows = {w.window_id: w for w in config.windows}
@@ -152,6 +154,7 @@ class MissionOrchestrator:
                 "sync_skew_samples": snap.sync_skew_samples,
                 "sync_skew_p95_ms": snap.sync_skew_p95_ms,
                 "worken_active_ms": snap.worken_active_ms,
+                "unknown_duration_ms": snap.unknown_duration_ms,
                 "fault_count": snap.fault_count,
                 "estop_count": snap.estop_count,
                 "manual_takeover_count": snap.manual_takeover_count,
@@ -457,12 +460,45 @@ class MissionOrchestrator:
         )
         return scene_after
 
+    def _pop_active_worken_locked(self) -> tuple[int, int] | None:
+        """原子取出当前在途宣传动作的开始时间戳与已暂计计划时长，避免并发停机重复扣减。"""
+        start_ms = self._active_worken_start_ms
+        planned_ms = self._active_worken_planned_ms
+        self._active_worken_start_ms = None
+        self._active_worken_planned_ms = 0
+        if start_ms is None or planned_ms <= 0:
+            return None
+        return (start_ms, planned_ms)
+
+    def _finalize_worken_settlement(
+        self,
+        active_worken: tuple[int, int] | None,
+        now_ms: int,
+        *,
+        stop_confirmed: bool,
+    ) -> None:
+        """S02：按实际经过时长扣回提前中止的计划时长；时钟回退或停机未确认导致区间未知时单列。"""
+        if active_worken is None:
+            return
+        start_ms, planned_ms = active_worken
+        elapsed_ms = int(now_ms) - int(start_ms)
+        if elapsed_ms < 0:
+            self.metrics.adjust_worken_duration(deduct_ms=planned_ms, unknown_ms=planned_ms)
+            return
+        if elapsed_ms >= planned_ms:
+            return
+        if stop_confirmed:
+            self.metrics.adjust_worken_duration(deduct_ms=planned_ms - elapsed_ms, unknown_ms=0)
+        else:
+            self.metrics.adjust_worken_duration(deduct_ms=planned_ms, unknown_ms=planned_ms)
+
     def stop_current_execution(self, operator_id: str, now_ms: int, reason: str = "手动停止") -> None:
         """随时停止当前动作、语音与活跃导航（A01 + P0 #1：停止未确认时锁定 FAULT 禁止放行新任务）。"""
         with self._lock:
             self._state_epoch += 1
             self._stop_in_flight += 1
             self._active_publicity_phase = None
+            active_worken = self._pop_active_worken_locked()
             has_nav = bool(self._active_nav_tasks)
             if self._scene not in (SceneMode.ESTOP, SceneMode.MANUAL_OVERRIDE, SceneMode.FAULT):
                 self._scene = SceneMode.PAUSED
@@ -474,11 +510,13 @@ class MissionOrchestrator:
             stop_info = self.executor.stop_immediately()
             nav_all_cancelled, remaining_nav = self._cancel_tracked_nav_tasks()
         finally:
-            channels_ok = bool(stop_info) and all(stop_info.values()) and (nav_all_cancelled if has_nav else True)
+            motion_audio_ok = bool(stop_info) and all(stop_info.values())
+            channels_ok = motion_audio_ok and (nav_all_cancelled if has_nav else True)
+            self._finalize_worken_settlement(active_worken, now_ms, stop_confirmed=motion_audio_ok)
             with self._lock:
                 self._stop_in_flight = max(0, self._stop_in_flight - 1)
                 self._settle_stop_locked(
-                    channels_ok=bool(stop_info) and all(stop_info.values()),
+                    channels_ok=motion_audio_ok,
                     remaining_nav=remaining_nav,
                     escalate_to_fault=True,
                 )
@@ -516,7 +554,14 @@ class MissionOrchestrator:
             try:
                 verify_authorized_command(command)
             except ComplianceViolationError as exc:
-                self.executor.stop_immediately()
+                with self._lock:
+                    active_worken = self._pop_active_worken_locked()
+                stop_info = self.executor.stop_immediately()
+                self._finalize_worken_settlement(
+                    active_worken,
+                    now_ms,
+                    stop_confirmed=bool(stop_info) and all(stop_info.values()),
+                )
                 with self._lock:
                     self._active_publicity_phase = None
                     if self._scene not in (SceneMode.ESTOP, SceneMode.MANUAL_OVERRIDE, SceneMode.FAULT):
@@ -536,7 +581,14 @@ class MissionOrchestrator:
         # 2. 锁外读取并校验测试灯态新鲜度
         lamp = self._signal.get_latest_lamp_state()
         if not lamp.is_fresh(now_ms, self.config.signal_ttl_sec):
-            self.executor.stop_immediately()
+            with self._lock:
+                active_worken = self._pop_active_worken_locked()
+            stop_info = self.executor.stop_immediately()
+            self._finalize_worken_settlement(
+                active_worken,
+                now_ms,
+                stop_confirmed=bool(stop_info) and all(stop_info.values()),
+            )
             with self._lock:
                 self._assert_not_preempted_locked(epoch)
                 self._active_publicity_phase = None
@@ -562,7 +614,14 @@ class MissionOrchestrator:
             and command.target_phase != LampPhase.ANY
             and command.target_phase != lamp.phase
         ):
-            self.executor.stop_immediately()
+            with self._lock:
+                active_worken = self._pop_active_worken_locked()
+            stop_info = self.executor.stop_immediately()
+            self._finalize_worken_settlement(
+                active_worken,
+                now_ms,
+                stop_confirmed=bool(stop_info) and all(stop_info.values()),
+            )
             with self._lock:
                 self._assert_not_preempted_locked(epoch)
                 self._active_publicity_phase = None
@@ -587,6 +646,7 @@ class MissionOrchestrator:
         unit = self._resolve_action_unit(lamp.phase, command.action_id if command else None)
         if unit is None:
             stopped_old = False
+            active_worken = None
             with self._lock:
                 self._assert_not_preempted_locked(epoch)
                 has_active_work = bool(
@@ -594,8 +654,15 @@ class MissionOrchestrator:
                     or self.executor.active_motion_id
                     or (self._active_publicity_phase is not None and self._active_publicity_phase != lamp.phase)
                 )
+                if has_active_work:
+                    active_worken = self._pop_active_worken_locked()
             if has_active_work:
-                self.executor.stop_immediately()
+                stop_info = self.executor.stop_immediately()
+                self._finalize_worken_settlement(
+                    active_worken,
+                    now_ms,
+                    stop_confirmed=bool(stop_info) and all(stop_info.values()),
+                )
                 stopped_old = True
                 with self._lock:
                     self._assert_not_preempted_locked(epoch)
@@ -628,16 +695,31 @@ class MissionOrchestrator:
         with self.executor.cancel_scope(lambda: self._is_preempted(epoch)):
             receipt = self.executor.execute_unit(unit, network_online=network_online)
 
+        preempted = False
         with self._lock:
             if self._state_epoch != epoch:
-                self.executor.stop_immediately()
-                self._assert_not_preempted_locked(epoch)
-            both_ok = receipt.motion_accepted and receipt.audio_accepted
-            if both_ok:
-                self._active_publicity_phase = lamp.phase
+                preempted = True
             else:
-                self._active_publicity_phase = None
-            scene_after = self._scene
+                both_ok = receipt.motion_accepted and receipt.audio_accepted
+                if both_ok:
+                    planned_ms = max(0, int(unit.duration_ms))
+                    self._active_publicity_phase = lamp.phase
+                    self._active_worken_start_ms = now_ms if planned_ms > 0 else None
+                    self._active_worken_planned_ms = planned_ms
+                    self.metrics.record_execution(
+                        success=True,
+                        duration_ms=planned_ms,
+                        skew_ms=receipt.start_skew_ms,
+                    )
+                else:
+                    self._active_publicity_phase = None
+                    self._active_worken_start_ms = None
+                    self._active_worken_planned_ms = 0
+                scene_after = self._scene
+        if preempted:
+            self.executor.stop_immediately()
+            with self._lock:
+                self._assert_not_preempted_locked(epoch)
 
         # A04：动作或语音任一被拒不得向调用方报成功；区分 PARTIAL 与 REJECTED 并保留真实活跃通道供停机追踪
         if not both_ok:
@@ -671,11 +753,6 @@ class MissionOrchestrator:
             )
             return ArbitrationDecision(False, reason, scene_after, receipt=receipt)
 
-        self.metrics.record_execution(
-            success=True,
-            duration_ms=unit.duration_ms,
-            skew_ms=receipt.start_skew_ms,
-        )
         self._log(
             now_ms=now_ms,
             category="traffic_publicity",
@@ -815,15 +892,22 @@ class MissionOrchestrator:
                     network_online=(self.config.network_mode == "online_lan"),
                     trace_prefix=f"queue_{record.ticket_no}",
                 )
+            preempted = False
             try:
                 with self._lock:
                     if self._state_epoch != epoch:
-                        self.executor.stop_immediately()
+                        preempted = True
+                    else:
+                        scene_after = self._scene
+                if preempted:
+                    self.executor.stop_immediately()
+                    with self._lock:
                         self._assert_not_preempted_locked(epoch)
-                    scene_after = self._scene
             except Exception:
                 if use_tracking and attempt is not None:
-                    finish_fn(attempt, retry_reason="INTERRUPTED")
+                    # H02：音频端已受理播报（ok=True）后在写回执前发生抢占，可能已发声，
+                    # 必须按 UNCONFIRMED 结算以便现场经看板人工结案去重，而非按 INTERRUPTED 阻断结案。
+                    finish_fn(attempt, retry_reason="UNCONFIRMED" if ok else "INTERRUPTED")
                 raise
 
             annotation = (
@@ -1087,6 +1171,7 @@ class MissionOrchestrator:
             self._scene = SceneMode.ESTOP
             self._owner = ControlOwner.HUMAN
             self._active_publicity_phase = None
+            active_worken = self._pop_active_worken_locked()
             self._state_epoch += 1
             self._stop_in_flight += 1
             has_nav = bool(self._active_nav_tasks)
@@ -1104,10 +1189,12 @@ class MissionOrchestrator:
             stop_info = self.executor.stop_immediately()
             nav_all_cancelled, remaining_nav = self._cancel_tracked_nav_tasks()
         finally:
+            motion_audio_ok = bool(stop_info) and all(stop_info.values())
+            self._finalize_worken_settlement(active_worken, now_ms, stop_confirmed=motion_audio_ok)
             with self._lock:
                 self._stop_in_flight = max(0, self._stop_in_flight - 1)
                 self._settle_stop_locked(
-                    channels_ok=bool(stop_info) and all(stop_info.values()),
+                    channels_ok=motion_audio_ok,
                     remaining_nav=remaining_nav,
                     sw_ok=sw_ok,
                     escalate_to_fault=False,
@@ -1140,6 +1227,7 @@ class MissionOrchestrator:
             self._owner = ControlOwner.HUMAN
             self._scene = SceneMode.MANUAL_OVERRIDE
             self._active_publicity_phase = None
+            active_worken = self._pop_active_worken_locked()
             self._state_epoch += 1
             self._stop_in_flight += 1
             has_nav = bool(self._active_nav_tasks)
@@ -1151,10 +1239,12 @@ class MissionOrchestrator:
             stop_info = self.executor.stop_immediately()
             nav_all_cancelled, remaining_nav = self._cancel_tracked_nav_tasks()
         finally:
+            motion_audio_ok = bool(stop_info) and all(stop_info.values())
+            self._finalize_worken_settlement(active_worken, now_ms, stop_confirmed=motion_audio_ok)
             with self._lock:
                 self._stop_in_flight = max(0, self._stop_in_flight - 1)
                 self._settle_stop_locked(
-                    channels_ok=bool(stop_info) and all(stop_info.values()),
+                    channels_ok=motion_audio_ok,
                     remaining_nav=remaining_nav,
                     escalate_to_fault=False,
                 )

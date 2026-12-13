@@ -43,7 +43,7 @@ from tests.fakes.in_memory_ports import (
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
-def _make_orch():
+def _make_orch(queue_port=None):
     cfg = load_site_config(REPO_ROOT / "configs" / "scene_template.yaml")
     actions = load_approved_actions(REPO_ROOT / "configs" / "approved_actions.yaml")
     ports = {
@@ -64,6 +64,7 @@ def _make_orch():
         safety_port=ports["safety"],
         signal_port=ports["signal"],
         audit_port=ports["audit"],
+        queue_port=queue_port,
         perception_port=ports["perception"],
     )
     return orch, ports
@@ -935,3 +936,109 @@ def test_p0_3_unhealthy_safety_monitor_with_empty_alerts_fails_closed():
     hds_online[0] = True
     assert orch.confirm_recovery(operator_id="op_ryy", note="HDS 恢复在线后确认", now_ms=30_200) is True
     assert orch.scene == SceneMode.IDLE
+
+
+def test_h02_queue_call_takeover_after_audio_accepted_settles_unconfirmed_and_resolvable():
+    """H02 编排边界：音频端已受理播报（ok=True）但写回执前发生人工接管时，结算为 UNCONFIRMED 且可人工结案去重。"""
+    from hall_service.queue_service import DualSourceQueueService
+
+    queue = DualSourceQueueService(allowed_windows={"1", "2"}, dedup_window_ms=300_000, clock=lambda: 40_000)
+    queue.submit_manual_call(ticket_no="A109", window_id="1", operator_id="op_ryy", timestamp_ms=40_000)
+
+    orch, ports = _make_orch(queue_port=queue)
+    orig_tts = ports["audio"].play_tts
+
+    def _tts_then_takeover(text: str, trace_id: str):
+        # 模拟语音端已受理播报，但编排写回执前执勤人员立即接管控制权
+        res = orig_tts(text, trace_id)
+        orch.takeover_manual(operator_id="op_ryy", reason="播报已受理后突发接管", now_ms=40_050)
+        return res
+
+    ports["audio"].play_tts = _tts_then_takeover
+    with queue.track_attempt(require_receipt=True) as attempt:
+        with pytest.raises(RuntimeError, match="人工接管"):
+            orch.handle_queue_call(now_ms=40_000)
+        assert attempt.settled_retry_reason == "UNCONFIRMED"
+
+    retries = queue.pending_retries()
+    assert len(retries) == 1
+    assert retries[0][0].ticket_no == "A109"
+    assert retries[0][1] == "UNCONFIRMED"
+
+    resolved_tickets: list[str] = []
+    resolved = queue.resolve_retry("A109", lambda rec: resolved_tickets.append(rec.ticket_no))
+    assert resolved is not None and resolved.ticket_no == "A109"
+    assert resolved_tickets == ["A109"]
+    assert queue.pending_retries() == []
+    # 已人工结案后纳入去重，不再重复录单
+    with pytest.raises(Exception):
+        queue.submit_manual_call(ticket_no="A109", window_id="1", operator_id="op_ryy", timestamp_ms=40_100)
+
+
+def test_h02_queue_call_takeover_after_audio_rejected_stays_interrupted():
+    """H02 对照：音频未受理（ok=False）后发生接管，应结算为 INTERRUPTED（不可走未确认人工结案）。"""
+    from hall_service.queue_service import DualSourceQueueService
+
+    queue = DualSourceQueueService(allowed_windows={"1", "2"}, dedup_window_ms=300_000, clock=lambda: 41_000)
+    queue.submit_manual_call(ticket_no="A110", window_id="1", operator_id="op_ryy", timestamp_ms=41_000)
+
+    orch, ports = _make_orch(queue_port=queue)
+
+    def _reject_tts_then_takeover(text: str, trace_id: str):
+        orch.takeover_manual(operator_id="op_ryy", reason="音频未受理后接管", now_ms=41_050)
+        return False, trace_id
+
+    ports["audio"].play_tts = _reject_tts_then_takeover
+    with queue.track_attempt(require_receipt=True) as attempt:
+        with pytest.raises(RuntimeError, match="人工接管"):
+            orch.handle_queue_call(now_ms=41_000)
+        assert attempt.settled_retry_reason == "INTERRUPTED"
+
+    retries = queue.pending_retries()
+    assert len(retries) == 1 and retries[0][1] == "INTERRUPTED"
+
+
+def test_s02_early_stop_deducts_unused_worken_and_tracks_unknown_duration():
+    """S02：动作受理后提前停止仅累计实际执行时长；时钟倒退或停机未确认时未知区间转入 unknown_duration_ms 单列。"""
+    # 1. 计划 6000ms，受理后 120ms 手动停止 -> 实际累计 120ms，unknown_duration_ms == 0
+    orch, ports = _make_orch()
+    ports["signal"].lamp = SignalLampState(phase=LampPhase.RED, timestamp_ms=50_000)
+    d1 = orch.handle_traffic_publicity_step(now_ms=50_000)
+    assert d1.executed is True
+    assert orch.get_runtime_snapshot()["metrics"]["worken_active_ms"] == 6_000
+
+    orch.stop_current_execution(operator_id="op_ryy", now_ms=50_120, reason="提前停止")
+    m1 = orch.get_runtime_snapshot()["metrics"]
+    assert m1["worken_active_ms"] == 120
+    assert m1["unknown_duration_ms"] == 0
+
+    # 2. 计划 6000ms，受理后立即急停（0ms）-> 扣回完整 6000ms，累计保持 120ms
+    assert orch.confirm_recovery(operator_id="op_ryy", note="恢复", now_ms=50_200) is True
+    ports["signal"].lamp = SignalLampState(phase=LampPhase.RED, timestamp_ms=51_000)
+    assert orch.handle_traffic_publicity_step(now_ms=51_000).executed is True
+    orch.trigger_estop(reason="受理即急停", now_ms=51_000, operator_id="op_ryy")
+    m2 = orch.get_runtime_snapshot()["metrics"]
+    assert m2["worken_active_ms"] == 120
+    assert m2["unknown_duration_ms"] == 0
+
+    # 3. 时钟倒退（now_ms < start_ms）导致实际区间不可确认 -> 扣回计划时长并单列 unknown_duration_ms
+    ports["safety"].emergency = EmergencyState()
+    assert orch.confirm_recovery(operator_id="op_ryy", note="解除急停", now_ms=52_000) is True
+    ports["signal"].lamp = SignalLampState(phase=LampPhase.RED, timestamp_ms=53_000)
+    assert orch.handle_traffic_publicity_step(now_ms=53_000).executed is True
+    orch.takeover_manual(operator_id="op_ryy", reason="时钟回退接管", now_ms=52_500)
+    m3 = orch.get_runtime_snapshot()["metrics"]
+    assert m3["worken_active_ms"] == 120
+    assert m3["unknown_duration_ms"] == 6_000
+
+    # 4. 停机回执失败（无法确认底层是否停下）-> 扣回计划时长并单列 unknown_duration_ms
+    assert orch.confirm_recovery(operator_id="op_ryy", note="接管恢复", now_ms=54_000) is True
+    ports["signal"].lamp = SignalLampState(phase=LampPhase.RED, timestamp_ms=55_000)
+    assert orch.handle_traffic_publicity_step(now_ms=55_000).executed is True
+    orig_stop_tts = ports["audio"].stop_tts
+    ports["audio"].stop_tts = lambda _tid=None: False
+    orch.stop_current_execution(operator_id="op_ryy", now_ms=55_200, reason="停机通道故障")
+    ports["audio"].stop_tts = orig_stop_tts
+    m4 = orch.get_runtime_snapshot()["metrics"]
+    assert m4["worken_active_ms"] == 120
+    assert m4["unknown_duration_ms"] == 12_000

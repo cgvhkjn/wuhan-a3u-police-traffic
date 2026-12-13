@@ -23,6 +23,7 @@ class WorkenMetricsSnapshot:
     estop_count: int
     manual_takeover_count: int
     human_review_pending_count: int
+    unknown_duration_ms: int = 0
 
 
 @dataclass
@@ -32,6 +33,7 @@ class WorkenMetricsTracker:
     total_executions: int = 0
     successful_executions: int = 0
     worken_active_ms: int = 0
+    unknown_duration_ms: int = 0
     fault_count: int = 0
     estop_count: int = 0
     manual_takeover_count: int = 0
@@ -49,6 +51,14 @@ class WorkenMetricsTracker:
                 self.worken_active_ms += max(0, duration_ms)
             if skew_ms is not None:
                 self._skew_samples_ms.append(float(skew_ms))
+
+    def adjust_worken_duration(self, deduct_ms: int = 0, unknown_ms: int = 0) -> None:
+        """S02：按实际执行区间扣回未执行计划时长，无法确认区间时转入 unknown_duration_ms 单列。"""
+        with self._lock:
+            if deduct_ms > 0:
+                self.worken_active_ms = max(0, self.worken_active_ms - int(deduct_ms))
+            if unknown_ms > 0:
+                self.unknown_duration_ms += int(unknown_ms)
 
     def record_fault(self) -> None:
         with self._lock:
@@ -82,6 +92,7 @@ class WorkenMetricsTracker:
                 sync_skew_samples=len(self._skew_samples_ms),
                 sync_skew_p95_ms=self.sync_skew_p95_ms(),
                 worken_active_ms=self.worken_active_ms,
+                unknown_duration_ms=self.unknown_duration_ms,
                 fault_count=self.fault_count,
                 estop_count=self.estop_count,
                 manual_takeover_count=self.manual_takeover_count,
