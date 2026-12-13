@@ -1157,3 +1157,85 @@ def test_qa_gate_observes_writes_and_queue_and_exact_duration():
     assert bad.audit_write_rejections > 0 and bad.missing_queue_calls == 1
     assert any("audit_writes=" in error for error in errors)
     assert any("missing_queue_calls=" in error for error in errors)
+
+
+def test_soak_queue_uses_public_contract_without_fake_queue_attr():
+    """A standard port has only the two QueueCallPort methods."""
+    from tests.fakes.in_memory_ports import FakeQueueCallPort
+
+    class ContractOnlyQueue:
+        def __init__(self):
+            self._inner = FakeQueueCallPort()
+            self.submitted = []
+
+        def fetch_next_call(self):
+            return self._inner.fetch_next_call()
+
+        def submit_manual_call(self, ticket_no, window_id, operator_id, timestamp_ms):
+            self.submitted.append(ticket_no)
+            return self._inner.submit_manual_call(ticket_no, window_id, operator_id, timestamp_ms)
+
+    queue = ContractOnlyQueue()
+    assert not hasattr(queue, "queue")
+    audit = FakeAuditLogPort()
+    summary = run_soak_test(
+        SoakConfig(
+            duration_sec=360, step_interval_sec=10.0,
+            inject_planned_faults=False, inject_manual_interventions=False,
+        ),
+        ports={"queue": queue, "audit": audit},
+    )
+    assert summary.expected_queue_calls == 2
+    assert summary.missing_queue_calls == 0, summary.failure_notes
+    assert queue.submitted == ["M0018", "M0036"]
+    assert [e.result for e in audit.order if e.category == "queue_call"] == ["CALLED", "CALLED"]
+    assert evaluate_soak_acceptance(summary) == []
+
+
+@pytest.mark.parametrize("interrupt_tail", [True, False], ids=["ctrl-c", "normal"])
+def test_realtime_soak_tail_uses_protected_shutdown(tmp_path: Path, interrupt_tail):
+    """A partial trailing interval is part of the protected real-time run."""
+    checkpoint = tmp_path / "trailing-checkpoint.json"
+    elapsed = 0.0
+    delays = []
+    audio = FakeAudioPort()
+
+    def sleep(sec):
+        nonlocal elapsed
+        delays.append(sec)
+        if interrupt_tail and sec == 1.0:
+            raise KeyboardInterrupt("interrupt only during trailing interval")
+        elapsed += sec
+
+    try:
+        summary = run_soak_test(
+            SoakConfig(
+                duration_sec=11, step_interval_sec=5.0, realtime=True, snapshot_interval_sec=5,
+                checkpoint_path=checkpoint,
+                inject_planned_faults=False, inject_manual_interventions=False,
+            ),
+            ports={"audio": audio},
+            sleep_fn=sleep, monotonic_fn=lambda: elapsed,
+            wall_time_fn=lambda: 1000.0 + elapsed,
+        )
+    except KeyboardInterrupt:
+        data = json.loads(checkpoint.read_text(encoding="utf-8"))
+        pytest.fail(
+            f"tail interruption escaped; checkpoint={data['run_status']}; "
+            f"HAL stops={audio.hal_stops}"
+        )
+    assert delays == [5.0, 5.0, 1.0]
+    assert summary.completed_cycles == 2 and summary.in_progress_cycle is None
+    data = json.loads(checkpoint.read_text(encoding="utf-8"))
+    assert data["run_status"] == summary.run_status
+    if interrupt_tail:
+        assert summary.interrupted and summary.run_status == "interrupted"
+        assert summary.simulated_elapsed_sec == 10
+        assert summary.shutdown_status["attempted"] and data["shutdown_status"]["attempted"]
+        assert audio.hal_stops >= 1
+        assert evaluate_soak_acceptance(summary)
+    else:
+        assert not summary.interrupted and summary.run_status == "completed"
+        assert summary.simulated_elapsed_sec == 11
+        assert not summary.shutdown_status["attempted"]
+        assert evaluate_soak_acceptance(summary) == []

@@ -55,6 +55,7 @@ from contracts import (
 )
 from orchestrator import MissionOrchestrator, load_approved_actions
 from orchestrator.sync_executor import SyncActionAudioExecutor, SyncExecutionReceipt
+from tests.fakes.in_memory_ports import FakeQueueCallPort
 from tests.scenarios.datasets import OUT_OF_SCOPE_HALL_QA_CASES, STANDARD_HALL_QA_CASES
 from tests.scenarios.helpers import (
     APPROVED_ACTIONS_YAML,
@@ -1214,16 +1215,8 @@ def run_soak_test(
                     if orch.config.windows
                     else "W01"
                 )
-                if (cycle_no // 18) % 2 == 0 and hasattr(
-                    queue_port, "submit_manual_call"
-                ):
-                    queue_port.submit_manual_call(
-                        ticket_no=f"M{cycle_no:04d}",
-                        window_id=win_id,
-                        operator_id="soak_staff",
-                        timestamp_ms=now_ts + 90,
-                    )
-                elif hasattr(queue_port, "queue"):
+                if (cycle_no // 18) % 2 == 1 and isinstance(queue_port, FakeQueueCallPort):
+                    # Only the built-in test double exposes a supported simulated API injection.
                     queue_port.queue.append(
                         QueueCallRecord(
                             ticket_no=f"S{cycle_no:04d}",
@@ -1231,6 +1224,13 @@ def run_soak_test(
                             source=QueueSource.API,
                             timestamp_ms=now_ts + 90,
                         )
+                    )
+                else:
+                    queue_port.submit_manual_call(
+                        ticket_no=f"M{cycle_no:04d}",
+                        window_id=win_id,
+                        operator_id="soak_staff",
+                        timestamp_ms=now_ts + 90,
                     )
                 calls_before = tracking_executor.speak_calls
                 expected_queue_calls += 1
@@ -1496,6 +1496,12 @@ def run_soak_test(
                         break
                 else:
                     consecutive_failures = 0
+
+            if run_status == "running":
+                # Wait out a partial interval without scheduling an extra safety poll.
+                if cfg.realtime and trailing_ms:
+                    sleep_fn(trailing_ms / 1000)
+                horizon_complete = True
         except KeyboardInterrupt:
             interrupted = True
             run_status = "interrupted"
@@ -1542,10 +1548,6 @@ def run_soak_test(
         # 4) 构建最终摘要并落盘 checkpoint（若磁盘拒写，保留旧文件并明确向外报错）
         # 即使最后一个周期已完成，周期快照仍为 running，只有结算后才发布终态。
         if run_status == "running":
-            # Cover a partial final interval without scheduling a too-early safety poll.
-            if cfg.realtime and trailing_ms:
-                sleep_fn(trailing_ms / 1000)
-            horizon_complete = True
             run_status = "completed"
         summary = _build_summary()
         if cfg.checkpoint_path is not None:
