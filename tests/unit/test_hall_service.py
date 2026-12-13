@@ -290,6 +290,17 @@ def test_queue_manual_roundtrip() -> None:
     assert queue.last_source is QueueSource.MANUAL
 
 
+def test_queue_rejects_direct_call_for_a_different_registered_window() -> None:
+    queue = _make_queue()
+    registered = queue.submit_manual_call("A012", "3", "staff_01", 1_000)
+    mismatched = registered.model_copy(update={"window_id": "1"})
+    with queue.track_attempt(), pytest.raises(QueueValidationError, match="已登记窗口不一致"):
+        queue.claim_manual_call(mismatched)
+
+    assert queue.pending_manual_count() == 1
+    assert queue.fetch_next_call() is registered
+
+
 def test_queue_rejects_personal_info_and_unknown_window() -> None:
     queue = _make_queue()
     with pytest.raises(QueueValidationError):

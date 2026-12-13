@@ -96,7 +96,7 @@ class DualSourceQueueService:
         self._manual: deque[QueueCallRecord] = deque()
         # 保存原始事件时间和本机接收时间，异源时钟偏差不影响去重。
         self._recent: dict[str, tuple[int, int]] = {}
-        self._in_flight: set[str] = set()
+        self._in_flight: dict[str, QueueAttempt] = {}
         self._retry: dict[str, tuple[QueueCallRecord, RetryReason]] = {}
         self._attempt: ContextVar[QueueAttempt | None] = ContextVar("queue_attempt", default=None)
         self._lock = threading.RLock()
@@ -128,27 +128,8 @@ class DualSourceQueueService:
         self, ticket_no: str, window_id: str, operator_id: str, timestamp_ms: int
     ) -> QueueCallRecord:
         """工作人员后台录入叫号（断网/接口故障时的兜底通道）。"""
-        ticket = (ticket_no or "").strip()
-        window = (window_id or "").strip()
-        operator = (operator_id or "").strip() or "unknown_operator"
-        if not _is_ticket(ticket):
-            raise QueueValidationError(
-                "票号仅允许 1-16 位字母、数字、短横线或下划线；请勿录入姓名、身份证或手机号"
-            )
-        if not _WINDOW_PATTERN.fullmatch(window):
-            raise QueueValidationError("窗口号仅允许 1-16 位字母、数字、短横线或下划线")
-        if self._allowed_windows is not None and window not in self._allowed_windows:
-            raise QueueValidationError(f"窗口号 {window} 不在本站点配置的窗口列表内")
-        if not _STAFF_PATTERN.fullmatch(operator):
-            raise QueueValidationError("操作员请输入字母开头的工作代号")
-
-        record = QueueCallRecord(
-            ticket_no=ticket,
-            window_id=window,
-            source=QueueSource.MANUAL,
-            timestamp_ms=int(timestamp_ms),
-            operator_id=operator,
-        )
+        record = self._manual_record(ticket_no, window_id, operator_id, timestamp_ms)
+        ticket = record.ticket_no
         with self._lock:
             self._expire_recent()
             if ticket in self._in_flight:
@@ -164,11 +145,43 @@ class DualSourceQueueService:
             self._manual.append(record)
         return record
 
-    # ---- 扩展（看板/自检用） ----------------------------------------------
+    def _manual_record(
+        self, ticket_no: str, window_id: str, operator_id: str, timestamp_ms: int
+    ) -> QueueCallRecord:
+        ticket = (ticket_no or "").strip()
+        window = (window_id or "").strip()
+        operator = (operator_id or "").strip() or "unknown_operator"
+        if not _is_ticket(ticket):
+            raise QueueValidationError(
+                "票号仅允许 1-16 位字母、数字、短横线或下划线；请勿录入姓名、身份证或手机号"
+            )
+        if not _WINDOW_PATTERN.fullmatch(window):
+            raise QueueValidationError("窗口号仅允许 1-16 位字母、数字、短横线或下划线")
+        if self._allowed_windows is not None and window not in self._allowed_windows:
+            raise QueueValidationError(f"窗口号 {window} 不在本站点配置的窗口列表内")
+        if not _STAFF_PATTERN.fullmatch(operator):
+            raise QueueValidationError("操作员请输入字母开头的工作代号")
+
+        return QueueCallRecord(
+            ticket_no=ticket,
+            window_id=window,
+            source=QueueSource.MANUAL,
+            timestamp_ms=int(timestamp_ms),
+            operator_id=operator,
+        )
+
+    # ---- 扩展（看板/编排层共用） ------------------------------------------
 
     @contextmanager
     def track_attempt(self, retry_ticket: str | None = None) -> Iterator[QueueAttempt]:
-        """仅管理本次同步编排调用的取票，异常退出默认保留给人工复核。"""
+        """跟踪本次同步叫号，嵌套调用共享认领，最外层退出后保留未确认票。"""
+        current = self._attempt.get()
+        if current is not None:
+            if retry_ticket is not None and retry_ticket != current.retry_ticket:
+                raise RuntimeError("同一次叫号不能切换待重试票号")
+            yield current
+            return
+
         attempt = QueueAttempt(retry_ticket=retry_ticket)
         token = self._attempt.set(attempt)
         try:
@@ -177,22 +190,42 @@ class DualSourceQueueService:
             self._attempt.reset(token)
             self.finish_attempt(attempt, retry_reason="UNCONFIRMED")
 
+    def claim_manual_call(self, manual_call: QueueCallRecord) -> QueueCallRecord | None:
+        """在本次叫号中认领直传票，已占用、待核对或近期已叫票返回空。"""
+        attempt = self._attempt.get()
+        if attempt is None or attempt.retry_ticket is not None:
+            raise RuntimeError("直传票需在普通叫号跟踪中认领")
+        if manual_call.source != QueueSource.MANUAL:
+            raise QueueValidationError("直传票仅接受人工来源")
+        record = self._manual_record(
+            manual_call.ticket_no, manual_call.window_id,
+            manual_call.operator_id, manual_call.timestamp_ms,
+        )
+        with self._lock:
+            self._expire_recent()
+            if self._is_reserved(record.ticket_no):
+                return None
+            for pending in self._manual:
+                if pending.ticket_no == record.ticket_no:
+                    if pending.window_id != record.window_id:
+                        raise QueueValidationError("直传窗口与已登记窗口不一致")
+                    record = pending
+                    break
+            return self._claim(record, attempt)
+
     def finish_attempt(
         self, attempt: QueueAttempt, *, retry_reason: RetryReason | None
     ) -> None:
-        record = attempt.record
-        if record is None:
-            return
+        """按本次已落库回执结算一次，保留已认领票给上层读取。"""
         with self._lock:
-            ticket = record.ticket_no
-            self._in_flight.remove(ticket)
-            # 已保留或成功的票据只维护一份，移除同时录入的人工副本。
-            self._manual = deque(item for item in self._manual if item.ticket_no != ticket)
+            record = attempt.record
+            if record is None or self._in_flight.get(record.ticket_no) is not attempt:
+                return
+            del self._in_flight[record.ticket_no]
             if retry_reason is None:
                 self._mark_called(record)
             else:
-                self._retry[ticket] = (record, retry_reason)
-            attempt.record = None
+                self._retry[record.ticket_no] = (record, retry_reason)
 
     def pending_retries(self) -> list[tuple[QueueCallRecord, RetryReason]]:
         with self._lock:
@@ -282,12 +315,17 @@ class DualSourceQueueService:
         return None
 
     def _claim(self, record: QueueCallRecord, attempt: QueueAttempt | None) -> QueueCallRecord:
+        if attempt is not None and attempt.record is not None:
+            raise RuntimeError("本次叫号已经取得票据")
+        ticket = record.ticket_no
+        # 授权接口、人工队列和直传共用一次认领，认领后即移除同票的人工副本。
+        self._manual = deque(item for item in self._manual if item.ticket_no != ticket)
         self.last_source = record.source
         if attempt is None:
             # 兼容直接调用 QueueCallPort 的既有调用方。
             self._mark_called(record)
         else:
-            self._in_flight.add(record.ticket_no)
+            self._in_flight[ticket] = attempt
             attempt.record = record
         return record
 

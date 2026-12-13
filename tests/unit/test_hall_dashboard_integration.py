@@ -238,6 +238,69 @@ def test_dashboard_estop_can_dispatch_while_audit_is_readonly(runtime, dashboard
         assert orch.scene == SceneMode.ESTOP
 
 
+@pytest.mark.parametrize("outcome", ["CALLED", "AUDIO_FAIL", "UNCONFIRMED"])
+def test_tracked_direct_call_shares_settlement_with_dashboard(
+    m1_queue_runtime, dashboard_api, monkeypatch, outcome,
+) -> None:
+    create_app, TestClient = dashboard_api
+    orch, store, queue, audio = m1_queue_runtime
+    registered = queue.submit_manual_call(
+        "D015", orch.config.windows[0].window_id, "staff_01", 1_000
+    )
+    api_duplicate = registered.model_copy(update={"source": QueueSource.API, "operator_id": ""})
+    monkeypatch.setattr(queue, "_fetch_from_api", lambda: api_duplicate)
+    audio.tts_available = outcome == "CALLED"
+    app = create_app(orchestrator=orch, audit_store=store, queue_service=queue)
+    with (
+        TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50000)) as client,
+        ThreadPoolExecutor(max_workers=1) as other_request,
+    ):
+        with queue.track_attempt() as outer, store.capture_queue_receipts() as receipts:
+            with queue.track_attempt() as attempt, store.capture_queue_receipts() as inner_receipts:
+                assert attempt is outer
+                assert inner_receipts is receipts
+                claimed = queue.claim_manual_call(registered)
+                assert claimed is registered
+                assert queue.pending_manual_count() == 0
+                during_direct = other_request.submit(client.post, "/api/queue/next").result(5)
+                assert during_direct.json()["status"] == "EMPTY"
+                assert not audio.tts_calls
+
+                with monkeypatch.context() as audit:
+                    if outcome == "UNCONFIRMED":
+                        audit.setattr(store, "append_event", lambda _entry: False)
+                    assert orch.handle_queue_call(now_ms=1_001, manual_call=claimed) is claimed
+
+                if outcome == "UNCONFIRMED":
+                    assert receipts == []
+                else:
+                    receipt, = receipts
+                    assert receipt.result == outcome
+                    queue.finish_attempt(
+                        attempt, retry_reason=None if outcome == "CALLED" else "AUDIO_FAIL"
+                    )
+            assert outer.record is registered
+            if outcome == "UNCONFIRMED":
+                assert queue.pending_retries() == []
+
+        with queue.track_attempt():
+            assert queue.claim_manual_call(registered) is None
+        assert client.post("/api/queue/next").json()["status"] == "EMPTY"
+        assert len(audio.tts_calls) == 1
+        retry_url = f"/api/queue/retry/{registered.ticket_no}"
+        if outcome == "CALLED":
+            assert queue.recent_calls() == {registered.ticket_no: registered.timestamp_ms}
+            assert client.post(retry_url, json={"confirmed": True}).status_code == 404
+        else:
+            assert queue.recent_calls() == {}
+            assert queue.pending_retries() == [(registered, outcome)]
+            assert client.post(retry_url, json={}).status_code == 409
+            audio.tts_available = True
+            assert client.post(retry_url, json={"confirmed": True}).json()["status"] == "CALLED"
+            assert client.post(retry_url, json={"confirmed": True}).status_code == 404
+            assert len(audio.tts_calls) == 2
+
+
 @pytest.mark.parametrize("source", [QueueSource.API, QueueSource.MANUAL])
 def test_m1_call_failure_can_be_retried_without_redialing_success(
     m1_queue_runtime, dashboard_api, monkeypatch, source,
