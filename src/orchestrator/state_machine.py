@@ -721,7 +721,6 @@ class MissionOrchestrator:
 
         preempted = False
         replaced_worken: tuple[int, int, bool] | None = None
-        replace_settle_ms = int(now_ms)
         with self._lock:
             if self._state_epoch != epoch:
                 preempted = True
@@ -729,15 +728,30 @@ class MissionOrchestrator:
                 both_ok = receipt.motion_accepted and receipt.audio_accepted
                 any_accepted = receipt.motion_accepted or receipt.audio_accepted
                 if both_ok:
-                    # S02：新任务正式接管底层通道前，先结算尚未结束的上一笔在途动作，避免首笔计划时长残留
-                    replaced_worken = self._pop_active_worken_locked()
-                    self._finalize_worken_settlement(
-                        replaced_worken,
-                        replace_settle_ms,
-                        stop_confirmed=True,
-                    )
-                    planned_ms = max(0, int(unit.duration_ms))
+                    # S02：按同一时基可确认的实际接替时点结算上一笔在途旧任务；
+                    # 若接替边界因时钟异常不确定，且旧任务在请求前尚未自然结束，则转入 unknown_duration_ms，不默认为已知时长。
                     effective_start_ms, start_unknown = self._resolve_worken_start(now_ms, receipt)
+                    replaced_worken = self._pop_active_worken_locked()
+                    if replaced_worken is not None:
+                        if start_unknown:
+                            prev_start_ms, prev_planned_ms, prev_unknown = replaced_worken
+                            already_finished = (
+                                (not prev_unknown)
+                                and (int(now_ms) - int(prev_start_ms) >= int(prev_planned_ms))
+                            )
+                            if not already_finished:
+                                self._finalize_worken_settlement(
+                                    replaced_worken,
+                                    int(now_ms),
+                                    stop_confirmed=False,
+                                )
+                        else:
+                            self._finalize_worken_settlement(
+                                replaced_worken,
+                                effective_start_ms,
+                                stop_confirmed=True,
+                            )
+                    planned_ms = max(0, int(unit.duration_ms))
                     self._active_publicity_phase = lamp.phase
                     if planned_ms > 0 and not start_unknown:
                         self._active_worken_start_ms = effective_start_ms
@@ -761,13 +775,28 @@ class MissionOrchestrator:
                         if planned_ms > 0 and start_unknown:
                             self.metrics.adjust_worken_duration(deduct_ms=0, unknown_ms=planned_ms)
                 elif any_accepted:
-                    # 部分受理（如动作已下发但音频被拒）已覆盖/打断旧动作：先结算旧任务，不清空后遗留满时长
+                    # 部分受理（如动作已下发但音频被拒）已覆盖/打断旧动作：按实际接替/打断时点结算旧任务
+                    effective_start_ms, start_unknown = self._resolve_worken_start(now_ms, receipt)
                     replaced_worken = self._pop_active_worken_locked()
-                    self._finalize_worken_settlement(
-                        replaced_worken,
-                        replace_settle_ms,
-                        stop_confirmed=True,
-                    )
+                    if replaced_worken is not None:
+                        if start_unknown:
+                            prev_start_ms, prev_planned_ms, prev_unknown = replaced_worken
+                            already_finished = (
+                                (not prev_unknown)
+                                and (int(now_ms) - int(prev_start_ms) >= int(prev_planned_ms))
+                            )
+                            if not already_finished:
+                                self._finalize_worken_settlement(
+                                    replaced_worken,
+                                    int(now_ms),
+                                    stop_confirmed=False,
+                                )
+                        else:
+                            self._finalize_worken_settlement(
+                                replaced_worken,
+                                effective_start_ms,
+                                stop_confirmed=True,
+                            )
                     self._active_publicity_phase = None
                 else:
                     # 动作与语音均被拒（REJECTED）：未覆盖底层旧动作，保留原活动记录供后续停机或自然结算

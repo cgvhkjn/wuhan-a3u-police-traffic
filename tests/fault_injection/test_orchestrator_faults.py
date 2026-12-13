@@ -1155,3 +1155,92 @@ def test_s02_consecutive_direct_calls_settle_previous_worken_before_replace_or_p
     m3 = orch3.get_runtime_snapshot()["metrics"]
     assert m3["worken_active_ms"] == 200
     assert m3["unknown_duration_ms"] == 0
+
+
+def test_s02_delayed_takeover_settles_previous_task_at_actual_handover_time():
+    """S02 组合时序：旧任务 0ms 启动，100ms 发新请求延迟至 850ms 接替，970ms 停止 -> 850+120=970ms；边界不确定则入未知时长。"""
+    from orchestrator.sync_executor import SyncActionAudioExecutor
+
+    # 1. 同源时基（executor monotonic_ms_fn）：0ms 启动，100ms 请求、850ms 受理接替，970ms 停止 -> 970ms
+    sim_clock = [0]
+    orch, ports = _make_orch()
+    orch.executor = SyncActionAudioExecutor(
+        motion_port=ports["motion"],
+        audio_port=ports["audio"],
+        polling_guard=orch.config.polling_guard,
+        prefer_offline_audio=orch.config.prefer_offline_audio,
+        monotonic_ms_fn=lambda: float(sim_clock[0]),
+    )
+    orig_play = ports["motion"].play_motion
+    delay_next = [0]
+
+    def _maybe_delayed_play(motion_id: str, duration_ms: int, auto_reset: bool = True) -> bool:
+        if delay_next[0]:
+            sim_clock[0] += delay_next[0]
+        return orig_play(motion_id, duration_ms, auto_reset)
+
+    ports["motion"].play_motion = _maybe_delayed_play
+    ports["signal"].lamp = SignalLampState(phase=LampPhase.RED, timestamp_ms=0)
+    assert orch.handle_traffic_publicity_step(now_ms=sim_clock[0]).executed is True
+
+    sim_clock[0] = 100
+    delay_next[0] = 750  # 100ms 请求，850ms 实际受理接替
+    ports["signal"].lamp = SignalLampState(phase=LampPhase.RED, timestamp_ms=100)
+    assert orch.handle_traffic_publicity_step(now_ms=sim_clock[0]).executed is True
+    assert sim_clock[0] == 850
+
+    sim_clock[0] = 970  # 接替后 120ms 停止
+    orch.stop_current_execution(operator_id="op_ryy", now_ms=sim_clock[0], reason="延迟接替后120ms停机")
+    m1 = orch.get_runtime_snapshot()["metrics"]
+    assert m1["worken_active_ms"] == 970
+    assert m1["unknown_duration_ms"] == 0
+
+    # 2. 延迟接替但二次音频被拒（PARTIAL）：旧任务持续到 850ms 才被动作覆盖 -> 旧任务结算 850ms
+    sim_clock2 = [0]
+    orch2, ports2 = _make_orch()
+    orch2._clock_ms_fn = lambda: sim_clock2[0]
+    orig_play2 = ports2["motion"].play_motion
+    delay_next2 = [0]
+
+    def _maybe_delayed_play2(motion_id: str, duration_ms: int, auto_reset: bool = True) -> bool:
+        if delay_next2[0]:
+            sim_clock2[0] += delay_next2[0]
+        return orig_play2(motion_id, duration_ms, auto_reset)
+
+    ports2["motion"].play_motion = _maybe_delayed_play2
+    ports2["signal"].lamp = SignalLampState(phase=LampPhase.RED, timestamp_ms=0)
+    assert orch2.handle_traffic_publicity_step(now_ms=0).executed is True
+
+    sim_clock2[0] = 100
+    delay_next2[0] = 750
+    ports2["audio"].play_media_file = lambda _f, tid, _d="wuhan_traffic": (False, tid)
+    ports2["signal"].lamp = SignalLampState(phase=LampPhase.RED, timestamp_ms=100)
+    assert orch2.handle_traffic_publicity_step(now_ms=100).executed is False
+    orch2.stop_current_execution(operator_id="op_ryy", now_ms=970, reason="延迟部分失败后停机")
+    m2 = orch2.get_runtime_snapshot()["metrics"]
+    assert m2["worken_active_ms"] == 850
+    assert m2["unknown_duration_ms"] == 0
+
+    # 3. 接替期间时钟倒退（接替边界不确定）-> 旧任务与新任务均不计入已知时长，全部单列 unknown_duration_ms
+    sim_clock3 = [0]
+    orch3, ports3 = _make_orch()
+    orch3._clock_ms_fn = lambda: sim_clock3[0]
+    orig_play3 = ports3["motion"].play_motion
+    backwards_next = [False]
+
+    def _maybe_backwards_play3(motion_id: str, duration_ms: int, auto_reset: bool = True) -> bool:
+        if backwards_next[0]:
+            sim_clock3[0] -= 50
+        return orig_play3(motion_id, duration_ms, auto_reset)
+
+    ports3["motion"].play_motion = _maybe_backwards_play3
+    ports3["signal"].lamp = SignalLampState(phase=LampPhase.RED, timestamp_ms=0)
+    assert orch3.handle_traffic_publicity_step(now_ms=0).executed is True
+
+    sim_clock3[0] = 100
+    backwards_next[0] = True
+    ports3["signal"].lamp = SignalLampState(phase=LampPhase.RED, timestamp_ms=100)
+    assert orch3.handle_traffic_publicity_step(now_ms=100).executed is True
+    m3 = orch3.get_runtime_snapshot()["metrics"]
+    assert m3["worken_active_ms"] == 0
+    assert m3["unknown_duration_ms"] == 12_000
