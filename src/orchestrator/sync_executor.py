@@ -23,6 +23,9 @@ class SyncExecutionReceipt:
     motion_accepted: bool
     audio_accepted: bool
     start_skew_ms: float
+    dispatch_delay_ms: float = 0.0
+    accepted_monotonic_ms: float | None = None
+    clock_backwards: bool = False
 
 
 class SyncActionAudioExecutor:
@@ -109,6 +112,7 @@ class SyncActionAudioExecutor:
                 start_skew_ms=0.0,
             )
 
+        mono_start = time.monotonic() * 1000.0
         t_motion = self._clock_ms()
         motion_ok = self._motion.play_motion(
             motion_id=unit.motion_id,
@@ -166,7 +170,12 @@ class SyncActionAudioExecutor:
                 unit.offline_audio_file, req_trace
             )
 
-        skew_ms = abs(t_audio - t_motion)
+        mono_done = time.monotonic() * 1000.0
+        clock_delta = t_audio - t_motion
+        clock_backwards = clock_delta < 0.0
+        mono_delay = max(0.0, mono_done - mono_start)
+        dispatch_delay_ms = max(mono_delay, max(0.0, clock_delta))
+        skew_ms = abs(clock_delta)
         with self._lock:
             self._active_motion_id = unit.motion_id if motion_ok else None
             self._active_trace_id = actual_trace if audio_ok else None
@@ -181,6 +190,9 @@ class SyncActionAudioExecutor:
             motion_accepted=motion_ok,
             audio_accepted=audio_ok,
             start_skew_ms=round(skew_ms, 2),
+            dispatch_delay_ms=round(dispatch_delay_ms, 2),
+            accepted_monotonic_ms=mono_done,
+            clock_backwards=clock_backwards,
         )
 
     def speak_only(

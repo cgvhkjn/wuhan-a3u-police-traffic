@@ -6,6 +6,7 @@ from contextlib import nullcontext
 import threading
 import uuid
 from dataclasses import dataclass
+from typing import Callable
 
 from contracts.models import (
     AlertLevel,
@@ -85,6 +86,7 @@ class MissionOrchestrator:
         timing_advisor_port: TrafficTimingAdvisorPort | None = None,
         offline_timing_plans: list[TimingPlanOption] | None = None,
         vision_action_map: dict[EventType, str] | None = None,
+        clock_ms_fn: Callable[[], int] | None = None,
     ) -> None:
         verify_compliance_config(config.compliance)
         self.config = config
@@ -103,6 +105,7 @@ class MissionOrchestrator:
         self._vision_action_map = (
             dict(vision_action_map) if vision_action_map is not None else dict(DEFAULT_VISION_ACTION_MAP)
         )
+        self._clock_ms_fn = clock_ms_fn
 
         self.executor = SyncActionAudioExecutor(
             motion_port=motion_port,
@@ -121,6 +124,7 @@ class MissionOrchestrator:
         self._active_publicity_phase: LampPhase | None = None
         self._active_worken_start_ms: int | None = None
         self._active_worken_planned_ms: int = 0
+        self._active_worken_start_unknown: bool = False
         self._last_safety_poll_ms: int | None = None
         self._recent_vision_keys: dict[tuple[str, str, str], int] = {}
         self._windows = {w.window_id: w for w in config.windows}
@@ -460,27 +464,32 @@ class MissionOrchestrator:
         )
         return scene_after
 
-    def _pop_active_worken_locked(self) -> tuple[int, int] | None:
-        """原子取出当前在途宣传动作的开始时间戳与已暂计计划时长，避免并发停机重复扣减。"""
+    def _pop_active_worken_locked(self) -> tuple[int, int, bool] | None:
+        """原子取出当前在途宣传动作的确认启动时间戳、计划时长及启动未知标志，避免并发停机重复扣减。"""
         start_ms = self._active_worken_start_ms
         planned_ms = self._active_worken_planned_ms
+        start_unknown = self._active_worken_start_unknown
         self._active_worken_start_ms = None
         self._active_worken_planned_ms = 0
+        self._active_worken_start_unknown = False
         if start_ms is None or planned_ms <= 0:
             return None
-        return (start_ms, planned_ms)
+        return (start_ms, planned_ms, start_unknown)
 
     def _finalize_worken_settlement(
         self,
-        active_worken: tuple[int, int] | None,
+        active_worken: tuple[int, int, bool] | None,
         now_ms: int,
         *,
         stop_confirmed: bool,
     ) -> None:
-        """S02：按实际经过时长扣回提前中止的计划时长；时钟回退或停机未确认导致区间未知时单列。"""
+        """S02：按可确认的实际执行区间扣回提前中止或被替换的计划时长；无法确认区间时转入 unknown_duration_ms。"""
         if active_worken is None:
             return
-        start_ms, planned_ms = active_worken
+        start_ms, planned_ms, start_unknown = active_worken
+        if start_unknown:
+            self.metrics.adjust_worken_duration(deduct_ms=planned_ms, unknown_ms=planned_ms)
+            return
         elapsed_ms = int(now_ms) - int(start_ms)
         if elapsed_ms < 0:
             self.metrics.adjust_worken_duration(deduct_ms=planned_ms, unknown_ms=planned_ms)
@@ -491,6 +500,21 @@ class MissionOrchestrator:
             self.metrics.adjust_worken_duration(deduct_ms=planned_ms - elapsed_ms, unknown_ms=0)
         else:
             self.metrics.adjust_worken_duration(deduct_ms=planned_ms, unknown_ms=planned_ms)
+
+    def _resolve_worken_start(self, call_now_ms: int, receipt: SyncExecutionReceipt) -> tuple[int, bool]:
+        """S02：在同一时基下确定动作实际启动时点，避免将受理等待耗时计入有效作业时长。"""
+        if self._clock_ms_fn is not None:
+            try:
+                confirmed_ms = int(self._clock_ms_fn())
+            except Exception:
+                return int(call_now_ms), True
+            if confirmed_ms < int(call_now_ms):
+                return int(call_now_ms), True
+            return confirmed_ms, False
+        if receipt.clock_backwards:
+            return int(call_now_ms), True
+        delay_ms = int(round(max(0.0, float(receipt.dispatch_delay_ms))))
+        return int(call_now_ms) + delay_ms, False
 
     def stop_current_execution(self, operator_id: str, now_ms: int, reason: str = "手动停止") -> None:
         """随时停止当前动作、语音与活跃导航（A01 + P0 #1：停止未确认时锁定 FAULT 禁止放行新任务）。"""
@@ -696,25 +720,59 @@ class MissionOrchestrator:
             receipt = self.executor.execute_unit(unit, network_online=network_online)
 
         preempted = False
+        replaced_worken: tuple[int, int, bool] | None = None
+        replace_settle_ms = int(now_ms)
         with self._lock:
             if self._state_epoch != epoch:
                 preempted = True
             else:
                 both_ok = receipt.motion_accepted and receipt.audio_accepted
+                any_accepted = receipt.motion_accepted or receipt.audio_accepted
                 if both_ok:
-                    planned_ms = max(0, int(unit.duration_ms))
-                    self._active_publicity_phase = lamp.phase
-                    self._active_worken_start_ms = now_ms if planned_ms > 0 else None
-                    self._active_worken_planned_ms = planned_ms
-                    self.metrics.record_execution(
-                        success=True,
-                        duration_ms=planned_ms,
-                        skew_ms=receipt.start_skew_ms,
+                    # S02：新任务正式接管底层通道前，先结算尚未结束的上一笔在途动作，避免首笔计划时长残留
+                    replaced_worken = self._pop_active_worken_locked()
+                    self._finalize_worken_settlement(
+                        replaced_worken,
+                        replace_settle_ms,
+                        stop_confirmed=True,
                     )
-                else:
+                    planned_ms = max(0, int(unit.duration_ms))
+                    effective_start_ms, start_unknown = self._resolve_worken_start(now_ms, receipt)
+                    self._active_publicity_phase = lamp.phase
+                    if planned_ms > 0 and not start_unknown:
+                        self._active_worken_start_ms = effective_start_ms
+                        self._active_worken_planned_ms = planned_ms
+                        self._active_worken_start_unknown = False
+                        self.metrics.record_execution(
+                            success=True,
+                            duration_ms=planned_ms,
+                            skew_ms=receipt.start_skew_ms,
+                        )
+                    else:
+                        # 启动时点无法在同一时基确认时，绝不把等待时间计入 worken_active_ms，直接单列 unknown_duration_ms
+                        self._active_worken_start_ms = None
+                        self._active_worken_planned_ms = 0
+                        self._active_worken_start_unknown = False
+                        self.metrics.record_execution(
+                            success=True,
+                            duration_ms=0,
+                            skew_ms=receipt.start_skew_ms,
+                        )
+                        if planned_ms > 0 and start_unknown:
+                            self.metrics.adjust_worken_duration(deduct_ms=0, unknown_ms=planned_ms)
+                elif any_accepted:
+                    # 部分受理（如动作已下发但音频被拒）已覆盖/打断旧动作：先结算旧任务，不清空后遗留满时长
+                    replaced_worken = self._pop_active_worken_locked()
+                    self._finalize_worken_settlement(
+                        replaced_worken,
+                        replace_settle_ms,
+                        stop_confirmed=True,
+                    )
                     self._active_publicity_phase = None
-                    self._active_worken_start_ms = None
-                    self._active_worken_planned_ms = 0
+                else:
+                    # 动作与语音均被拒（REJECTED）：未覆盖底层旧动作，保留原活动记录供后续停机或自然结算
+                    if self._active_worken_start_ms is None:
+                        self._active_publicity_phase = None
                 scene_after = self._scene
         if preempted:
             self.executor.stop_immediately()

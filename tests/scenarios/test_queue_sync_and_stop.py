@@ -179,7 +179,8 @@ def test_action_audio_sync_20_rounds_p95_within_500ms():
 
     observed_skews_ms: list[float] = []
     for i in range(20):
-        now = 10_000 + i * 1_000
+        # S02 替换前结算规则下，单次动作计划时长 6000ms + 最大注入抖动 310ms，按 7000ms 非重叠步进验证 20 轮完整作业
+        now = 10_000 + i * 7_000
         phase = LampPhase.RED if i % 2 == 0 else LampPhase.GREEN
         ports["signal"].lamp = SignalLampState(phase=phase, timestamp_ms=now - 150)
         cmd = AuthorizedCommand(

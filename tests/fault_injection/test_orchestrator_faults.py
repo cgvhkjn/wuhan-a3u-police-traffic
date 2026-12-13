@@ -1042,3 +1042,116 @@ def test_s02_early_stop_deducts_unused_worken_and_tracks_unknown_duration():
     m4 = orch.get_runtime_snapshot()["metrics"]
     assert m4["worken_active_ms"] == 120
     assert m4["unknown_duration_ms"] == 12_000
+
+
+def test_s02_delayed_motion_start_excludes_wait_time_across_clock_modes():
+    """S02 边界 1：动作端延迟 750ms 才受理并启动、启动后 120ms 确认停止，仅计 120ms（不把等待时间计为执行时长）。"""
+    from orchestrator.sync_executor import SyncActionAudioExecutor
+
+    # 1. 同一虚拟时基（executor monotonic_ms_fn）：动作端调用后推进 750ms 受理，再过 120ms 停止 -> 精确 120ms
+    sim_clock = [10_000]
+    orch, ports = _make_orch()
+    orch.executor = SyncActionAudioExecutor(
+        motion_port=ports["motion"],
+        audio_port=ports["audio"],
+        polling_guard=orch.config.polling_guard,
+        prefer_offline_audio=orch.config.prefer_offline_audio,
+        monotonic_ms_fn=lambda: float(sim_clock[0]),
+    )
+    orig_play = ports["motion"].play_motion
+
+    def _delayed_play(motion_id: str, duration_ms: int, auto_reset: bool = True) -> bool:
+        sim_clock[0] += 750
+        return orig_play(motion_id, duration_ms, auto_reset)
+
+    ports["motion"].play_motion = _delayed_play
+    ports["signal"].lamp = SignalLampState(phase=LampPhase.RED, timestamp_ms=sim_clock[0])
+    assert orch.handle_traffic_publicity_step(now_ms=sim_clock[0]).executed is True
+    assert sim_clock[0] == 10_750
+
+    sim_clock[0] += 120  # 10_870
+    orch.stop_current_execution(operator_id="op_ryy", now_ms=sim_clock[0], reason="启动后120ms停机")
+    m1 = orch.get_runtime_snapshot()["metrics"]
+    assert m1["worken_active_ms"] == 120
+    assert m1["unknown_duration_ms"] == 0
+
+    # 2. 注入同源 clock_ms_fn：即使音频/动作端共同耗时 750ms，受理后采样确认启动时点 -> 精确 120ms
+    sim_clock2 = [20_000]
+    orch2, ports2 = _make_orch()
+    orch2._clock_ms_fn = lambda: sim_clock2[0]
+    orig_media = ports2["audio"].play_media_file
+
+    def _delayed_media(file_name: str, trace_id: str, domain: str = "wuhan_traffic"):
+        sim_clock2[0] += 750
+        return orig_media(file_name, trace_id, domain)
+
+    ports2["audio"].play_media_file = _delayed_media
+    ports2["signal"].lamp = SignalLampState(phase=LampPhase.RED, timestamp_ms=sim_clock2[0])
+    assert orch2.handle_traffic_publicity_step(now_ms=sim_clock2[0]).executed is True
+    sim_clock2[0] += 120
+    orch2.stop_current_execution(operator_id="op_ryy", now_ms=sim_clock2[0], reason="音频延迟后120ms停机")
+    m2 = orch2.get_runtime_snapshot()["metrics"]
+    assert m2["worken_active_ms"] == 120
+    assert m2["unknown_duration_ms"] == 0
+
+    # 3. 受理期间时钟倒退（无法确认启动时点）-> 不把等待时间计入 worken_active_ms，直接单列 unknown_duration_ms
+    sim_clock3 = [30_000]
+    orch3, ports3 = _make_orch()
+    orch3._clock_ms_fn = lambda: sim_clock3[0]
+    orig_play3 = ports3["motion"].play_motion
+
+    def _backwards_play(motion_id: str, duration_ms: int, auto_reset: bool = True) -> bool:
+        sim_clock3[0] -= 200
+        return orig_play3(motion_id, duration_ms, auto_reset)
+
+    ports3["motion"].play_motion = _backwards_play
+    ports3["signal"].lamp = SignalLampState(phase=LampPhase.RED, timestamp_ms=30_000)
+    assert orch3.handle_traffic_publicity_step(now_ms=30_000).executed is True
+    m3 = orch3.get_runtime_snapshot()["metrics"]
+    assert m3["worken_active_ms"] == 0
+    assert m3["unknown_duration_ms"] == 6_000
+
+
+def test_s02_consecutive_direct_calls_settle_previous_worken_before_replace_or_partial():
+    """S02 边界 2：编排直调连续受理（0ms/100ms 受理 + 200ms 停机）与第二次拒绝时，首笔计划时长均须正确扣回。"""
+    # 1. 0ms、100ms 连续直调均受理，200ms 确认停机 -> 总计 200ms（非 6100ms），unknown_duration_ms == 0
+    orch, ports = _make_orch()
+    ports["signal"].lamp = SignalLampState(phase=LampPhase.RED, timestamp_ms=0)
+    assert orch.handle_traffic_publicity_step(now_ms=0).executed is True
+    assert orch.get_runtime_snapshot()["metrics"]["worken_active_ms"] == 6_000
+
+    ports["signal"].lamp = SignalLampState(phase=LampPhase.RED, timestamp_ms=100)
+    assert orch.handle_traffic_publicity_step(now_ms=100).executed is True
+    orch.stop_current_execution(operator_id="op_ryy", now_ms=200, reason="二次直调后200ms停机")
+    m1 = orch.get_runtime_snapshot()["metrics"]
+    assert m1["worken_active_ms"] == 200
+    assert m1["unknown_duration_ms"] == 0
+
+    # 2. 0ms 受理，100ms 第二次音频拒绝（PARTIAL：动作覆盖旧通道）+ 200ms 停机 -> 首笔结算为 100ms（非 6000ms）
+    orch2, ports2 = _make_orch()
+    ports2["signal"].lamp = SignalLampState(phase=LampPhase.RED, timestamp_ms=0)
+    assert orch2.handle_traffic_publicity_step(now_ms=0).executed is True
+
+    ports2["audio"].play_media_file = lambda _f, tid, _d="wuhan_traffic": (False, tid)
+    ports2["signal"].lamp = SignalLampState(phase=LampPhase.RED, timestamp_ms=100)
+    d_partial = orch2.handle_traffic_publicity_step(now_ms=100)
+    assert d_partial.executed is False
+    orch2.stop_current_execution(operator_id="op_ryy", now_ms=200, reason="部分失败后停机")
+    m2 = orch2.get_runtime_snapshot()["metrics"]
+    assert m2["worken_active_ms"] == 100
+    assert m2["unknown_duration_ms"] == 0
+
+    # 3. 0ms 受理，100ms 第二次动作与语音均拒绝（REJECTED：未覆盖旧通道）+ 200ms 停机 -> 保留追踪并结算为 200ms
+    orch3, ports3 = _make_orch()
+    ports3["signal"].lamp = SignalLampState(phase=LampPhase.RED, timestamp_ms=0)
+    assert orch3.handle_traffic_publicity_step(now_ms=0).executed is True
+
+    ports3["motion"].play_motion = lambda *_a, **_kw: False
+    ports3["audio"].play_media_file = lambda _f, tid, _d="wuhan_traffic": (False, tid)
+    ports3["signal"].lamp = SignalLampState(phase=LampPhase.RED, timestamp_ms=100)
+    d_rej = orch3.handle_traffic_publicity_step(now_ms=100)
+    assert d_rej.executed is False
+    orch3.stop_current_execution(operator_id="op_ryy", now_ms=200, reason="双拒后停机")
+    m3 = orch3.get_runtime_snapshot()["metrics"]
+    assert m3["worken_active_ms"] == 200
+    assert m3["unknown_duration_ms"] == 0
