@@ -67,6 +67,56 @@ def test_kb_hits_expected_doc(kb: ApprovedKnowledgeBase, query: str, doc_id: str
     assert res.checklist_items, "命中业务应给出材料一次性告知清单"
 
 
+@pytest.mark.parametrize("query", ["换证", "换证？"])
+def test_demo_kb_sends_ambiguous_renewal_to_staff(kb: ApprovedKnowledgeBase, query: str) -> None:
+    result = _ask(kb, query)
+    assert result.confidence == 1.0
+    assert result.needs_human_review
+    assert "多项业务" in result.fallback_reason
+    assert set(result.matched_doc_ids) == {
+        "DL-TRANSFER-IN", "DL-RENEW-EXPIRY", "DL-DAMAGED-REISSUE",
+    }
+    assert result.checklist_items == []
+
+
+def test_hybrid_kb_withholds_checklist_when_high_scores_tie() -> None:
+    docs = [
+        KnowledgeDoc(
+            doc_id="expiry", title="到期换领", question="换证", tags=["换证"],
+            answer="期满换领说明。", status="approved",
+        ),
+        KnowledgeDoc(
+            doc_id="review", title="破损换领", question="换证", tags=["换证"],
+            answer="破损换领说明。", checklist=["原证件"], status="approved",
+            requires_human_review=True,
+        ),
+    ]
+    kb = ApprovedKnowledgeBase(docs, embedder=lambda _text: [1.0, 0.0])
+    result = _ask(kb, "换证")
+    assert result.confidence == 1.0
+    assert result.needs_human_review
+    assert "多项业务" in result.fallback_reason
+    assert set(result.matched_doc_ids) == {"expiry", "review"}
+    assert result.checklist_items == []
+
+
+def test_kb_preserves_exact_title_advantage_above_confidence_cap() -> None:
+    docs = [
+        KnowledgeDoc(
+            doc_id="expiry", title="期满换证", question="期满换证", tags=["期满换证"],
+            answer="期满换领说明。", status="approved",
+        ),
+        KnowledgeDoc(
+            doc_id="renewal", title="驾驶证业务", question="期满换证", tags=["期满换证"],
+            answer="驾驶证业务说明。", status="approved",
+        ),
+    ]
+    result = _ask(ApprovedKnowledgeBase(docs), "期满换证")
+    assert result.confidence == 1.0
+    assert not result.needs_human_review
+    assert result.matched_doc_ids[0] == "expiry"
+
+
 def test_kb_answer_respects_tts_byte_limit(kb: ApprovedKnowledgeBase) -> None:
     for query in ("驾驶证到期了怎么换证", "新车怎么上牌", "二手车过户怎么办"):
         assert len(_ask(kb, query).answer_text.encode("utf-8")) <= 1000
