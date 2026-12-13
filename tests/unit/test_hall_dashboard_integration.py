@@ -179,6 +179,65 @@ def m1_queue_runtime(request, tmp_path):
         yield orch, store, queue, audio
 
 
+@pytest.mark.parametrize(
+    ("disable_writes", "restore_writes"),
+    [
+        ("PRAGMA query_only = ON", "PRAGMA query_only = OFF"),
+        (
+            (
+                "CREATE TEMP TRIGGER reject_audit BEFORE INSERT ON main.audit_log "
+                "BEGIN SELECT RAISE(ABORT, 'simulated audit write failure'); END"
+            ),
+            "DROP TRIGGER reject_audit",
+        ),
+    ],
+    ids=["readonly", "write-rejected"],
+)
+def test_dashboard_blocks_audited_operations_until_writes_recover(
+    m1_queue_runtime, dashboard_api, disable_writes, restore_writes,
+) -> None:
+    create_app, TestClient = dashboard_api
+    orch, store, queue, audio = m1_queue_runtime
+    queue.submit_manual_call("A123", orch.config.windows[0].window_id, "staff_01", 1000)
+    app = create_app(orchestrator=orch, audit_store=store, queue_service=queue)
+    with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50000)) as client:
+        assert client.get("/api/health").json()["audit_store"] is True
+        store._conn.execute(disable_writes)
+        degraded = client.get("/api/health").json()
+        assert degraded["status"] == "degraded"
+        assert degraded["audit_store"] is False
+        assert degraded["audit_stats"]["total"] == 0
+        assert client.post("/api/hall/query", json={"query_text": "新车怎么上牌"}).status_code == 503
+        assert client.post("/api/queue/next").status_code == 503
+        assert queue.pending_manual_count() == 1
+        assert audio.tts_calls == []
+        assert orch.scene == SceneMode.IDLE
+
+        store._conn.execute(restore_writes)
+        assert client.get("/api/health").json()["audit_store"] is True
+        audio.tts_available = True
+        called = client.post("/api/queue/next")
+        assert called.status_code == 200
+        assert called.json()["status"] == "CALLED"
+        assert len(audio.tts_calls) == 1
+        assert [event["category"] for event in store.query_recent()] == ["queue_call"]
+
+
+def test_dashboard_estop_can_dispatch_while_audit_is_readonly(runtime, dashboard_api) -> None:
+    create_app, TestClient = dashboard_api
+    orch, store, _queue, safety = runtime
+    store._conn.execute("PRAGMA query_only = ON")
+    app = create_app(orchestrator=orch, audit_store=store)
+    with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50000)) as client:
+        stopped = client.post("/api/estop", json={})
+        assert stopped.status_code == 200
+        assert stopped.json()["scene"] == SceneMode.ESTOP.value
+        assert stopped.json()["software_estop_accepted"] is None
+        assert safety.sw_estop_calls == 1
+        assert client.post("/api/recovery", json={}).status_code == 503
+        assert orch.scene == SceneMode.ESTOP
+
+
 @pytest.mark.parametrize("source", [QueueSource.API, QueueSource.MANUAL])
 def test_m1_call_failure_can_be_retried_without_redialing_success(
     m1_queue_runtime, dashboard_api, monkeypatch, source,

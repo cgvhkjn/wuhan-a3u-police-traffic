@@ -19,6 +19,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from contracts.models import AuditLogEntry
 
@@ -212,9 +213,19 @@ class SQLiteAuditLogStore:
         return len(ids)
 
     def health_check(self) -> bool:
+        """验证审计表能提交写事务，随同一事务清除探针记录。"""
+        probe_id = f"health_probe:{uuid4().hex}"
         try:
-            with self._lock:
-                self._conn.execute("SELECT 1").fetchone()
+            with self._lock, self._conn:
+                self._conn.execute(
+                    "INSERT INTO audit_log (event_id, timestamp_ms, site_id, scene, "
+                    "category, summary, result, created_at_ms) "
+                    "VALUES (?, 0, '', '', 'health_probe', '', '', 0)",
+                    (probe_id,),
+                )
+                removed = self._conn.execute("DELETE FROM audit_log WHERE event_id = ?", (probe_id,))
+                if removed.rowcount != 1:
+                    raise sqlite3.OperationalError("审计写入探针未完成")
             return True
         except sqlite3.Error:
             return False

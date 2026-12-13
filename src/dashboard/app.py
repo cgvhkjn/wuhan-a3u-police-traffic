@@ -166,6 +166,9 @@ def create_app(
         with emergency_lock:
             if emergency_pending:
                 raise HTTPException(status_code=409, detail="急停请求处理中")
+        store = app.state.audit_store
+        if store is not None and not store.health_check():
+            raise HTTPException(status_code=503, detail="本地审计不可写，暂无法执行业务操作")
 
     # ---- 页面 -------------------------------------------------------------
 
@@ -218,11 +221,17 @@ def create_app(
     def health() -> dict[str, Any]:
         store = app.state.audit_store
         kb = app.state.knowledge_base
+        audit_writable = store is not None and store.health_check()
+        try:
+            audit_stats = store.stats() if store is not None else {}
+        except sqlite3.Error:
+            audit_writable = False
+            audit_stats = {}
         return {
-            "status": "ok",
+            "status": "degraded" if store is not None and not audit_writable else "ok",
             "orchestrator_bound": app.state.orchestrator is not None,
-            "audit_store": bool(store and store.health_check()),
-            "audit_stats": store.stats() if store else {},
+            "audit_store": audit_writable,
+            "audit_stats": audit_stats,
             "kb_docs": getattr(kb, "doc_count", 0),
             "queue_pending": (
                 app.state.queue_service.pending_manual_count()
@@ -421,18 +430,15 @@ def create_app(
 
     def _trigger_estop(orch: Any, reason: str, operator_id: str) -> dict[str, Any]:
         when = _now_ms()
-        _invoke(
-            orch.trigger_estop,
-            reason=reason,
-            now_ms=when,
-            operator_id=operator_id,
-        )
-        store = app.state.audit_store
-        events = store.query_recent(limit=1, category="estop") if store is not None else []
-        accepted = (
-            events[0]["metadata"].get("software_estop_ok")
-            if events and events[0]["timestamp_ms"] == when else None
-        )
+        accepted = None
+        try:
+            _invoke(orch.trigger_estop, reason=reason, now_ms=when, operator_id=operator_id)
+            store = app.state.audit_store
+            events = store.query_recent(limit=1, category="estop") if store is not None else []
+            if events and events[0]["timestamp_ms"] == when:
+                accepted = events[0]["metadata"].get("software_estop_ok")
+        except sqlite3.Error:
+            _LOGGER.exception("无法通过本地审计确认软件急停回执")
         return {
             "scene": orch.scene.value, "control_owner": orch.control_owner.value,
             "software_estop_accepted": accepted,
