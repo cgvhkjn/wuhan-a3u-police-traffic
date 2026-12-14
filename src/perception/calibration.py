@@ -77,6 +77,8 @@ class SceneConfig:
             raise ValueError("line_press_tolerance_px 必须 >= 0")
         if invalid(self.obstruction_min_ms, 0):
             raise ValueError("obstruction_min_ms 必须 >= 0")
+        if invalid(self.stationary_frames_for_obstruction, 2):
+            raise ValueError("stationary_frames_for_obstruction 必须 >= 2")
         if invalid(self.congestion_person_threshold, 1):
             raise ValueError("congestion_person_threshold 必须 >= 1")
         if invalid(self.dedup_window_sec, 0.0):
@@ -258,30 +260,42 @@ def segments_intersect(s1: Segment, s2: Segment) -> bool:
     return False
 
 
+def _line_side(point: Point, line: Segment) -> float:
+    return _orient(line[0], line[1], point)
+
+
+def _point_on_segment(point: Point, segment: Segment) -> bool:
+    a, b = segment
+    return (
+        abs(_orient(a, b, point)) < 1e-9
+        and min(a[0], b[0]) - 1e-9 <= point[0] <= max(a[0], b[0]) + 1e-9
+        and min(a[1], b[1]) - 1e-9 <= point[1] <= max(a[1], b[1]) + 1e-9
+    )
+
+
 def strictly_crosses_line(segment: Segment, line: Segment) -> bool:
-    """严格跨侧判定：线段两端必须分居直线两侧，且两端不落在直线上。
+    """判定跨越有限停止线，不把其延长线上的运动视为越线。"""
 
-    与 segments_intersect 的区别：后者把"端点接触/共线"也算相交，静止在停止线
-    上的目标（最新一步两端都在线上）会被误判越线。越线事件只应在实际从线一侧
-    穿到另一侧时触发，故此处要求 (c,d) 对两端的定向符号严格相反且均非 0。
-    """
-
-    (c, d) = line
     p1, p2 = segment
-    o1, o2 = _orient(c, d, p1), _orient(c, d, p2)
-    return (o1 > 0 and o2 < 0) or (o1 < 0 and o2 > 0)
+    o1, o2 = _line_side(p1, line), _line_side(p2, line)
+    if not ((o1 > 0 and o2 < 0) or (o1 < 0 and o2 > 0)):
+        return False
+
+    ratio = o1 / (o1 - o2)
+    intersection = (
+        p1[0] + ratio * (p2[0] - p1[0]),
+        p1[1] + ratio * (p2[1] - p1[1]),
+    )
+    return _point_on_segment(intersection, line)
 
 
 def crossed_line(
     trajectory: Iterable[Point], line: Segment | None, latest_step_only: bool = True
 ) -> bool:
-    """判定越线。
+    """判定轨迹是否跨过有限停止线。
 
-    默认只判最新一步 (trajectory[-2], trajectory[-1])，防止绿灯正常过线后
-    变红灯时用历史轨迹误判闯红灯。置 False 可判整段轨迹（仅供离线分析）。
-
-    采用严格跨侧（strictly_crosses_line）而非几何相交：静止在线上、触线折返、
-    沿共线抖动都不算越线，只有实际从一侧穿到另一侧才算。
+    最新步起点恰在线上时向前寻找最近的非零侧点。只有轨迹从另一侧穿过
+    有限线段才算越线，触线折返和停止线延长线上的运动均不成立。
     """
 
     if not line:
@@ -289,12 +303,32 @@ def crossed_line(
     points = list(trajectory)
     if len(points) < 2:
         return False
-    steps = (
-        [(points[-2], points[-1])]
-        if latest_step_only
-        else list(zip(points, points[1:]))
-    )
-    return any(strictly_crosses_line((p1, p2), line) for p1, p2 in steps)
+    first_step = len(points) - 2 if latest_step_only else 0
+    for index in range(first_step, len(points) - 1):
+        start, end = points[index], points[index + 1]
+        if strictly_crosses_line((start, end), line):
+            return True
+
+        end_side = _line_side(end, line)
+        if abs(end_side) < 1e-9:
+            continue
+        previous = index
+        while previous >= 0 and abs(_line_side(points[previous], line)) < 1e-9:
+            previous -= 1
+        if previous < 0:
+            continue
+
+        previous_side = _line_side(points[previous], line)
+        if previous_side * end_side >= 0:
+            continue
+        crossed_on_segment = strictly_crosses_line((points[previous], end), line)
+        crossed_at_finite_touch = any(
+            _point_on_segment(points[point_index], line)
+            for point_index in range(previous + 1, index + 1)
+        )
+        if crossed_on_segment or crossed_at_finite_touch:
+            return True
+    return False
 
 
 def distance_point_to_segment(point: Point, line: Segment) -> float:
