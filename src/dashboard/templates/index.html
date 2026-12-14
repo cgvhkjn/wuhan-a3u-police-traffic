@@ -190,6 +190,7 @@ let timingKey = "";
 let cycleStart = 0;
 let hasFrame = false;
 let canOperate = false;
+let queueRetriesKey = "";
 
 function fmtDuration(ms) {
   const s = Math.max(0, Math.round(ms / 1000));
@@ -368,16 +369,23 @@ function renderLogs(items) {
 
 async function loadQueueStatus() {
   try {
-    const st = await api("/api/queue/status");
-    const mode = st.api_enabled ? "已配置授权接口" : "未配置（仅人工录入）";
-    $("queueStatus").textContent = "接口：" + mode + "｜人工队列 " + st.pending_manual + " 条｜最近来源：" + (st.last_source || "-") + (st.last_error ? "｜" + st.last_error : "");
-    renderQueueRetries(st.pending_retries || []);
+    renderQueueStatus(await api("/api/queue/status"));
   } catch (e) {
     $("queueStatus").textContent = "叫号服务不可用：" + e.message;
   }
 }
 
+function renderQueueStatus(st) {
+  const mode = st.api_enabled ? "已配置授权接口" : "未配置（仅人工录入）";
+  $("queueStatus").textContent = "接口：" + mode + "｜人工队列 " + st.pending_manual + " 条｜最近来源：" + (st.last_source || "-") + (st.last_error ? "｜" + st.last_error : "");
+  renderQueueRetries(st.pending_retries || []);
+}
+
 function renderQueueRetries(tickets) {
+  // 相同的推送保留现有按钮和键盘焦点。
+  const key = JSON.stringify(tickets.map(({ ticket_no, window_id, status }) => [ticket_no, window_id, status]));
+  if (key === queueRetriesKey) return;
+  queueRetriesKey = key;
   const list = $("queueRetryList");
   const labels = { AUDIO_FAIL: "播报未受理", INTERRUPTED: "叫号中断", UNCONFIRMED: "播报状态未确认" };
   list.replaceChildren(...tickets.map((item) => {
@@ -557,6 +565,7 @@ function connectWs() {
     try {
       const snap = JSON.parse(evt.data);
       renderSnapshot(snap);
+      if (snap.queue_status) renderQueueStatus(snap.queue_status);
       if (snap.recent) renderLogs(snap.recent);
     } catch (e) { /* 忽略单个脏包 */ }
   };

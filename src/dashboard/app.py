@@ -549,7 +549,10 @@ def create_app(
             payload = snapshot()
             queue = app.state.queue_service
             store = app.state.audit_store
-            payload["queue_pending"] = queue.pending_manual_count() if queue else 0
+            status = queue_status() if queue is not None else None
+            payload["queue_pending"] = status["pending_manual"] if status is not None else 0
+            if status is not None:
+                payload["queue_status"] = status
             if store:
                 payload["recent"] = store.query_recent(limit=8)
             return payload
