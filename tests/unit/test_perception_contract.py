@@ -1156,3 +1156,23 @@ def test_ros2_shared_context_waits_for_last_frame_source_to_close(monkeypatch):
 
     second.close()
     assert not ctx.initialized
+
+
+def test_timing_plan_intersection_id_is_checked_when_contract_field_exists():
+    plans = _plans()
+    for plan in plans:
+        object.__setattr__(plan, "intersection_id", "other_intersection")
+
+    snapshot = _snapshot()
+    rejected = PerceptionService(_scene()).recommend_plan(snapshot, plans)
+
+    assert rejected.recommended_plan_id == "NO_VALID_DATA"
+    assert rejected.estimated_queue_reduction_pct == 0.0
+
+    matching = _plans()
+    object.__setattr__(matching[0], "intersection_id", snapshot.intersection_id)
+    for plan in matching[1:]:
+        object.__setattr__(plan, "intersection_id", "other_intersection")
+    accepted = PerceptionService(_scene()).recommend_plan(snapshot, matching)
+
+    assert accepted.recommended_plan_id == matching[0].plan_id
