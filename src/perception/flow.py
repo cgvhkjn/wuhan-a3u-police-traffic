@@ -5,11 +5,20 @@
 
 from __future__ import annotations
 
-from contracts.models import TrafficFlowSnapshot, VisionEvent
+from contracts.models import LampPhase, TrafficFlowSnapshot, VisionEvent
 
-from .calibration import SceneConfig, distance_point_to_segment, point_in_polygon
+from .calibration import (
+    LINE_KIND_NO_CROSS,
+    SceneConfig,
+    distance_point_to_segment,
+    point_in_polygon,
+)
 from .detection import OBSTACLE_LABELS, VEHICLE_LABELS
-from .types import Detection, bbox_center
+from .types import Detection, TrackState, bbox_center
+
+# 占道持续状态的解除确认帧数：连续该数量的帧无占道证据才清除状态，
+# 避免单帧漏检或事件去重导致"持续占道"快照短暂回落 false。
+_OBSTRUCTION_RELEASE_FRAMES = 3
 
 
 class FlowAggregator:
@@ -23,12 +32,17 @@ class FlowAggregator:
         self.obstruction_detected = False
         self.line_pressing_count = 0
         self.last_update_ms = 0
+        # 持续状态与一次性通知分离：占道是持续态势，不随事件去重而清零。
+        self._obstruction_active = False
+        self._obstruction_clear_frames = 0
 
     def update(
         self,
         detections: list[Detection],
         events: list[VisionEvent],
         now_ms: int,
+        pairs: list[tuple[TrackState, Detection]] | None = None,
+        lamp_phase: LampPhase | None = None,
     ) -> None:
         """基于当前帧检测统计瞬时压线与占道，脱离去重告警流。
 
@@ -57,11 +71,15 @@ class FlowAggregator:
                         main += 1
                     else:
                         branch += 1
-                # 瞬时压线：车辆中心贴近任一条 stop_line（不看去重事件）。
+                # 信号停止线只在红灯期计为风险，禁越实线始终计入。
                 if any(
                     lane.stop_line
                     and distance_point_to_segment(center, lane.stop_line)
                     <= self.scene.line_press_tolerance_px
+                    and (
+                        lane.stop_line_kind == LINE_KIND_NO_CROSS
+                        or lamp_phase == LampPhase.RED
+                    )
                     for lane in self.scene.lanes
                 ):
                     line_pressing += 1
@@ -71,13 +89,31 @@ class FlowAggregator:
                 ) or any(point_in_polygon(center, lane.polygon) for lane in self.scene.lanes):
                     obstruction = True
 
+        # 直接读取跟踪器保存的静止占道起始时间，避免告警去重影响持续态势。
+        stationary_vehicle_obstruction = any(
+            det.label in VEHICLE_LABELS
+            and state.obstruction_since_ms is not None
+            and now_ms - state.obstruction_since_ms >= self.scene.obstruction_min_ms
+            for state, det in (pairs or [])
+        )
+        obstruction_now = (
+            obstruction
+            or stationary_vehicle_obstruction
+            or any(e.event_type.value == "LANE_OBSTRUCTION" for e in events)
+        )
+        if obstruction_now:
+            self._obstruction_active = True
+            self._obstruction_clear_frames = 0
+        elif self._obstruction_active:
+            self._obstruction_clear_frames += 1
+            if self._obstruction_clear_frames >= _OBSTRUCTION_RELEASE_FRAMES:
+                self._obstruction_active = False
+                self._obstruction_clear_frames = 0
+
         self.main_queue_len = main
         self.branch_queue_len = branch
         self.pedestrian_count = pedestrians
-        # 占道标志：当前帧障碍命中，或事件流里有 LANE_OBSTRUCTION。
-        self.obstruction_detected = obstruction or any(
-            e.event_type.value == "LANE_OBSTRUCTION" for e in events
-        )
+        self.obstruction_detected = self._obstruction_active
         self.line_pressing_count = line_pressing
         self.last_update_ms = now_ms
 

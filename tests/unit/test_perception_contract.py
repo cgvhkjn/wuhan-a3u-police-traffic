@@ -50,6 +50,7 @@ from perception.calibration import (
     is_wrong_way,
     load_scene_config,
     segments_intersect,
+    strictly_crosses_line,
 )
 from perception.detection import filter_anonymous_detections
 from perception.types import TrackState, bbox_iou
@@ -589,8 +590,9 @@ def test_continuous_line_pressing_flow_snapshot():
         scene,
         auto_step_on_poll=False,
         detector=MockDetector([Detection("car", (95, 105, 105, 115), 0.9)]),
+        lamp_provider=lambda: LampPhase.RED,
     )
-    service.process_frame(Frame(1000))
+    service.process_frame(Frame(int(time.time() * 1000)))
     snapshot = service.get_flow_snapshot("x", "08:00-09:00")
     assert snapshot.line_pressing_count >= 1
 
@@ -604,7 +606,7 @@ def test_flow_snapshot_is_aggregate_only():
             Detection("cone", (150, 150, 160, 160), 0.9, "T0023"),
         ]
     )
-    service.process_frame(Frame(1000))
+    service.process_frame(Frame(int(time.time() * 1000)))
     snapshot = service.get_flow_snapshot("jiangan_sim_t_junction_01", "08:00-09:00")
     assert snapshot.main_queue_len == 1
     assert snapshot.pedestrian_count == 1
@@ -678,7 +680,10 @@ def test_ros2_frame_source_with_fake_rclpy(monkeypatch):
     source.close()
     assert ctx.nodes[0].subscription_objects[0].destroyed is True  # 订阅被显式释放
     assert ctx.nodes[0].destroyed is True
-    assert ctx.initialized is False  # 自己创建的上下文被 shutdown
+    assert ctx.initialized is True  # source2 仍在使用共享上下文
+    source2.close()
+    assert ctx.nodes[1].destroyed is True
+    assert ctx.initialized is False  # 最后一个帧源关闭后才释放上下文
 
 
 def test_health_check_drives_spin_and_startup_grace(monkeypatch):
@@ -761,3 +766,393 @@ def test_orchestrator_integration_with_real_perception_service():
     assert orch is not None
     report = orch.run_self_check(now_ms=1000, operator_id="tester")
     assert report.passed is True
+
+
+# ---------- M1 联调 V01–V05 回归 ----------
+
+
+def test_v01_stationary_on_line_not_crossing():
+    """V01 P1：静止在线上的第二帧不得误报越线/闯灯（端点接触不算跨侧）。"""
+
+    stop = ((0, 100), (200, 100))
+    # 目标静止在停止线上：两帧都在 y=100，几何相交会命中端点接触分支。
+    stationary = [(100, 100), (100, 100)]
+    assert strictly_crosses_line((stationary[0], stationary[1]), stop) is False
+    assert crossed_line(stationary, stop, latest_step_only=True) is False
+
+    scene = _scene(lanes=(_lane(stop_line=stop),))
+    state = _state("T0401", "car", stationary)
+    pair = [(state, Detection("car", (95, 95, 105, 105), 0.9, "T0401"))]
+    events = EventJudger(scene).judge(1000, pair, [], LampPhase.RED)
+    assert not any(
+        e.event_type in (EventType.RED_LIGHT_RUN, EventType.LINE_CROSSING) for e in events
+    )
+
+
+def test_v01_touch_and_retreat_not_crossing():
+    """V01 P1：触线折返（同侧来回）不算越线。"""
+
+    stop = ((0, 100), (200, 100))
+    # 从线上方 90 触到 99 再退回 95，始终未到线另一侧 y>100。
+    traj = [(100, 90), (100, 99), (100, 95)]
+    assert crossed_line(traj, stop, latest_step_only=False) is False
+
+
+def test_v01_forward_and_reverse_crossing_detected():
+    """V01 P1：正反穿越必须判越线（严格跨侧不漏报真实跨越）。"""
+
+    stop = ((0, 100), (200, 100))
+    assert crossed_line([(100, 90), (100, 110)], stop, latest_step_only=True) is True
+    assert crossed_line([(100, 110), (100, 90)], stop, latest_step_only=True) is True
+
+
+def test_v01_one_pixel_jitter_not_wrong_way():
+    """V01 P1：净反向 1px 的抖动不得误报逆行（累计路程达标但净位移不足/不稳定）。"""
+
+    allowed = (0.0, -1.0)  # 向上为正向
+    # 反复上下抖动，最终仅比起点向下 1px；累计路程远超 15px。
+    jitter = [(100, 100), (100, 118), (100, 100), (100, 118), (100, 101)]
+    assert is_wrong_way(jitter, allowed, min_distance_px=15, min_cos=0.7) is False
+    # 真正稳定逆行仍须检出。
+    assert is_wrong_way(
+        [(100, 100), (100, 118), (100, 136)], allowed, min_distance_px=15, min_cos=0.7
+    ) is True
+
+
+def test_v02_obstruction_state_survives_event_dedup():
+    """V02 P2：持续占道在事件去重后快照不得回落 false，解除后才清除。"""
+
+    from perception.flow import FlowAggregator
+
+    zone = ZoneConfig(
+        "z-obstruction", ((80, 80), (120, 80), (120, 120), (80, 120)),
+        "obstruction_zone",
+    )
+    scene = _scene(zones=(zone,))
+    flow = FlowAggregator(scene)
+    cone = Detection("cone", (90, 90, 110, 110), 0.9, "T0402")
+    # 首帧有占道证据。
+    flow.update([cone], [], 1000)
+    assert flow.snapshot("x", "08:00-09:00").obstruction_detected is True
+    # 后续帧无事件（被去重）、也无检测证据：持续状态仍保持。
+    flow.update([], [], 1100)
+    flow.update([], [], 1200)
+    assert flow.snapshot("x", "08:00-09:00").obstruction_detected is True
+    # 连续 3 帧无证据后清除。
+    flow.update([], [], 1300)
+    flow.update([], [], 1400)
+    flow.update([], [], 1500)
+    assert flow.snapshot("x", "08:00-09:00").obstruction_detected is False
+
+
+def test_v03_no_frame_snapshot_is_invalid_and_no_normal_advice():
+    """V03 P2：无帧/源降级时快照 timestamp=0，配时降级为转人工，不给效果估计。"""
+
+    service = PerceptionService(_scene(), auto_step_on_poll=False)
+    snap = service.get_flow_snapshot("jiangan_sim_t_junction_01", "08:00-09:00")
+    assert snap.timestamp_ms == 0
+
+    rec = service.recommend_plan(snap, _plans())
+    assert rec.recommended_plan_id == "NO_VALID_DATA"
+    assert rec.simulation_only is True
+    assert rec.estimated_queue_reduction_pct == 0.0
+    assert "人工复核" in rec.rationale
+
+
+def test_v03_invalid_intersection_id_rejected():
+    """V03 P2：路口名为空时不得输出正常建议。"""
+
+    snap = _snapshot(intersection_id="   ")
+    rec = PerceptionService(_scene()).recommend_plan(snap, _plans())
+    assert rec.recommended_plan_id == "NO_VALID_DATA"
+
+
+def test_v04_obstruction_prioritizes_safety_over_off_peak():
+    """V04 P2：零排队但占道时，安全疏导方案须优先于平峰方案（真实模板）。"""
+
+    from orchestrator.config_loader import load_offline_timing_plans
+
+    plans = load_offline_timing_plans(
+        _REPO_ROOT / "configs" / "traffic_timing_plans_template.yaml"
+    )
+    # 零排队、零行人、仅占道；平峰方案的 max_* 条件本会全部命中。
+    snapshot = _snapshot(
+        period_label="10:00-11:00",
+        main_queue_len=0,
+        branch_queue_len=0,
+        pedestrian_count=0,
+        obstruction_detected=True,
+    )
+    rec = PerceptionService(_scene()).recommend_plan(snapshot, plans)
+    assert rec.recommended_plan_id == "PLAN_PEDESTRIAN_SAFE", (
+        f"占道时安全疏导应优先，实际={rec.recommended_plan_id}"
+    )
+
+
+def test_v04_no_obstruction_keeps_off_peak():
+    """V04 对照：无占道、零排队时仍由平峰方案胜出，未被风险加权误伤。"""
+
+    from orchestrator.config_loader import load_offline_timing_plans
+
+    plans = load_offline_timing_plans(
+        _REPO_ROOT / "configs" / "traffic_timing_plans_template.yaml"
+    )
+    snapshot = _snapshot(
+        period_label="10:00-11:00",
+        main_queue_len=0,
+        branch_queue_len=0,
+        pedestrian_count=0,
+        obstruction_detected=False,
+    )
+    rec = PerceptionService(_scene()).recommend_plan(snapshot, plans)
+    assert rec.recommended_plan_id == "PLAN_OFF_PEAK"
+
+
+def test_v05_nested_nondefault_config_loaded_and_rejected_invalid():
+    """V05 P2：perception 嵌套下的非默认阈值须生效，非法值须拒绝。"""
+
+    raw = {
+        "site": {"site_id": "jiangan_v05"},
+        "perception": {
+            "obstruction_min_ms": 2500,
+            "wrong_way_min_points": 6,
+            "congestion_person_threshold": 12,
+        },
+    }
+    scene = SceneConfig.from_dict(raw)
+    assert scene.obstruction_min_ms == 2500  # 非默认值生效
+    assert scene.wrong_way_min_points == 6
+    assert scene.congestion_person_threshold == 12
+
+    # 行为层面：阈值改变须影响判定（点数不足 6 不得判逆行）。
+    scene_lane = SceneConfig.from_dict(
+        {
+            "site": {"site_id": "jiangan_v05"},
+            "lanes": [
+                {
+                    "roi_id": "lane-main",
+                    "polygon": [[0, 0], [200, 0], [200, 200], [0, 200]],
+                    "allowed_direction": [0, -1],
+                }
+            ],
+            "perception": {"wrong_way_min_points": 8},
+        }
+    )
+    state = _state("T0405", "car", [(100, 100), (100, 120), (100, 140)])
+    events = EventJudger(scene_lane).judge(
+        1000,
+        [(state, Detection("car", (95, 135, 105, 145), 0.9, "T0405"))],
+        [],
+    )
+    assert not any(e.event_type == EventType.WRONG_WAY for e in events)
+
+    # 无效字段（负数阈值）须拒绝。
+    with pytest.raises(ValueError):
+        SceneConfig.from_dict(
+            {"site": {"site_id": "bad"}, "perception": {"obstruction_min_ms": -1}}
+        )
+
+
+def test_v05_nondefault_obstruction_and_crowd_thresholds_change_behavior():
+    """V05：嵌套配置的占道时长与拥堵阈值须改变实际判定。"""
+
+    obstruction_scene = SceneConfig.from_dict(
+        {
+            "site": {"site_id": "jiangan_v05"},
+            "perception": {
+                "obstruction_min_ms": 2500,
+                "lanes": [
+                    {
+                        "roi_id": "lane-main",
+                        "polygon": [[0, 0], [200, 0], [200, 200], [0, 200]],
+                    }
+                ],
+            },
+        }
+    )
+    cone = Detection("cone", (90, 90, 110, 110), 0.9, "T0501")
+    cone_state = _state("T0501", "cone", [(100, 100), (100, 100)])
+    obstruction_judger = EventJudger(obstruction_scene)
+    obstruction_pair = [(cone_state, cone)]
+
+    assert obstruction_judger.judge(1000, obstruction_pair, [cone]) == []
+    assert obstruction_judger.judge(3499, obstruction_pair, [cone]) == []
+    obstruction_events = obstruction_judger.judge(3500, obstruction_pair, [cone])
+    assert any(e.event_type == EventType.LANE_OBSTRUCTION for e in obstruction_events)
+
+    crowd_scene = SceneConfig.from_dict(
+        {
+            "site": {"site_id": "jiangan_v05"},
+            "perception": {
+                "congestion_person_threshold": 12,
+                "zones": [
+                    {
+                        "zone_id": "z-crowd-v05",
+                        "polygon": [[0, 0], [200, 0], [200, 200], [0, 200]],
+                        "kind": "crowd_zone",
+                    }
+                ],
+            },
+        }
+    )
+    people = [
+        Detection("person", (10 + i * 10, 10, 20 + i * 10, 20), 0.9)
+        for i in range(12)
+    ]
+    crowd_judger = EventJudger(crowd_scene)
+
+    below_threshold = crowd_judger.judge(1000, [], people[:11])
+    at_threshold = crowd_judger.judge(2000, [], people)
+    assert not any(e.event_type == EventType.CROWD_CONGESTION for e in below_threshold)
+    assert any(e.event_type == EventType.CROWD_CONGESTION for e in at_threshold)
+
+
+# ---------- Follow-up review edge cases ----------
+
+
+def test_stop_line_requires_finite_segment_and_handles_on_line_vertex():
+    stop = ((0, 100), (200, 100))
+
+    assert not strictly_crosses_line(((250, 90), (250, 110)), stop)
+    assert crossed_line([(100, 90), (100, 100), (100, 110)], stop)
+    assert not crossed_line([(100, 90), (100, 100), (100, 90)], stop)
+    assert not crossed_line([(250, 90), (250, 100), (250, 110)], stop)
+
+
+def test_p1_08_crossing_is_attributed_to_previous_lane_after_exit():
+    lane = LaneConfig(
+        roi_id="branch-lane",
+        polygon=((390, 0), (430, 0), (430, 100), (390, 100)),
+        stop_line=((390, 0), (390, 100)),
+    )
+    scene = _scene(lanes=(lane,))
+    state = _state("T0801", "car", [(407, 50), (367, 50)])
+    detection = Detection("car", (362, 45, 372, 55), 0.9, "T0801")
+
+    events = EventJudger(scene).judge(
+        1000, [(state, detection)], [detection], LampPhase.RED
+    )
+
+    assert any(event.event_type == EventType.RED_LIGHT_RUN for event in events)
+
+
+def test_stationary_vehicle_obstruction_survives_deduplicated_events():
+    from perception.flow import FlowAggregator
+
+    scene = _scene(
+        lanes=(_lane(),),
+        obstruction_min_ms=0,
+        stationary_frames_for_obstruction=2,
+    )
+    flow = FlowAggregator(scene)
+    judger = EventJudger(scene)
+    car = Detection("car", (90, 90, 110, 110), 0.9, "T0403")
+    state = _state("T0403", "car", [(100, 100), (100, 100)])
+    pairs = [(state, car)]
+
+    first_events = judger.judge(1000, pairs, [car])
+    assert any(event.event_type == EventType.LANE_OBSTRUCTION for event in first_events)
+    flow.update([car], first_events, 1000, pairs=pairs)
+    assert flow.obstruction_detected
+
+    for timestamp in (1100, 1200, 1300):
+        events = judger.judge(timestamp, pairs, [car])
+        assert events == []
+        flow.update([car], events, timestamp, pairs=pairs)
+        assert flow.obstruction_detected
+
+    state.obstruction_since_ms = None
+    for timestamp in (1400, 1500, 1600):
+        flow.update([], [], timestamp)
+    assert not flow.obstruction_detected
+
+
+def test_stale_flow_snapshot_is_marked_invalid(monkeypatch):
+    now_ms = 1_000_000
+    monkeypatch.setattr("perception.pipeline.time.time", lambda: now_ms / 1000)
+    service = PerceptionService(_scene(), auto_step_on_poll=False)
+    service.process_frame(Frame(now_ms - 60_001))
+
+    snapshot = service.get_flow_snapshot("jiangan_sim_t_junction_01", "08:00-09:00")
+
+    assert snapshot.timestamp_ms == 0
+    recommendation = service.recommend_plan(snapshot, _plans())
+    assert recommendation.recommended_plan_id == "NO_VALID_DATA"
+
+
+def test_green_signal_line_is_not_counted_as_risk_pressing():
+    from perception.flow import FlowAggregator
+
+    scene = _scene(lanes=(_lane(stop_line=((0, 100), (200, 100))),))
+    flow = FlowAggregator(scene)
+    car = Detection("car", (95, 95, 105, 105), 0.9, "T0404")
+
+    flow.update([car], [], 1000, lamp_phase=LampPhase.GREEN)
+    assert flow.line_pressing_count == 0
+
+    flow.update([car], [], 2000, lamp_phase=LampPhase.RED)
+    assert flow.line_pressing_count == 1
+
+
+def test_green_solid_line_remains_counted_as_risk_pressing():
+    from perception.flow import FlowAggregator
+
+    scene = _scene(
+        lanes=(
+            _lane(
+                stop_line=((0, 100), (200, 100)),
+                line_kind=LINE_KIND_NO_CROSS,
+            ),
+        )
+    )
+    flow = FlowAggregator(scene)
+    car = Detection("car", (95, 95, 105, 105), 0.9, "T0405")
+
+    flow.update([car], [], 1000, lamp_phase=LampPhase.GREEN)
+
+    assert flow.line_pressing_count == 1
+
+
+def test_stationary_obstruction_frame_count_requires_two_points():
+    with pytest.raises(ValueError, match="stationary_frames_for_obstruction"):
+        SceneConfig(scene_id="invalid", stationary_frames_for_obstruction=1)
+
+
+def test_overlapping_rider_and_person_are_counted_once():
+    scene = _scene()
+    judger = EventJudger(scene)
+    bike = Detection("electric_bicycle", (10, 10, 100, 100), 0.9, "T0901")
+    state = _state("T0901", "electric_bicycle", [(55, 55)])
+    rider = Detection("rider", (30, 20, 50, 60), 0.9)
+    duplicate_person = Detection("person", (30, 20, 50, 60), 0.9)
+
+    one_rider = judger.judge(1000, [(state, bike)], [bike, rider, duplicate_person])
+    assert not any(event.event_type == EventType.ILLEGAL_PASSENGER for event in one_rider)
+
+    second_person = Detection("person", (60, 20, 80, 60), 0.9)
+    two_riders = judger.judge(
+        2000, [(state, bike)], [bike, rider, duplicate_person, second_person]
+    )
+    assert any(event.event_type == EventType.ILLEGAL_PASSENGER for event in two_riders)
+
+
+def test_ros2_shared_context_waits_for_last_frame_source_to_close(monkeypatch):
+    rclpy, ctx = build_fake_rclpy()
+    sensor_msgs = build_fake_sensor_msgs()
+    monkeypatch.setitem(sys.modules, "rclpy", rclpy)
+    monkeypatch.setitem(sys.modules, "rclpy.qos", rclpy.qos)
+    monkeypatch.setitem(sys.modules, "sensor_msgs", sensor_msgs)
+    monkeypatch.setitem(sys.modules, "sensor_msgs.msg", sensor_msgs.msg)
+
+    first = ROS2TopicFrameSource(topic="/camera/first")
+    second = ROS2TopicFrameSource(topic="/camera/second")
+    assert first.health_check()
+    assert second.health_check()
+    assert len(ctx.nodes) == 2
+
+    first.close()
+    assert ctx.initialized
+    assert second.health_check()
+
+    second.close()
+    assert not ctx.initialized

@@ -59,6 +59,31 @@ class SceneConfig:
     dedup_window_sec: float = 10.0
     camera_topic: str = ""
 
+    def __post_init__(self) -> None:
+        """拒绝无效阈值字段（V05）；保留 obstruction_min_ms=0 等合法边界。"""
+
+        def invalid(value: Any, low: float, high: float | None = None) -> bool:
+            return value < low or (high is not None and value > high)
+
+        if invalid(self.min_confidence, 0.0, 1.0):
+            raise ValueError("min_confidence 必须在 [0, 1]")
+        if invalid(self.wrong_way_min_points, 2):
+            raise ValueError("wrong_way_min_points 必须 >= 2")
+        if invalid(self.wrong_way_min_distance_px, 0.0):
+            raise ValueError("wrong_way_min_distance_px 必须 > 0")
+        if invalid(self.wrong_way_min_cos, 0.0, 1.0):
+            raise ValueError("wrong_way_min_cos 必须在 [0, 1]")
+        if invalid(self.line_press_tolerance_px, 0.0):
+            raise ValueError("line_press_tolerance_px 必须 >= 0")
+        if invalid(self.obstruction_min_ms, 0):
+            raise ValueError("obstruction_min_ms 必须 >= 0")
+        if invalid(self.stationary_frames_for_obstruction, 2):
+            raise ValueError("stationary_frames_for_obstruction 必须 >= 2")
+        if invalid(self.congestion_person_threshold, 1):
+            raise ValueError("congestion_person_threshold 必须 >= 1")
+        if invalid(self.dedup_window_sec, 0.0):
+            raise ValueError("dedup_window_sec 必须 >= 0")
+
     def lane(self, roi_id: str) -> LaneConfig | None:
         return next((lane for lane in self.lanes if lane.roi_id == roi_id), None)
 
@@ -76,6 +101,18 @@ class SceneConfig:
 
         perception = raw.get("perception") or {}
         site = raw.get("site") or {}
+
+        # 唯一配置入口 (V05)：所有感知阈值统一按 "顶层 -> perception 嵌套 ->
+        # 默认值" 解析，避免部分字段只读顶层导致 perception 下的非默认值被丢弃。
+        def cfg(key: str, default: Any, cast: Any) -> Any:
+            if key in raw:
+                value = raw[key]
+            elif key in perception:
+                value = perception[key]
+            else:
+                value = default
+            return cast(value)
+
         lanes_raw = raw.get("lanes", perception.get("lanes", []))
         zones_raw = raw.get("zones", perception.get("zones", []))
 
@@ -131,25 +168,23 @@ class SceneConfig:
                     for i, poly in enumerate(polygons)
                 )
 
-        dedup = raw.get("dedup_window_sec", perception.get("dedup_window_sec", 10.0))
+        dedup = cfg("dedup_window_sec", 10.0, float)
         return cls(
             scene_id=raw.get("scene_id", site.get("site_id", "unnamed_scene")),
             lanes=lanes,
             zones=zones,
-            min_confidence=float(
-                raw.get("min_confidence", perception.get("min_confidence", 0.5))
+            min_confidence=cfg("min_confidence", 0.5, float),
+            wrong_way_min_points=cfg("wrong_way_min_points", 3, int),
+            wrong_way_min_distance_px=cfg("wrong_way_min_distance_px", 15.0, float),
+            wrong_way_min_cos=cfg("wrong_way_min_cos", 0.7, float),
+            line_press_tolerance_px=cfg("line_press_tolerance_px", 12.0, float),
+            stationary_frames_for_obstruction=cfg(
+                "stationary_frames_for_obstruction", 12, int
             ),
-            wrong_way_min_points=int(raw.get("wrong_way_min_points", 3)),
-            wrong_way_min_distance_px=float(raw.get("wrong_way_min_distance_px", 15.0)),
-            wrong_way_min_cos=float(raw.get("wrong_way_min_cos", 0.7)),
-            line_press_tolerance_px=float(raw.get("line_press_tolerance_px", 12.0)),
-            stationary_frames_for_obstruction=int(
-                raw.get("stationary_frames_for_obstruction", 12)
-            ),
-            obstruction_min_ms=int(raw.get("obstruction_min_ms", 1500)),
-            congestion_person_threshold=int(raw.get("congestion_person_threshold", 8)),
-            dedup_window_sec=float(dedup),
-            camera_topic=raw.get("camera_topic", perception.get("camera_topic", "")),
+            obstruction_min_ms=cfg("obstruction_min_ms", 1500, int),
+            congestion_person_threshold=cfg("congestion_person_threshold", 8, int),
+            dedup_window_sec=dedup,
+            camera_topic=cfg("camera_topic", "", str),
         )
 
 
@@ -225,13 +260,42 @@ def segments_intersect(s1: Segment, s2: Segment) -> bool:
     return False
 
 
+def _line_side(point: Point, line: Segment) -> float:
+    return _orient(line[0], line[1], point)
+
+
+def _point_on_segment(point: Point, segment: Segment) -> bool:
+    a, b = segment
+    return (
+        abs(_orient(a, b, point)) < 1e-9
+        and min(a[0], b[0]) - 1e-9 <= point[0] <= max(a[0], b[0]) + 1e-9
+        and min(a[1], b[1]) - 1e-9 <= point[1] <= max(a[1], b[1]) + 1e-9
+    )
+
+
+def strictly_crosses_line(segment: Segment, line: Segment) -> bool:
+    """判定跨越有限停止线，不把其延长线上的运动视为越线。"""
+
+    p1, p2 = segment
+    o1, o2 = _line_side(p1, line), _line_side(p2, line)
+    if not ((o1 > 0 and o2 < 0) or (o1 < 0 and o2 > 0)):
+        return False
+
+    ratio = o1 / (o1 - o2)
+    intersection = (
+        p1[0] + ratio * (p2[0] - p1[0]),
+        p1[1] + ratio * (p2[1] - p1[1]),
+    )
+    return _point_on_segment(intersection, line)
+
+
 def crossed_line(
     trajectory: Iterable[Point], line: Segment | None, latest_step_only: bool = True
 ) -> bool:
-    """判定越线。
+    """判定轨迹是否跨过有限停止线。
 
-    默认只判最新一步 (trajectory[-2], trajectory[-1])，防止绿灯正常过线后
-    变红灯时用历史轨迹误判闯红灯。置 False 可判整段轨迹（仅供离线分析）。
+    最新步起点恰在线上时向前寻找最近的非零侧点。只有轨迹从另一侧穿过
+    有限线段才算越线，触线折返和停止线延长线上的运动均不成立。
     """
 
     if not line:
@@ -239,12 +303,32 @@ def crossed_line(
     points = list(trajectory)
     if len(points) < 2:
         return False
-    steps = (
-        [(points[-2], points[-1])]
-        if latest_step_only
-        else list(zip(points, points[1:]))
-    )
-    return any(segments_intersect((p1, p2), line) for p1, p2 in steps)
+    first_step = len(points) - 2 if latest_step_only else 0
+    for index in range(first_step, len(points) - 1):
+        start, end = points[index], points[index + 1]
+        if strictly_crosses_line((start, end), line):
+            return True
+
+        end_side = _line_side(end, line)
+        if abs(end_side) < 1e-9:
+            continue
+        previous = index
+        while previous >= 0 and abs(_line_side(points[previous], line)) < 1e-9:
+            previous -= 1
+        if previous < 0:
+            continue
+
+        previous_side = _line_side(points[previous], line)
+        if previous_side * end_side >= 0:
+            continue
+        crossed_on_segment = strictly_crosses_line((points[previous], end), line)
+        crossed_at_finite_touch = any(
+            _point_on_segment(points[point_index], line)
+            for point_index in range(previous + 1, index + 1)
+        )
+        if crossed_on_segment or crossed_at_finite_touch:
+            return True
+    return False
 
 
 def distance_point_to_segment(point: Point, line: Segment) -> float:
@@ -258,16 +342,25 @@ def distance_point_to_segment(point: Point, line: Segment) -> float:
     return ((px - (x1 + t * dx)) ** 2 + (py - (y1 + t * dy)) ** 2) ** 0.5
 
 
+# 稳定轨迹判据：净位移 / 累计路程 的下限。来回抖动时该比值远小于 1，
+# 用于排除"累计路程达标但净位移仅 1px 反向"的误报；单向直行时比值接近 1。
+_WRONG_WAY_MIN_STABILITY = 0.6
+
+
 def is_wrong_way(
     trajectory: Sequence[Point],
     allowed_direction: Point,
     min_distance_px: float = 15.0,
     min_cos: float = 0.7,
+    min_stability: float = _WRONG_WAY_MIN_STABILITY,
 ) -> bool:
-    """逆行 = 净位移与许可方向近似反向且位移足够大。
+    """逆行 = 净位移与许可方向近似反向，且位移足够大、轨迹稳定。
 
-    约束：位移 ≥ min_distance_px，且 cos_theta <= -min_cos（默认 -0.7，
-    约 45° 内反向），避免 94.6° 横向移动误判。
+    约束：
+    1. 净位移（首尾直线距离）≥ min_distance_px —— 不用累计路程，避免抖动
+       靠来回累计越过阈值（净反向 1px 也被误报）；
+    2. cos_theta <= -min_cos（默认约 45° 内反向），排除 94.6° 横向移动；
+    3. 净位移 / 累计路程 >= min_stability —— 轨迹须稳定单向，排除折返抖动。
     """
 
     points = list(trajectory)
@@ -284,7 +377,9 @@ def is_wrong_way(
     )
     net = (vx * dx + vy * dy) / norm
     displacement = math.hypot(vx, vy)
-    if travel < min_distance_px or displacement == 0:
+    if displacement < min_distance_px or displacement == 0 or travel == 0:
+        return False
+    if displacement / travel < min_stability:
         return False
     cos_theta = net / displacement
     return cos_theta <= -min_cos

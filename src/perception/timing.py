@@ -38,6 +38,20 @@ def _period_matches(now: str, applicable: str) -> bool:
     return a[0] < b[1] and b[0] < a[1]
 
 
+# 风险触发类条件：占道 / 压线 / 行人密集。命中时权重显著高于常规流量条件，
+# 以保证"占道"等安全风险出现时，安全疏导方案优先于纯平峰/干道提速方案。
+_RISK_TRIGGER_KEYS = frozenset(
+    {"or_obstruction_detected", "or_line_pressing", "min_pedestrians"}
+)
+_RISK_SCORE = 6.0
+_NORMAL_SCORE = 2.0
+
+
+def _has_risk(snapshot: TrafficFlowSnapshot) -> bool:
+    """当前态势是否存在安全风险（占道 / 压线）。"""
+    return snapshot.obstruction_detected or snapshot.line_pressing_count > 0
+
+
 def _trigger_score(snapshot: TrafficFlowSnapshot, cond: dict[str, Any]) -> float:
     """按 trigger_conditions 精确匹配；未知键忽略，不臆测。"""
 
@@ -47,6 +61,7 @@ def _trigger_score(snapshot: TrafficFlowSnapshot, cond: dict[str, Any]) -> float
         snapshot.branch_queue_len,
         snapshot.pedestrian_count,
     )
+    risk_now = _has_risk(snapshot)
     checks: list[tuple[str, bool]] = []
     if isinstance(cond.get("min_main_queue"), (int, float)):
         checks.append(("min_main_queue", main >= cond["min_main_queue"]))
@@ -66,9 +81,16 @@ def _trigger_score(snapshot: TrafficFlowSnapshot, cond: dict[str, Any]) -> float
         checks.append(("or_line_pressing", snapshot.line_pressing_count > 0))
 
     for key, matched in checks:
-        if matched:
-            # 风险类条件（占道/行人密集/压线）权重更高，确保安全疏导优先。
-            score += 3.0 if key.startswith("or_") or key == "min_pedestrians" else 2.0
+        if not matched:
+            continue
+        if key in _RISK_TRIGGER_KEYS:
+            score += _RISK_SCORE
+        elif key.startswith("max_") and risk_now:
+            # 安全风险出现时，纯"上限/低流量"条件不再加分：零排队但占道
+            # 的平峰方案不应压过安全疏导方案（V04）。
+            continue
+        else:
+            score += _NORMAL_SCORE
     return score
 
 
@@ -80,6 +102,22 @@ class OfflineTimingAdvisor:
     ) -> TimingRecommendation:
         if not plans:
             raise ValueError("离线红绿灯方案库为空，拒绝输出配时建议")
+
+        # V03 数据有效性门禁：无帧/陈旧帧/源降级时，get_flow_snapshot 返回
+        # timestamp_ms=0 的无效快照。此时不输出正常方案与效果估计，降级为
+        # 转人工复核的推荐（仍保持 simulation_only，绝不接真实信控）。
+        if not self._snapshot_valid(snapshot):
+            return TimingRecommendation(
+                intersection_id=snapshot.intersection_id,
+                recommended_plan_id="NO_VALID_DATA",
+                recommended_plan_name="无有效车流数据，暂不推荐",
+                rationale=(
+                    "帧数据缺失、陈旧或视觉源降级，未生成配时建议与效果估计，"
+                    "请人工复核；仅用于本地模拟验证，禁止接入真实信号控制系统。"
+                ),
+                simulation_only=True,
+                estimated_queue_reduction_pct=0.0,
+            )
 
         scored: list[tuple[float, int, TimingPlanOption]] = []
         for index, plan in enumerate(plans):
@@ -108,6 +146,27 @@ class OfflineTimingAdvisor:
             simulation_only=True,
             estimated_queue_reduction_pct=round(reduction, 1),
         )
+
+    @staticmethod
+    def _snapshot_valid(snapshot: TrafficFlowSnapshot) -> bool:
+        """帧数据与路口归属的基本有效性校验（V03）。
+
+        - timestamp_ms <= 0：无帧 / 陈旧帧 / 源降级（由 get_flow_snapshot 置 0）；
+        - intersection_id 空白：路口归属无法确认，拒绝输出正常建议；
+        - 负值计数：契约 Field(ge=0) 已挡，这里再兜底防止绕过 pydantic 的调用。
+        """
+        if snapshot.timestamp_ms <= 0:
+            return False
+        if not snapshot.intersection_id or not snapshot.intersection_id.strip():
+            return False
+        if min(
+            snapshot.main_queue_len,
+            snapshot.branch_queue_len,
+            snapshot.pedestrian_count,
+            snapshot.line_pressing_count,
+        ) < 0:
+            return False
+        return True
 
     @staticmethod
     def _score(snapshot: TrafficFlowSnapshot, plan: TimingPlanOption) -> float:

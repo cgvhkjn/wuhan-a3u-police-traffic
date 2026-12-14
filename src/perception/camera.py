@@ -69,6 +69,9 @@ class ROS2TopicFrameSource:
     - 记录最近收帧时间，断流超过阈值时 health_check() 返回 False 触发编排层降级。
     """
 
+    _context_lock = threading.Lock()
+    _context_users: dict[int, tuple[object, int, bool]] = {}
+
     def __init__(
         self,
         topic: str = DEFAULT_CAMERA_TOPIC,
@@ -86,6 +89,7 @@ class ROS2TopicFrameSource:
         self._subscription = None
         self._rclpy = None
         self._owns_context = False
+        self._context_registered = False
         self._latest: Frame | None = None
         self._last_rx_monotonic: float | None = None
         self._ready_since_monotonic: float | None = None
@@ -100,18 +104,28 @@ class ROS2TopicFrameSource:
 
         self._rclpy = rclpy
         # 同进程可能与 src/adapters/ 共享 rclpy 上下文：先判 ok() 再 init。
-        if not rclpy.ok():
-            rclpy.init(args=None)
-            self._owns_context = True
-        self._node = rclpy.create_node(self.node_name)
-        qos = QoSProfile(
-            history=QoSHistoryPolicy.KEEP_LAST,
-            depth=self.qos_depth,
-            reliability=QoSReliabilityPolicy.BEST_EFFORT,
-        )
-        self._subscription = self._node.create_subscription(
-            Image, self.topic, self._on_image, qos
-        )
+        with self._context_lock:
+            if self._node is not None:
+                return
+            if not rclpy.ok():
+                rclpy.init(args=None)
+                self._owns_context = True
+            self._node = rclpy.create_node(self.node_name)
+            qos = QoSProfile(
+                history=QoSHistoryPolicy.KEEP_LAST,
+                depth=self.qos_depth,
+                reliability=QoSReliabilityPolicy.BEST_EFFORT,
+            )
+            self._subscription = self._node.create_subscription(
+                Image, self.topic, self._on_image, qos
+            )
+            context_key = id(rclpy)
+            entry = self._context_users.get(context_key)
+            if entry is None:
+                self._context_users[context_key] = (rclpy, 1, self._owns_context)
+            else:
+                self._context_users[context_key] = (rclpy, entry[1] + 1, entry[2])
+            self._context_registered = True
         # 记录订阅建立时刻，作为启动宽限期起点（仅首次）。
         with self._lock:
             if self._ready_since_monotonic is None:
@@ -175,12 +189,14 @@ class ROS2TopicFrameSource:
 
         with self._lock:
             subscription, node = self._subscription, self._node
-            rclpy, owns_context = self._rclpy, self._owns_context
+            rclpy = self._rclpy
+            registered = self._context_registered
             self._subscription = None
             self._node = None
             self._latest = None
             self._last_rx_monotonic = None
             self._ready_since_monotonic = None
+            self._context_registered = False
         try:
             if subscription is not None:
                 subscription.destroy()
@@ -191,8 +207,23 @@ class ROS2TopicFrameSource:
                 node.destroy_node()
         except Exception:
             pass
+        should_shutdown = False
+        if registered and rclpy is not None:
+            with self._context_lock:
+                context_key = id(rclpy)
+                entry = self._context_users.get(context_key)
+                if entry is not None:
+                    if entry[1] == 1:
+                        self._context_users.pop(context_key, None)
+                        should_shutdown = entry[2]
+                    else:
+                        self._context_users[context_key] = (
+                            rclpy,
+                            entry[1] - 1,
+                            entry[2],
+                        )
         try:
-            if owns_context and rclpy is not None and rclpy.ok():
+            if should_shutdown and rclpy is not None and rclpy.ok():
                 rclpy.shutdown()
         except Exception:
             pass

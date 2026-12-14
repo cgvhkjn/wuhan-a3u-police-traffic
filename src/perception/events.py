@@ -135,13 +135,34 @@ class EventJudger:
             center = bbox_center(det.bbox) if det.bbox else (
                 state.trajectory[-1] if state.trajectory else (0.0, 0.0)
             )
-            track_head = state.trajectory[-1] if state.trajectory else center
+            track_points = list(state.trajectory)
+            track_head = track_points[-1] if track_points else center
             lane = next(
                 (lane for lane in self.scene.lanes if point_in_polygon(track_head, lane.polygon)),
                 None,
             )
+            previous_lane = None
+            if len(track_points) >= 2:
+                previous_lane = next(
+                    (
+                        candidate
+                        for candidate in self.scene.lanes
+                        if point_in_polygon(track_points[-2], candidate.polygon)
+                    ),
+                    None,
+                )
+            crossing_lane = next(
+                (
+                    candidate
+                    for candidate in (previous_lane, lane)
+                    if candidate is not None
+                    and crossed_line(track_points, candidate.stop_line)
+                ),
+                None,
+            )
             zone = self.scene.zone_for(center)
-            zone_id = lane.roi_id if lane else (zone.zone_id if zone else "unzoned")
+            event_lane = crossing_lane or lane or previous_lane
+            zone_id = event_lane.roi_id if event_lane else (zone.zone_id if zone else "unzoned")
 
             # 头盔关联：基于头盔自身面积重叠率，回写 state.helmet_seen，
             # 让后续帧即使头盔漏检也不再误报。
@@ -159,10 +180,11 @@ class EventJudger:
                 point_in_polygon(center, z.polygon) for z in helmet_zones
             )
 
-            # 只看最新一步越线，避免历史轨迹在红灯期被复用误判。
-            crossing = bool(lane and crossed_line(state.trajectory, lane.stop_line))
+            # 用运动起点所在车道关联停止线，车辆刚越线离开 ROI 时仍可判定。
+            crossing = crossing_lane is not None
             red_light = lamp_phase == LampPhase.RED
-            line_kind = lane.stop_line_kind if lane else LINE_KIND_SIGNAL_STOP
+            line_lane = crossing_lane or lane
+            line_kind = line_lane.stop_line_kind if line_lane else LINE_KIND_SIGNAL_STOP
 
             # 1. 未戴头盔：仅针对骑手/二轮车上乘员/no_helmet 标签。
             if (
@@ -241,7 +263,19 @@ class EventJudger:
                     and other.confidence >= self.scene.min_confidence
                     and point_in_polygon(bbox_center(other.bbox), _bbox_polygon(det.bbox))
                 ]
-                if len(riders) >= 2:
+                unique_riders = []
+                for rider in riders:
+                    duplicate = any(
+                        rider.label != existing.label
+                        and min(bbox_area(rider.bbox), bbox_area(existing.bbox)) > 0
+                        and bbox_intersection_area(rider.bbox, existing.bbox)
+                        / min(bbox_area(rider.bbox), bbox_area(existing.bbox))
+                        >= 0.5
+                        for existing in unique_riders
+                    )
+                    if not duplicate:
+                        unique_riders.append(rider)
+                if len(unique_riders) >= 2:
                     reported_passenger.add(state.track_id)
                     events.append(
                         self._emit(
@@ -249,7 +283,7 @@ class EventJudger:
                             zone_id,
                             state,
                             now_ms,
-                            min(d.confidence for d in riders),
+                            min(d.confidence for d in unique_riders),
                         )
                     )
 

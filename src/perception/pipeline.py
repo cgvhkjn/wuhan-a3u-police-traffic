@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from collections import deque
 from typing import Callable
 
@@ -28,6 +29,7 @@ from .types import Detection, Frame
 
 # 8 小时压测内存有界化：待取事件队列上限（满时丢弃最旧）。
 MAX_EVENT_QUEUE = 2048
+MAX_FLOW_SNAPSHOT_AGE_MS = 60_000
 
 
 def _filter_by_confidence(
@@ -86,7 +88,13 @@ class PerceptionService(OfflineTimingAdvisor):
                 lamp = lamp_phase_from_detections(detected, self.scene.min_confidence)
 
             events = self.judger.judge(current.timestamp_ms, pairs, detected, lamp)
-            self.flow.update(detected, events, current.timestamp_ms)
+            self.flow.update(
+                detected,
+                events,
+                current.timestamp_ms,
+                pairs=pairs,
+                lamp_phase=lamp,
+            )
             self._queue.extend(events)
             return events
 
@@ -104,7 +112,28 @@ class PerceptionService(OfflineTimingAdvisor):
         self, intersection_id: str, period_label: str
     ) -> TrafficFlowSnapshot:
         with self._lock:
-            return self.flow.snapshot(intersection_id, period_label)
+            snapshot = self.flow.snapshot(intersection_id, period_label)
+            # 源降级或无帧时返回"无效快照"（timestamp_ms=0），供下游
+            # recommend_plan 识别并拒绝输出正常建议与效果估计。
+            now_ms = int(time.time() * 1000)
+            frame_age_ms = now_ms - self.flow.last_update_ms
+            if (
+                not self.flow.last_update_ms
+                or frame_age_ms < 0
+                or frame_age_ms > MAX_FLOW_SNAPSHOT_AGE_MS
+                or not self.health_check()
+            ):
+                return TrafficFlowSnapshot(
+                    intersection_id=intersection_id,
+                    period_label=period_label,
+                    main_queue_len=0,
+                    branch_queue_len=0,
+                    pedestrian_count=0,
+                    obstruction_detected=False,
+                    line_pressing_count=0,
+                    timestamp_ms=0,
+                )
+            return snapshot
 
     def health_check(self) -> bool:
         source_ok = getattr(self.source, "health_check", lambda: True)()
