@@ -126,7 +126,8 @@ def test_8h_soak_step_5s_and_short_run_never_exceed_wall_clock_worken():
             inject_manual_interventions=False,
         )
     )
-    assert short.worken_active_ms <= short.simulated_elapsed_sec * 1000
+    assert short.worken_active_ms == 0
+    assert "worken_active_ms=0" in evaluate_soak_acceptance(short)
     assert short.worken_active_hours <= short.simulated_elapsed_sec / 3600.0
 
 
@@ -457,7 +458,7 @@ def test_critical1_external_takeover_preserves_human_control_until_authorized_re
     assert s_exc.final_scene == "MANUAL_OVERRIDE"
     assert s_exc.total_executions == 1  # 仅第 1 周期执行，第 2 周期接管后后续宣传为 0
     assert not any(
-        e.category == "recovery" and "soak_op" in e.human_annotation
+        e.category == "manual_recovery" and "soak_op" in e.human_annotation
         for e in audit_a.order
     )
     assert evaluate_soak_acceptance(s_exc) != []
@@ -502,7 +503,7 @@ def test_critical1_external_takeover_preserves_human_control_until_authorized_re
     assert captured_orch_b[0].scene == SceneMode.MANUAL_OVERRIDE
     assert s_unacc.total_executions == 1
     assert not any(
-        e.category == "recovery" and "soak_op" in e.human_annotation
+        e.category == "manual_recovery" and "soak_op" in e.human_annotation
         for e in audit_b.order
     )
 
@@ -546,9 +547,12 @@ def test_critical1_external_takeover_preserves_human_control_until_authorized_re
     assert s_ret.final_control_owner == "AUTO"
     assert s_ret.total_executions == 3  # 第 1、4、5 周期执行，第 2、3 周期保持人工接管
     assert not any(
-        e.category == "recovery" and "soak_op" in e.human_annotation
+        e.category == "manual_recovery" and "soak_op" in e.human_annotation
         for e in audit_c.order
     )
+    recovered = [e for e in audit_c.order if e.category == "manual_recovery"]
+    assert len(recovered) == 1 and recovered[0].result == "RECOVERED"
+    assert "field_op" in recovered[0].human_annotation
 
 
 def test_critical2_per_channel_shutdown_on_hal_error_and_false_receipt(tmp_path: Path):

@@ -14,6 +14,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+import yaml
 
 from contracts import HallQueryRequest, LampPhase, SceneMode, SignalLampState
 from orchestrator import load_site_config
@@ -56,6 +57,30 @@ def test_all_site_configs_pass_cli_redline_validation():
         assert cfg.polling_guard.alert_poll_interval_sec >= 5.0
         assert cfg.polling_guard.audio_poll_interval_sec >= 1.1
         assert cfg.polling_guard.nav_poll_interval_sec >= 1.1
+
+
+@pytest.mark.parametrize("site", [SITE_1F_RAMP, SITE_8F_HALL])
+def test_migration_reads_back_each_lane_stop_line(site, tmp_path):
+    """只改简写不能覆盖显式车道。按 roi_id 验证主道与支道实际生效的端点。"""
+    raw = yaml.safe_load(site.read_text(encoding="utf-8"))
+    perception = raw["perception"]
+    target = tmp_path / site.name
+
+    def read_back():
+        target.write_text(yaml.safe_dump(raw, allow_unicode=True), encoding="utf-8")
+        return {lane.roi_id: lane.stop_line for lane in load_scene_config(target).lanes}
+
+    original = read_back()
+    perception["roi_polygons"]["stop_line"] = [[0, 1], [2, 3]]
+    assert read_back() == original
+
+    expected = {}
+    for lane in perception["lanes"]:
+        points = [(x + 1, y + 1) for x, y in lane["stop_line"]]
+        lane["stop_line"] = points
+        expected[lane["roi_id"]] = tuple(points)
+    assert expected != original
+    assert read_back() == expected
 
 
 def test_both_site_configs_load_cleanly_in_pr7_perception_scene_loader():
