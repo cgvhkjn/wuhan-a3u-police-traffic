@@ -79,7 +79,7 @@ class A3UNavAdapter:
         target_id: int,
         task_id: int = 0,
     ) -> tuple[bool, str]:
-        """下发到点导航任务（task_id=0 由 PNC 自动分配），返回 (accepted, task_id_str)。"""
+        """下发到点导航任务（task_id=0 由 PNC 自动分配），返回受理标记与任务号，受理但空号须人工核对。"""
         payload: dict[str, Any] = {
             "task_id": int(task_id),
             "map_id": int(map_id),
@@ -97,7 +97,7 @@ class A3UNavAdapter:
         angle: float,
         task_id: int = 0,
     ) -> tuple[bool, str]:
-        """下发 2D 位姿导航任务（长度单位 m，角度单位 rad），返回 (accepted, task_id_str)。"""
+        """下发 2D 位姿导航任务（长度单位 m，角度单位 rad），返回受理标记与任务号，受理但空号须人工核对。"""
         payload: dict[str, Any] = {
             "task_id": int(task_id),
             "map_id": int(map_id),
@@ -162,6 +162,7 @@ class A3UNavAdapter:
         url: str,
         payload: dict[str, Any],
     ) -> tuple[bool, str]:
+        """只登记有有效编号的受理回执，保留空号供编排层按未确认结算。"""
         resp = self._client.post_json(url, payload)
         if not resp.ok:
             return False, ""
@@ -173,7 +174,7 @@ class A3UNavAdapter:
         returned_id = self._parse_task_id(resp.data.get("task_id"))
         if not returned_id:
             logger.error("导航可能已受理，回执缺少有效 task_id，请核对设备状态，勿重复下发")
-            return False, ""
+            return True, ""
         with self._lock:
             self._last_task_id = returned_id
             self._remember_task_state_locked(returned_id, NavTaskState.RUNNING)
@@ -193,13 +194,16 @@ class A3UNavAdapter:
 
     def _control_task(self, url: str, task_id: str, state: NavTaskState) -> bool:
         """只在控制成功后更新对应任务，失败时保留原任务供后续跟踪。"""
-        if not _as_clean_str(task_id):
+        key = self._parse_task_id(task_id)
+        if not key:
             return False
-        encoded = self._encode_task_id(task_id)
-        resp = self._client.post_json(url, {"task_id": encoded})
+        resp = self._client.post_json(url, {"task_id": int(key)})
         if not resp.ok or resp.data.get("state") != COMMON_STATE_SUCCESS:
             return False
-        key = str(encoded)
+        # 暂停、恢复和取消均须确认同一任务，错号或缺号不能改写原任务状态。
+        if self._parse_task_id(resp.data.get("task_id")) != key:
+            logger.error("导航控制回执缺号或串号，任务 %s 未确认，保留跟踪", key)
+            return False
         with self._lock:
             self._remember_task_state_locked(key, state)
             if state == NavTaskState.IDLE and self._last_task_id == key:

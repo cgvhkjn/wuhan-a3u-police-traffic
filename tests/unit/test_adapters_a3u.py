@@ -1415,25 +1415,25 @@ def test_release_does_not_accept_pre_ack_hds_query():
 
 
 def test_nav_requires_valid_server_task_id_without_retry():
-    """两类导航均须返回有效的无符号 64 位任务号，异常回执不覆盖已知任务。"""
+    """已受理但缺有效编号时保留受理标记，不登记、不重发、不覆盖已知任务。"""
     maximum = 2**64 - 1
     data = {"state": "CommonState_SUCCESS", "task_id": maximum}
     transport = _StubTransport(lambda *_: RpcResponse(ok=True, status_code=200, data=data))
     nav = A3UNavAdapter(rpc_client=AimDKRpcClient(transport=transport))
     assert nav.navigate_to_goal(1, 2) == (True, str(maximum))
     del data["task_id"]
-    assert nav.navigate_to_goal(1, 2) == (False, "")
-    assert nav.navigate_to_goal(1, 2, task_id=42) == (False, "")
+    assert nav.navigate_to_goal(1, 2) == (True, "")
+    assert nav.navigate_to_goal(1, 2, task_id=42) == (True, "")
     bad_ids = [None, False, True, -1, 0, "0", " ", "١٢", "+3", 4.2, [], {}, 2**64, "7" * 5000]
     for bad in bad_ids:
         data["task_id"] = bad
-        assert nav.navigate_to_pose2d(1, 0, 0, 0) == (False, "")
+        assert nav.navigate_to_pose2d(1, 0, 0, 0) == (True, "")
         assert nav.last_task_id == str(maximum)
     assert len(transport.calls) == len(bad_ids) + 3
 
 
-def test_audio_rejects_non_boolean_flags_and_untraceable_receipts():
-    """两种协议拼写和 HAL 只接受布尔真，缺失有效回执时不缓存请求号。"""
+def test_audio_rejects_non_boolean_flags_and_preserves_unconfirmed_receipts():
+    """布尔真但缺 trace 属于受理未确认，其他非布尔回执不得视为受理。"""
     data = {"trace_id": "req_srv"}
     transport = _StubTransport(lambda *_: RpcResponse(ok=True, status_code=200, data=data))
     audio = A3UAudioAdapter(rpc_client=AimDKRpcClient(transport=transport))
@@ -1444,15 +1444,15 @@ def test_audio_rejects_non_boolean_flags_and_untraceable_receipts():
         assert not audio.stop_hal_audio()
         data["is_sucess"] = flag
         data["is_success"] = True
-        assert not audio.play_media_file("test.pcm", "req")[0]
+        assert not audio.play_media_file("test.pcm", "media")[0]
         del data["is_sucess"]
     assert audio.play_tts("测试", "req") == (True, "req_srv")
     del data["trace_id"]
-    assert audio.play_media_file("test.pcm", "req") == (False, "")
+    assert audio.play_media_file("test.pcm", "media") == (False, "UNCONFIRMED")
     for invalid in [None, "", " ", 42, False, {}, []]:
         data["trace_id"] = invalid
-        assert audio.play_tts("测试", "req") == (False, "")
-        assert audio.play_media_file("test.pcm", "req") == (False, "")
+        assert audio.play_tts("测试", "req") == (False, "UNCONFIRMED")
+        assert audio.play_media_file("test.pcm", "media") == (False, "UNCONFIRMED")
 
 
 @pytest.mark.parametrize("online", [False, True])
@@ -1979,3 +1979,146 @@ def test_encode_task_id_limits_decimal_conversion():
     assert A3UNavAdapter._encode_task_id(str(2**64 - 1)) == 2**64 - 1
     for value in ("9" * 21, "9" * 5000):
         assert A3UNavAdapter._encode_task_id(value) == value
+
+
+@pytest.mark.parametrize("site", [SITE_1F_RAMP, SITE_8F_HALL], ids=["1f", "8f"])
+def test_p1_05_wrong_cancel_id_keeps_original_task_until_matching_ack(site):
+    """取消回执串号时，编排层保留原任务，只有后续同号回执才能确认停止。"""
+    reply_id = "202"
+
+    def handler(method, url, payload):
+        if url.endswith("/PlanningNaviToGoal"):
+            data = {"state": "CommonState_SUCCESS", "task_id": "101"}
+        elif url.endswith("/ActionGetState"):
+            data = {"state": NavTaskState.RUNNING.value, "task_id": 101}
+        elif url.endswith("/ActionCancel"):
+            data = {"state": "CommonState_SUCCESS", "task_id": reply_id}
+        else:
+            return RpcResponse(ok=False, status_code=404)
+        return RpcResponse(ok=True, status_code=200, data=data)
+
+    transport = _StubTransport(handler)
+    nav = A3UNavAdapter(rpc_client=AimDKRpcClient(transport=transport), monotonic_fn=_FakeClock())
+    orch, ports = build_scenario_orchestrator(site, port_overrides={"nav": nav})
+    assert orch.dispatch_patrol_waypoint(1, 2, "op", 10000) == (True, "101")
+    assert nav.get_task_state("101") == NavTaskState.RUNNING
+    orch.stop_current_execution("op", 10100)
+    assert ports["audit"].order[-1].result == "STOP_INCOMPLETE"
+    assert orch.active_nav_task_ids == ["101"]
+    assert nav.last_task_id == "101"
+    assert nav.get_task_state("101") == NavTaskState.RUNNING
+    reply_id = 101
+    orch.stop_current_execution("op", 10200)
+    assert ports["audit"].order[-1].result == "STOPPED"
+    assert not orch.active_nav_task_ids and not nav.last_task_id
+    assert nav.get_task_state("101") == NavTaskState.IDLE
+    assert [p for _, u, p in transport.calls if u.endswith("/ActionCancel")] == [
+        {"task_id": 101}, {"task_id": 101}
+    ]
+
+
+def test_p1_05_nav_control_requires_valid_matching_task_id():
+    """控制回执拒绝缺失、非法和错号，兼容同一 uint64 的整数及字符串格式。"""
+    data = {"state": "CommonState_SUCCESS"}
+    transport = _StubTransport(lambda *_: RpcResponse(ok=True, status_code=200, data=data))
+    nav = A3UNavAdapter(rpc_client=AimDKRpcClient(transport=transport))
+    assert not nav.cancel_task("1")
+    for value in (True, 0, None, "", "１", 1.0, "9" * 5000, 2**64, "2"):
+        data["task_id"] = value
+        assert not nav.cancel_task("1")
+    assert not nav.pause_task("1")
+    assert not nav.resume_task("1")
+    data["task_id"] = "0001"
+    assert nav.cancel_task("1")
+    count = len(transport.calls)
+    for invalid in ("", "0", "-1", "bad", "9" * 5000):
+        assert not nav.cancel_task(invalid)
+    assert len(transport.calls) == count
+
+
+@pytest.mark.parametrize("site", [SITE_1F_RAMP, SITE_8F_HALL], ids=["1f", "8f"])
+def test_p1_nav_missing_id_is_unconfirmed_and_rejection_is_failed(site):
+    """任务号缺失需要人工核对，明确拒绝仍记为失败，两者均不自动重发。"""
+    data = {"state": "CommonState_SUCCESS"}
+    transport = _StubTransport(lambda *_: RpcResponse(ok=True, status_code=200, data=data))
+    nav = A3UNavAdapter(rpc_client=AimDKRpcClient(transport=transport))
+    orch, ports = build_scenario_orchestrator(site, port_overrides={"nav": nav})
+    for state, expected in [
+        ("CommonState_SUCCESS", "UNCONFIRMED"), ("CommonState_FAILED", "FAILED")
+    ]:
+        data["state"] = state
+        assert orch.dispatch_patrol_waypoint(1, 2, "op", 10000) == (False, "")
+        entry = ports["audit"].order[-1]
+        assert entry.result == expected and entry.human_review_required
+        assert orch.scene == SceneMode.IDLE
+        assert not orch.active_nav_task_ids and not nav.last_task_id
+    assert len(transport.calls) == 2
+
+
+@pytest.mark.parametrize("site", [SITE_1F_RAMP, SITE_8F_HALL], ids=["1f", "8f"])
+def test_p1_06_queue_ack_without_trace_needs_manual_resolution(site):
+    """真实音频适配器接模拟回执，叫号只发一次，审计与票据都应记作未确认。"""
+    from hall_service.queue_service import DualSourceQueueService
+
+    queue = DualSourceQueueService(allowed_windows={"1"}, clock=lambda: 30000)
+    queue.submit_manual_call(ticket_no="U101", window_id="1", operator_id="op", timestamp_ms=30000)
+    response = RpcResponse(ok=True, status_code=200, data={"is_sucess": True})
+    transport = _StubTransport(lambda *_: response)
+    audio = A3UAudioAdapter(rpc_client=AimDKRpcClient(transport=transport))
+    orch, ports = build_scenario_orchestrator(site, port_overrides={"audio": audio, "queue": queue})
+    with queue.track_attempt(require_receipt=True) as attempt:
+        record = orch.handle_queue_call(now_ms=30000)
+        assert record is not None and record.ticket_no == "U101"
+        assert attempt.settled_retry_reason == "UNCONFIRMED"
+    assert ports["audit"].order[-1].result == "UNCONFIRMED"
+    assert queue.pending_retries()[0][1] == "UNCONFIRMED"
+    assert queue.resolve_retry("U101", lambda _: None) is not None
+    assert len(transport.calls) == 1 and transport.calls[0][1].endswith("/PlayTTS")
+
+
+@pytest.mark.parametrize("online", [True, False])
+def test_p1_06_missing_trace_never_replays_or_replaces_previous_speech(online):
+    """在线与离线均不重发未确认播报，旧会话仍可追踪，明确拒绝才允许降级。"""
+    from orchestrator.sync_executor import SyncActionAudioExecutor
+
+    data = {"is_success": True, "trace_id": "previous"}
+    transport = _StubTransport(lambda *_: RpcResponse(ok=True, status_code=200, data=data))
+    audio = A3UAudioAdapter(rpc_client=AimDKRpcClient(transport=transport))
+    executor = SyncActionAudioExecutor(
+        SimMotionAdapter(), audio, PollingGuardConfig(), prefer_offline_audio=False
+    )
+    assert executor.speak_only("上一条", "old.pcm")[0]
+    data["trace_id"] = " "
+    assert executor.speak_only("新播报", "new.pcm", online) == (False, "", "unconfirmed")
+    assert executor.active_trace_id == "previous"
+    assert len(transport.calls) == 2
+    assert transport.calls[-1][1].endswith("/PlayTTS" if online else "/PlayMediaFile")
+    data["is_success"] = False
+    assert executor.speak_only("明确拒绝", "fallback.pcm", True)[2] == "offline_media"
+    assert [url.rsplit("/", 1)[1] for _, url, _ in transport.calls[2:]] == [
+        "PlayTTS", "PlayMediaFile"
+    ]
+
+
+@pytest.mark.parametrize("site", [SITE_1F_RAMP, SITE_8F_HALL], ids=["1f", "8f"])
+@pytest.mark.parametrize("online", [False, True])
+def test_p1_06_publicity_missing_trace_never_replays_or_reports_full_success(site, online):
+    """动作联动时缺号不得假报同步成功或清空旧会话，回退不能产生第二次播放。"""
+    data = {"is_sucess": True, "trace_id": "previous"}
+    transport = _StubTransport(lambda *_: RpcResponse(ok=True, status_code=200, data=data))
+    audio = A3UAudioAdapter(rpc_client=AimDKRpcClient(transport=transport))
+    orch, ports = build_scenario_orchestrator(site, port_overrides={"audio": audio})
+    assert orch.executor.speak_only("旧会话", "old.pcm")[0]
+    if online:
+        orch.config.network_mode = "online_lan"
+        orch.executor._prefer_offline = False
+    del data["trace_id"]
+    result = orch.handle_traffic_publicity_step(10000)
+    assert not result.executed
+    assert result.receipt.motion_accepted and not result.receipt.audio_accepted
+    assert ports["audit"].order[-1].result == "PARTIAL"
+    assert orch.executor.active_trace_id == "previous"
+    assert len(transport.calls) == 2
+    assert transport.calls[-1][1].endswith("/PlayTTS" if online else "/PlayMediaFile")
+    data["trace_id"] = "next"
+    assert audio.play_media_file("new.pcm", "new") == (True, "next")
