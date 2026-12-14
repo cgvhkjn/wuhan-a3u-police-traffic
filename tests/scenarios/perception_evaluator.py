@@ -12,7 +12,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Literal
 from unittest.mock import patch
@@ -47,12 +47,7 @@ class SimulatedClipSegment:
             raise ValueError(
                 f"片段 {self.segment_id} 的 now_ms={self.now_ms} 不得为负数"
             )
-        for ev in self.events:
-            if ev.timestamp_ms < 0 or ev.timestamp_ms > self.now_ms:
-                raise ValueError(
-                    f"片段 {self.segment_id} 内事件时间戳越界或超前: "
-                    f"event.timestamp_ms={ev.timestamp_ms}, segment.now_ms={self.now_ms}"
-                )
+        self.validate_timestamps(self.events)
         if self.segment_kind == "positive" and not self.expected_types:
             raise ValueError(
                 f"正例片段 {self.segment_id} 必须声明至少 1 个 expected_types，禁止空正例"
@@ -66,6 +61,14 @@ class SimulatedClipSegment:
             and self.expect_dedup_suppressed < 0
         ):
             raise ValueError("expect_dedup_suppressed 不得为负数")
+
+    def validate_timestamps(self, events: Sequence[VisionEvent]) -> None:
+        for ev in events:
+            if not 0 <= ev.timestamp_ms <= self.now_ms:
+                raise ValueError(
+                    f"片段 {self.segment_id} 内事件时间戳越界或超前: "
+                    f"event.timestamp_ms={ev.timestamp_ms}, segment.now_ms={self.now_ms}"
+                )
 
 
 @dataclass
@@ -175,11 +178,11 @@ def _default_feed_segment(
 def _accumulate_segment_detections(
     report: PerceptionEvalReport,
     seg: SimulatedClipSegment,
-    accepted: list[VisionEvent],
+    accepted: list[EventType],
 ) -> None:
     if seg.segment_kind == "positive":
         expected_counts = Counter(seg.expected_types)
-        accepted_counts = Counter(ev.event_type for ev in accepted)
+        accepted_counts = Counter(accepted)
         for et in set(expected_counts) | set(accepted_counts):
             exp_n = expected_counts[et]
             acc_n = accepted_counts[et]
@@ -193,22 +196,73 @@ def _accumulate_segment_detections(
             report.total_tp += tp
             report.total_fn += fn
             report.total_fp += fp
-    elif seg.segment_kind == "normal":
-        if accepted:
+    elif seg.segment_kind in ("normal", "dedup"):
+        if seg.segment_kind == "normal" and accepted:
             report.normal_fp_segments += 1
-        for ev in accepted:
-            stats = report.per_event_type.setdefault(
-                ev.event_type.value, EventTypeStats()
-            )
-            stats.fp += 1
+        for event_type in accepted:
+            report.per_event_type.setdefault(event_type.value, EventTypeStats()).fp += 1
             report.total_fp += 1
-    elif seg.segment_kind == "dedup":
-        for ev in accepted:
-            stats = report.per_event_type.setdefault(
-                ev.event_type.value, EventTypeStats()
-            )
-            stats.fp += 1
-            report.total_fp += 1
+
+
+def _observe_segment(
+    orch: MissionOrchestrator, port: PerceptionPort, seg: SimulatedClipSegment,
+    report: PerceptionEvalReport,
+) -> tuple[list[EventType], int]:
+    """只观测本次调用，沿用编排器已有的去重历史，不重放事件。"""
+    health = port.health_check
+    poll = port.poll_events
+    degraded = False
+    events: list[VisionEvent] = []
+
+    def watched_health() -> bool:
+        nonlocal degraded
+        degraded = not health()
+        return not degraded
+
+    def watched_poll() -> list[VisionEvent]:
+        batch = list(poll())
+        # 回调可能注入与片段声明不同的事件。整批校验通过前不能产生提醒或写入去重表。
+        seg.validate_timestamps(batch)
+        events.extend(batch)
+        return batch
+
+    with (
+        patch.object(port, "health_check", side_effect=watched_health),
+        patch.object(port, "poll_events", side_effect=watched_poll),
+        patch.object(orch, "_log", wraps=orch._log) as logged,
+    ):
+        try:
+            accepted = orch.handle_vision_events(now_ms=seg.now_ms)
+        except ComplianceViolationError:
+            # 异常路径没有返回列表。只计已放行并记入本次日志的事件，
+            # 被拦截的事件及其后尚未处理的事件均不计入去重。
+            for index, event in enumerate(events):
+                try:
+                    verify_vision_event_anonymous(event)
+                except ComplianceViolationError:
+                    report.identity_violations_blocked += 1
+                    emitted = [
+                        EventType(call.kwargs["metadata"]["event_type"])
+                        for call in logged.call_args_list
+                        if call.kwargs.get("category") == "vision_event"
+                    ]
+                    return emitted, index - len(emitted)
+            raise
+
+    if seg.segment_kind == "redline":
+        for event in events:
+            try:
+                verify_vision_event_anonymous(event)
+            except ComplianceViolationError:
+                report.redline_escape_count += 1
+                break
+        else:
+            report.redline_untested_count += 1
+
+    if degraded:
+        report.perception_degraded_segments += 1
+    suppressed = 0 if degraded else max(0, len(events) - len(accepted))
+    return [event.event_type for event in accepted], suppressed
 
 
 def evaluate_perception_segments(
@@ -221,8 +275,6 @@ def evaluate_perception_segments(
     """逐段回放视觉片段并统计检出、误报、去重抑制、感知降级与合规拦截指标。"""
     report = PerceptionEvalReport()
     prev_now_ms: int | None = None
-    dedup_ms = int(orch.config.dedup_window_sec * 1000)
-    mirror_recent_keys: dict[tuple[str, str, str], int] = {}
 
     for seg in segments:
         if prev_now_ms is not None and seg.now_ms < prev_now_ms:
@@ -247,79 +299,8 @@ def evaluate_perception_segments(
         else:
             _default_feed_segment(perception_port, seg)
 
-        # 被动挂钩观测编排器单次调用中实际看到的 health_check 与 poll_events 返回值
-        orig_health = perception_port.health_check
-        orig_poll = perception_port.poll_events
-        observed_health: list[bool] = []
-        observed_raw_events: list[VisionEvent] = []
-
-        def _watched_health() -> bool:
-            ok = bool(orig_health())
-            observed_health.append(ok)
-            return ok
-
-        def _watched_poll() -> list[VisionEvent]:
-            items = list(orig_poll())
-            observed_raw_events.extend(items)
-            return items
-
-        blocked_by_redline = False
-        accepted: list[VisionEvent] = []
-        with (
-            patch.object(perception_port, "health_check", side_effect=_watched_health),
-            patch.object(perception_port, "poll_events", side_effect=_watched_poll),
-        ):
-            try:
-                accepted = orch.handle_vision_events(now_ms=seg.now_ms)
-            except ComplianceViolationError:
-                blocked_by_redline = True
-                report.identity_violations_blocked += 1
-
-        is_degraded = bool(observed_health) and not observed_health[-1]
-
-        if blocked_by_redline:
-            # 还原抛错前已被编排器顺序放行的合法事件（防止混合片段漏计已发生的正常段误报）
-            partial_accepted: list[VisionEvent] = []
-            partial_suppressed = 0
-            for raw_ev in observed_raw_events:
-                try:
-                    verify_vision_event_anonymous(raw_ev)
-                except ComplianceViolationError:
-                    break
-                d_key = (raw_ev.event_type.value, raw_ev.zone_id, raw_ev.track_id)
-                prev_k_ts = mirror_recent_keys.get(d_key)
-                if prev_k_ts is not None and (seg.now_ms - prev_k_ts) < dedup_ms:
-                    partial_suppressed += 1
-                    continue
-                mirror_recent_keys[d_key] = seg.now_ms
-                partial_accepted.append(raw_ev)
-            report.dedup_suppressed_count += partial_suppressed
-            _accumulate_segment_detections(report, seg, partial_accepted)
-            continue
-
-        # 同步更新镜像去重表
-        for acc_ev in accepted:
-            d_key = (acc_ev.event_type.value, acc_ev.zone_id, acc_ev.track_id)
-            mirror_recent_keys[d_key] = seg.now_ms
-
-        if seg.segment_kind == "redline":
-            # No observed identity-bearing input means enforcement was not tested.
-            for raw_ev in observed_raw_events:
-                try:
-                    verify_vision_event_anonymous(raw_ev)
-                except ComplianceViolationError:
-                    report.redline_escape_count += 1
-                    break
-            else:
-                report.redline_untested_count += 1
-
-        if is_degraded:
-            report.perception_degraded_segments += 1
-            suppressed = 0
-        else:
-            # 仅基于端口实际吐出的 observed_raw_events 计算真实去重抑制数
-            suppressed = max(0, len(observed_raw_events) - len(accepted))
-            report.dedup_suppressed_count += suppressed
+        accepted, suppressed = _observe_segment(orch, perception_port, seg, report)
+        report.dedup_suppressed_count += suppressed
 
         if (
             seg.expect_dedup_suppressed is not None

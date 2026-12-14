@@ -472,3 +472,47 @@ def test_offline_traffic_timing_advisor_three_operating_regimes():
         assert rec.simulation_only is True
         assert rec.rationale.strip() != ""
         assert ports["audit"].order[-1].result == "SIMULATION_ONLY"
+
+
+@pytest.mark.parametrize("stamp", [-1, 20_001])
+def test_external_event_batch_rejected_before_any_side_effects(stamp):
+    orch, ports = build_scenario_orchestrator()
+    event = VisionEvent(
+        event_type=EventType.NO_HELMET, zone_id="z1", track_id="anon_1",
+        confidence=0.9, timestamp_ms=20_000,
+    )
+
+    def feed(_):
+        ports["perception"].events = [event, event.model_copy(update={"timestamp_ms": stamp})]
+
+    seg = SimulatedClipSegment("callback", "positive", 20_000, (), (event.event_type,))
+    with pytest.raises(ValueError, match="callback.*时间戳"):
+        evaluate_perception_segments(orch, ports["perception"], [seg], feed_segment_fn=feed)
+    assert not any(e.category == "vision_event" for e in ports["audit"].order)
+    ports["perception"].events = [event]
+    assert orch.handle_vision_events(now_ms=20_000) == [event]
+
+
+@pytest.mark.parametrize("prewarm", [False, True])
+def test_mixed_segment_counts_only_actual_alerts_before_identity_block(prewarm):
+    orch, ports = build_scenario_orchestrator()
+    sensor = ports["perception"]
+    event = VisionEvent(
+        event_type=EventType.NO_HELMET, zone_id="z1", track_id="anon_1",
+        confidence=0.9, timestamp_ms=19_000,
+    )
+    if prewarm:
+        sensor.events = [event]
+        assert orch.handle_vision_events(now_ms=19_000) == [event]
+    blocked = event.model_copy(update={"track_id": "鄂A12345"})
+    unseen = event.model_copy(update={"track_id": "anon_2"})
+    seg = SimulatedClipSegment(
+        "mixed", "normal", 20_000, (event, event, blocked, unseen),
+        expect_dedup_suppressed=2 if prewarm else 1,
+    )
+    report = evaluate_perception_segments(orch, sensor, [seg])
+    assert report.identity_violations_blocked == 1
+    assert report.total_fp == report.normal_fp_segments == (0 if prewarm else 1)
+    assert report.dedup_suppressed_count == (2 if prewarm else 1)
+    assert not report.dedup_expectation_mismatches
+    assert len([e for e in ports["audit"].order if e.category == "vision_event"]) == 1

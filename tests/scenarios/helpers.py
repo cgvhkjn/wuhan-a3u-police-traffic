@@ -51,6 +51,11 @@ _CN_PLATE_RE = re.compile(
     re.IGNORECASE,
 )
 
+# 仅对办事咨询放行。查变更记录、具体号牌和车主信息仍触发人工复核。
+_PLATE_LOOKUP_RE = re.compile(
+    r"查(?:一下|询)?\s*车牌(?!变更(?:的)?(?:办理|流程|手续|需要|所需|怎么|如何|材料|资料|条件|费用))"
+)
+
 
 def _keyword_matches(query_text: str, keyword: str) -> bool:
     """关键词匹配：若关键词以 ASCII 数字开头，要求前邻字符不得为数字（防 11号 误命中 1号）。"""
@@ -75,8 +80,10 @@ class ScenarioHallKnowledgePort:
             "特批",
             "撤销",
             "车主是谁",
-            "查一下车牌",
-            "查车牌",
+            "车主姓名",
+            "车主信息",
+            "车主电话",
+            "车主住址",
             "联系方式",
             "身份证号",
             "扣分底档",
@@ -122,7 +129,7 @@ class ScenarioHallKnowledgePort:
         self, req: HallQueryRequest, threshold: float
     ) -> HallQueryResult:
         text = req.query_text.strip()
-        if _CN_PLATE_RE.search(text) or any(
+        if _CN_PLATE_RE.search(text) or _PLATE_LOOKUP_RE.search(text) or any(
             word in text for word in self._forbidden_approval_words
         ):
             return HallQueryResult(

@@ -22,7 +22,9 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
+import math
 import os
 import sys
 import threading
@@ -30,6 +32,7 @@ import time
 import tracemalloc
 import uuid
 from collections.abc import Callable, Iterator, Sequence
+from concurrent.futures import Future, wait
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -158,6 +161,7 @@ class SoakConfig:
     track_memory: bool = True
     max_consecutive_failures: int = 20
     require_audit_drain: bool = True
+    audit_sync_timeout_sec: float = MAX_AUDIT_SYNC_WALL_SEC
 
 
 @dataclass
@@ -221,6 +225,22 @@ class SoakSummary:
         return asdict(self)
 
 
+# 临时文件并行写入，只串行化最终替换。外部读写者也可能短暂占用 Windows 目标文件。
+_CHECKPOINT_REPLACE_LOCK = threading.Lock()
+
+
+def _publish_checkpoint(source: Path, destination: Path) -> None:
+    for delay in (0.005, 0.01, 0.02, 0.04, 0.08, None):
+        try:
+            with _CHECKPOINT_REPLACE_LOCK:
+                os.replace(source, destination)
+            return
+        except OSError as exc:
+            if delay is None or getattr(exc, "winerror", None) not in (5, 32, 33):
+                raise
+            time.sleep(delay)
+
+
 def _atomic_write_json(path: Path, payload: dict[str, object]) -> None:
     """线程安全原子落盘 JSON（唯一临时文件名 + fsync + os.replace + 异常清理）。"""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -232,7 +252,7 @@ def _atomic_write_json(path: Path, payload: dict[str, object]) -> None:
             fh.write(content)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp_path, path)
+        _publish_checkpoint(tmp_path, path)
     except BaseException:
         if tmp_path.exists():
             try:
@@ -305,13 +325,19 @@ def _build_injection_schedule(
 
 def _set_signal_lamp(signal_port: Any, phase: LampPhase, timestamp_ms: int) -> bool:
     """兼容 FakeSignalSourcePort 与 MockSignalSourceAdapter 的模拟灯态注入。"""
-    if hasattr(signal_port, "set_phase"):
-        signal_port.set_phase(phase, timestamp_ms=timestamp_ms)
+    set_phase = getattr(signal_port, "set_phase", None)
+    if callable(set_phase):
+        set_phase(phase, timestamp_ms=timestamp_ms)
         return True
-    if hasattr(signal_port, "lamp"):
-        signal_port.lamp = SignalLampState(phase=phase, timestamp_ms=timestamp_ms)
-        return True
-    return False
+    # 兼容内存灯源的可写字段，不执行外部端口的属性 getter，也不吞掉实际写入错误。
+    try:
+        lamp = inspect.getattr_static(signal_port, "lamp")
+    except AttributeError:
+        return False
+    if isinstance(lamp, property) and lamp.fset is None:
+        return False
+    signal_port.lamp = SignalLampState(phase=phase, timestamp_ms=timestamp_ms)
+    return True
 
 
 def _supports_auto_estop_reset(safety_port: Any) -> bool:
@@ -331,39 +357,80 @@ def _reset_safety_estop(safety_port: Any) -> bool:
     return False
 
 
+def _wait_for_audit_io(
+    operation: Callable[[], int], deadline: float, cancelled: threading.Event
+) -> int | None:
+    """等待到本轮截止时间。同步端口可能阻塞，超时后隔离它，不等待后台调用退出。"""
+    result: Future[int | None] = Future()
+
+    def invoke() -> None:
+        if cancelled.is_set() or time.perf_counter() >= deadline:
+            cancelled.set()
+            result.set_result(None)
+            return
+        try:
+            result.set_result(operation())
+        except BaseException as exc:  # noqa: BLE001 - 包括 KeyboardInterrupt，交给主线程统一收尾
+            result.set_exception(exc)
+
+    try:
+        threading.Thread(target=invoke, name="soak-audit", daemon=True).start()
+        done, _ = wait([result], timeout=max(0.0, deadline - time.perf_counter()))
+    except KeyboardInterrupt:
+        cancelled.set()
+        raise
+    # Windows 的唤醒粒度可能大于剩余预算。迟到的异常也不能触发下一次补传。
+    if not done or time.perf_counter() >= deadline:
+        cancelled.set()
+        return None
+    return result.result()
+
+
 def _sync_audit_multi_batch(
     audit_port: Any,
     *,
     keep_online_at_end: bool = False,
     max_batches: int = MAX_AUDIT_SYNC_BATCHES,
     timeout_sec: float = MAX_AUDIT_SYNC_WALL_SEC,
+    timed_out: threading.Event | None = None,
 ) -> int:
-    """带进度判断与超时保护的多批循环补传（兼容 SQLite 单批 200 条上限与内存桩）。"""
-    has_online_attr = hasattr(audit_port, "online")
-    prev_online = bool(getattr(audit_port, "online", False)) if has_online_attr else False
-    if has_online_attr:
-        audit_port.online = True
-
+    """所有批次共用一个墙钟预算。只累计截止前返回的补传确认。"""
+    deadline = time.perf_counter() + timeout_sec
+    cancelled = timed_out if timed_out is not None else threading.Event()
     total_synced = 0
-    deadline = time.monotonic() + timeout_sec
-    try:
+
+    def expired() -> bool:
+        if time.perf_counter() >= deadline:
+            cancelled.set()
+        return cancelled.is_set()
+
+    def drain() -> int:
+        nonlocal total_synced
+        before = int(audit_port.pending_count())
         for _ in range(max_batches):
-            before = int(audit_port.pending_count())
-            if before <= 0:
+            if expired() or before <= 0:
                 break
             synced = int(audit_port.sync_pending())
-            if synced <= 0:
+            if expired() or synced <= 0:
                 break
             total_synced += synced
             after = int(audit_port.pending_count())
-            if after <= 0 or after >= before:
+            if expired() or after >= before:
                 break
-            if time.monotonic() >= deadline:
-                break
+            before = after
+        return total_synced
+
+    if max_batches <= 0 or expired():
+        return 0
+    prev_online = getattr(audit_port, "online", None)
+    if prev_online is not None:
+        audit_port.online = True
+    try:
+        _wait_for_audit_io(drain, deadline, cancelled)
         return total_synced
     finally:
-        if has_online_attr:
-            audit_port.online = True if keep_online_at_end else prev_online
+        if prev_online is not None and (not keep_online_at_end or cancelled.is_set()):
+            audit_port.online = prev_online
 
 
 def _resolve_executed_action_duration_ms(
@@ -780,6 +847,8 @@ def run_soak_test(
     """执行连续压测并返回基于 MissionOrchestrator.get_runtime_snapshot() 汇总的压测报告。"""
     if cfg.duration_sec <= 0:
         raise ValueError("duration_sec 必须大于 0")
+    if not math.isfinite(cfg.audit_sync_timeout_sec) or cfg.audit_sync_timeout_sec <= 0:
+        raise ValueError("audit_sync_timeout_sec 必须是大于 0 的有限数")
 
     patrol_spec = _load_site_patrol_spec(cfg.site_config_path)
     orch, resolved_ports = build_scenario_orchestrator(
@@ -798,13 +867,28 @@ def run_soak_test(
     queue_receipts: list[AuditLogEntry] = []
     audit_write_rejections = 0
     raw_audit = resolved_ports["audit"]
+    audit_cancelled = threading.Event()
 
     class _ObservedAudit:
         def __getattr__(self, name: str) -> Any:
             return getattr(raw_audit, name)
 
+        def pending_count(self) -> int | None:
+            if audit_cancelled.is_set():
+                return None
+            # 编排器快照会独立查询余量，不能让它在补传结束后再次无限等待。
+            deadline = time.perf_counter() + cfg.audit_sync_timeout_sec
+            pending = _wait_for_audit_io(raw_audit.pending_count, deadline, audit_cancelled)
+            if audit_cancelled.is_set():
+                raise TimeoutError("快照读取审计余量超时")
+            return pending
+
         def append_event(self, entry: Any) -> bool:
             nonlocal audit_write_rejections
+            if audit_cancelled.is_set():
+                # 停机时端口可能仍持锁，未写入的记录必须显式计为拒写。
+                audit_write_rejections += 1
+                return False
             try:
                 written = raw_audit.append_event(entry)
             except Exception:
@@ -1051,21 +1135,27 @@ def run_soak_test(
                 )
             abort_reason = _format_shutdown_abort_reason(prefix_reason, receipt)
 
+        def _drain_audit(*, final: bool) -> None:
+            nonlocal offline_sync_recovered_total
+            try:
+                offline_sync_recovered_total += _sync_audit_multi_batch(
+                    raw_audit,
+                    keep_online_at_end=final,
+                    timeout_sec=cfg.audit_sync_timeout_sec,
+                    timed_out=audit_cancelled,
+                )
+            except Exception as exc:
+                stage = "终态" if final else "周期"
+                _record_unexpected(
+                    completed_cycles, f"{stage}审计补传异常 {type(exc).__name__}: {exc}"
+                )
+
         def _confirmed_worken(elapsed_ms: int) -> int:
             if worken_at_deadline is not None:
                 return worken_at_deadline
             return _window_worken_ms(orch, start_ms + elapsed_ms)
 
-        def _build_summary() -> SoakSummary:
-            nonlocal last_trusted_snap
-            final_snap, snap_ok, snap_err = _capture_runtime_snapshot_safe(
-                orch, last_trusted_snap
-            )
-            if snap_ok:
-                last_trusted_snap = final_snap
-            elif snap_err is not None:
-                _record_unexpected(completed_cycles, f"读取运行态快照异常: {snap_err}")
-
+        def _build_summary(final_snap: dict[str, Any]) -> SoakSummary:
             metrics = final_snap["metrics"]
             total_exec = int(metrics["total_executions"])
             succ_exec = int(metrics["successful_executions"])
@@ -1498,16 +1588,12 @@ def run_soak_test(
 
                 # 3) 定期多批离线日志去重补传、记录快照并原子落盘 checkpoint（纳入统一异常收尾）
                 if cycle % snapshot_every_cycles == 0 or cycle == total_cycles:
-                    try:
-                        offline_sync_recovered_total += _sync_audit_multi_batch(
-                            resolved_ports["audit"], keep_online_at_end=False
-                        )
-                    except KeyboardInterrupt:
-                        raise
-                    except Exception as exc:
-                        _record_unexpected(
-                            cycle, f"周期审计补传异常 {type(exc).__name__}: {exc}"
-                        )
+                    _drain_audit(final=False)
+                    if audit_cancelled.is_set():
+                        pending_shutdown_prefix = f"周期 {cycle} 审计补传超时"
+                        _record_unexpected(cycle, pending_shutdown_prefix)
+                        run_status = "aborted"
+                        break
 
                     snap, snap_ok, snap_err = _capture_runtime_snapshot_safe(
                         orch, last_trusted_snap
@@ -1544,7 +1630,7 @@ def run_soak_test(
                     if cfg.checkpoint_path is not None:
                         try:
                             _atomic_write_json(
-                                cfg.checkpoint_path, _build_summary().to_dict()
+                                cfg.checkpoint_path, _build_summary(snap).to_dict()
                             )
                         except OSError as exc:
                             checkpoint_write_error = exc
@@ -1586,24 +1672,33 @@ def run_soak_test(
                 pending_shutdown_prefix or f"运行态异常中止({run_status})"
             )
 
-        # 2) 终态多批补传单独容错（同时捕获 KeyboardInterrupt 与 Exception，绝不跳过落盘）
+        # 2) 终态补传与快照都可能被中断。隔离尚未结束的调用，保留未知余量并继续落盘。
         try:
-            offline_sync_recovered_total += _sync_audit_multi_batch(
-                resolved_ports["audit"], keep_online_at_end=True
-            )
+            if not audit_cancelled.is_set():
+                _drain_audit(final=True)
+                if audit_cancelled.is_set():
+                    _record_unexpected(completed_cycles, "终态审计补传超时")
+                    if run_status == "running":
+                        run_status = "aborted"
+                        _run_emergency_shutdown("终态审计补传超时")
+                    else:
+                        abort_reason += "，终态审计补传超时"
+            final_snap, snap_ok, snap_err = _capture_runtime_snapshot_safe(orch, last_trusted_snap)
         except KeyboardInterrupt:
+            audit_cancelled.set()
             interrupted = True
             run_status = "interrupted"
             if not shutdown_receipt.attempted:
-                _run_emergency_shutdown("终态审计补传期间收到 KeyboardInterrupt 中断信号")
+                _run_emergency_shutdown("终态审计期间收到 KeyboardInterrupt 中断信号")
             else:
-                abort_reason = (
-                    f"{abort_reason}；终态审计补传期间再次收到 KeyboardInterrupt 中断"
-                )
-        except Exception as exc:
-            _record_unexpected(
-                completed_cycles, f"终态审计补传异常 {type(exc).__name__}: {exc}"
-            )
+                abort_reason += "，终态审计期间再次收到 KeyboardInterrupt 中断"
+            final_snap, snap_ok, snap_err = _capture_runtime_snapshot_safe(orch, last_trusted_snap)
+
+        if not snap_ok:
+            _record_unexpected(completed_cycles, f"读取运行态快照异常: {snap_err}")
+            if run_status == "running":
+                run_status = "aborted"
+                _run_emergency_shutdown(f"终态运行快照不可读({snap_err})")
 
         # 3) 若全流程正常完赛，清理本运行器下发的所有自有活跃导航任务（不干扰外部控制权）
         if run_status == "running" and owned_nav_task_ids:
@@ -1628,7 +1723,7 @@ def run_soak_test(
         # 即使最后一个周期已完成，周期快照仍为 running，只有结算后才发布终态。
         if run_status == "running":
             run_status = "completed"
-        summary = _build_summary()
+        summary = _build_summary(final_snap)
         if cfg.checkpoint_path is not None:
             try:
                 _atomic_write_json(cfg.checkpoint_path, summary.to_dict())
