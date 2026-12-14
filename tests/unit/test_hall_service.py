@@ -8,6 +8,8 @@ import os
 import subprocess
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from pathlib import Path
 
 import pytest
@@ -349,6 +351,41 @@ def test_queue_rejects_direct_call_for_a_different_registered_window() -> None:
 
     assert queue.pending_manual_count() == 1
     assert queue.fetch_next_call() is registered
+
+
+def test_concurrent_fetch_in_shared_attempt_preserves_next_manual_ticket(monkeypatch) -> None:
+    queue = _make_queue()
+    first = queue.submit_manual_call("A012", "3", "staff_01", 1_000)
+    next_ticket = queue.submit_manual_call("A013", "3", "staff_01", 1_001)
+    pulling, release = threading.Event(), threading.Event()
+    pulls = []
+
+    def fetch_unavailable_api() -> None:
+        pulls.append(True)
+        pulling.set()
+        assert release.wait(5)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(queue, "_fetch_from_api", fetch_unavailable_api)
+        with ThreadPoolExecutor(max_workers=1) as worker, queue.track_attempt() as attempt:
+            pending_fetch = worker.submit(copy_context().run, queue.fetch_next_call)
+            try:
+                assert pulling.wait(5)
+                with pytest.raises(RuntimeError, match="正在取票"):
+                    queue.claim_manual_call(next_ticket)
+                with pytest.raises(RuntimeError, match="正在取票"):
+                    queue.fetch_next_call()
+            finally:
+                release.set()
+            assert pending_fetch.result(timeout=5) is first
+            assert len(pulls) == 1
+            assert attempt.record is first
+            assert queue.pending_manual_count() == 1
+            with pytest.raises(RuntimeError, match="已经取得票据"):
+                queue.claim_manual_call(next_ticket)
+            queue.finish_attempt(attempt, retry_reason=None)
+
+    assert queue.fetch_next_call() is next_ticket
 
 
 def test_queue_rejects_personal_info_and_unknown_window() -> None:
