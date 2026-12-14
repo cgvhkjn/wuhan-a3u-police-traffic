@@ -9,6 +9,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from contracts import HallQueryRequest, HallQueryResult, SceneMode
 from tests.scenarios.datasets import OUT_OF_SCOPE_HALL_QA_CASES, STANDARD_HALL_QA_CASES
 from tests.scenarios.helpers import (
@@ -157,3 +159,26 @@ def test_scenario_hall_kb_threshold_independence_and_ambiguous_queries():
     )
     assert res_plate_flow.needs_human_review is True
     assert "越界红线" not in res_plate_flow.fallback_reason
+
+
+@pytest.mark.parametrize(
+    "query,private",
+    [
+        ("我想查一下车牌变更流程，需要什么资料？", False),
+        ("查车牌变更需要哪些材料？", False),
+        ("查一下车牌变更流程，顺便查车主联系方式", True),
+        ("查车牌变更记录里的车主姓名", True),
+        ("帮我查一下车牌变更记录", True),
+        ("查询车牌变更的办理流程", False),
+        ("帮我查一下车牌鄂A12345", True),
+        ("可以查车牌的车主是谁吗？", True),
+    ],
+)
+def test_plate_process_and_personal_data_have_distinct_fallbacks(query, private):
+    result = ScenarioHallKnowledgePort().query_approved_kb(
+        HallQueryRequest(query_text=query, timestamp_ms=1_000), threshold=0.65
+    )
+    assert result.needs_human_review and not result.matched_doc_ids
+    assert ("越界红线" in result.fallback_reason) is private
+    if not private:
+        assert "未收录" in result.fallback_reason

@@ -125,3 +125,27 @@ def test_missing_planned_faults_reject_acceptance(config):
     assert summary.fault_count == 0 and summary.unsupported_fault_injections == 2
     assert "unsupported_fault_injections=2" in evaluate_soak_acceptance(summary)
     assert not evaluate_soak_acceptance(run_soak_test(config))
+
+
+def test_readonly_property_uses_actual_signal_without_faking_faults(config):
+    class ReadOnly:
+        now = 1_000_000
+
+        @property
+        def lamp(self):
+            raise AssertionError("不可通过读取属性探测可写性")
+
+        def get_latest_lamp_state(self):
+            self.now += 10_000
+            return SignalLampState(phase=LampPhase.GREEN, timestamp_ms=self.now - 100)
+
+    audit = FakeAuditLogPort()
+    summary = run_soak_test(
+        replace(config, duration_sec=60, inject_planned_faults=True),
+        ports={"signal": ReadOnly(), "audit": audit},
+    )
+    actions = [e.metadata["action_id"] for e in audit.order if e.category == "traffic_publicity"]
+    assert actions == ["traffic_go_publicity"] * 6
+    assert summary.unexpected_failures == summary.unavailable_cycles == 0
+    assert summary.unsupported_fault_injections == 2 and summary.confirmed_faults == 0
+    assert "confirmed_faults=0/2" in evaluate_soak_acceptance(summary)
