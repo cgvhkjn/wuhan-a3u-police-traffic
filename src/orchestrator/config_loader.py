@@ -126,10 +126,14 @@ def load_offline_timing_plans(path: str | Path) -> list[TimingPlanOption]:
     if not isinstance(plans_raw, list) or len(plans_raw) == 0:
         raise ValueError("离线红绿灯方案配置字段 plans 必须为非空列表")
 
+    default_intersection_id = str(root.get("intersection_id", "") or "").strip()
     plans: list[TimingPlanOption] = []
     seen_ids: set[str] = set()
     for idx, item in enumerate(plans_raw):
-        opt = TimingPlanOption(**_require_mapping(item, f"plans[{idx}]"))
+        item_map = dict(_require_mapping(item, f"plans[{idx}]"))
+        if not str(item_map.get("intersection_id", "") or "").strip() and default_intersection_id:
+            item_map["intersection_id"] = default_intersection_id
+        opt = TimingPlanOption(**item_map)
         if opt.plan_id in seen_ids:
             raise ValueError(f"离线红绿灯方案 plans 中存在重复 plan_id: {opt.plan_id}")
         seen_ids.add(opt.plan_id)

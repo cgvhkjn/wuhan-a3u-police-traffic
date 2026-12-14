@@ -1486,3 +1486,41 @@ def test_p2_contract_validation_and_vision_dedup_pruning():
     ]
     assert len(orch.handle_vision_events(now_ms=410_000)) == 200
     assert len(orch._recent_vision_keys) == 200
+
+
+def test_v03_timing_plan_intersection_ownership_rejects_mismatch():
+    """V03 路口归属：方案库声明 jiangan_sim_t_junction_01 时，传入 outside_qa_99 必须降级转人工；同路口对照正常推荐。"""
+    from orchestrator.config_loader import load_offline_timing_plans
+    from perception.timing import OfflineTimingAdvisor
+    from tests.fakes.in_memory_ports import FakePerceptionPort
+
+    plans = load_offline_timing_plans(REPO_ROOT / "configs" / "traffic_timing_plans_template.yaml")
+    assert all(p.intersection_id == "jiangan_sim_t_junction_01" for p in plans)
+
+    orch, ports = _make_orch()
+    orch._timing_advisor = OfflineTimingAdvisor()
+    orch._timing_plans = plans
+    orch._perception = FakePerceptionPort()
+
+    # 1. 错配路口 outside_qa_99 -> 降级 NO_VALID_DATA 转人工，不输出 PLAN_OFF_PEAK
+    rec_bad = orch.handle_traffic_timing_step(
+        intersection_id="outside_qa_99",
+        period_label="10:00-11:00",
+        now_ms=60_000,
+    )
+    assert rec_bad.recommended_plan_id == "NO_VALID_DATA"
+    assert rec_bad.simulation_only is True
+    assert rec_bad.estimated_queue_reduction_pct == 0.0
+    assert "人工复核" in rec_bad.rationale
+    assert ports["audit"].order[-1].result == "INTERSECTION_MISMATCH"
+    assert ports["audit"].order[-1].human_review_required is True
+
+    # 2. 对照：匹配路口 jiangan_sim_t_junction_01 -> 正常输出模拟推荐
+    rec_ok = orch.handle_traffic_timing_step(
+        intersection_id="jiangan_sim_t_junction_01",
+        period_label="10:00-11:00",
+        now_ms=60_500,
+    )
+    assert rec_ok.recommended_plan_id != "NO_VALID_DATA"
+    assert rec_ok.simulation_only is True
+    assert ports["audit"].order[-1].result == "SIMULATION_ONLY"

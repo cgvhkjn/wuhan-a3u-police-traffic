@@ -1359,8 +1359,51 @@ class MissionOrchestrator:
         with self._lock:
             self._assert_not_preempted_locked(epoch)
 
+        req_intersection = intersection_id.strip() if isinstance(intersection_id, str) else ""
         snapshot = perception.get_flow_snapshot(intersection_id, period_label)
-        rec = timing_advisor.recommend_plan(snapshot, plans)
+        snap_intersection = (snapshot.intersection_id or "").strip()
+        matched_plans = [
+            p
+            for p in plans
+            if (not p.intersection_id.strip()) or (p.intersection_id.strip() == req_intersection)
+        ]
+        # V03：核对请求路口、快照路口与已加载离线方案库归属；错配时绝不输出正常方案，直接降级转人工
+        if (not req_intersection) or (snap_intersection != req_intersection) or (not matched_plans):
+            rec = TimingRecommendation(
+                intersection_id=req_intersection or snap_intersection or "UNKNOWN",
+                recommended_plan_id="NO_VALID_DATA",
+                recommended_plan_name="路口与离线方案库不匹配，暂不推荐",
+                rationale=(
+                    f"请求或车流快照路口（{req_intersection or '空'}/{snap_intersection or '空'}）"
+                    "与已加载离线配时方案库归属不一致，未生成配时建议与效果估计，请人工复核；"
+                    "仅用于本地模拟验证，禁止接入真实信号控制系统。"
+                ),
+                simulation_only=True,
+                estimated_queue_reduction_pct=0.0,
+            )
+            verify_timing_recommendation(rec)
+            with self._lock:
+                self._assert_not_preempted_locked(epoch)
+                self._active_publicity_phase = None
+                self._scene = SceneMode.TRAFFIC_TIMING
+                scene_after = self._scene
+            self._log(
+                now_ms=now_ms,
+                category="traffic_timing_recommendation",
+                summary=f"路口归属不匹配，降级转人工（request={req_intersection}, snapshot={snap_intersection}）",
+                result="INTERSECTION_MISMATCH",
+                human_review_required=True,
+                metadata={
+                    "intersection_id": req_intersection,
+                    "snapshot_intersection_id": snap_intersection,
+                    "plan_id": rec.recommended_plan_id,
+                    "simulation_only": rec.simulation_only,
+                },
+                scene_override=scene_after,
+            )
+            return rec
+
+        rec = timing_advisor.recommend_plan(snapshot, matched_plans)
         verify_timing_recommendation(rec)
 
         with self._lock:

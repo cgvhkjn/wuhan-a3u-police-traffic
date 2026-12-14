@@ -268,6 +268,7 @@ class TrafficFlowSnapshot(BaseModel):
 class TimingPlanOption(BaseModel):
     plan_id: str
     name: str
+    intersection_id: str = ""
     applicable_periods: list[str] = Field(default_factory=list)
     cycle_sec: int = Field(gt=0)
     main_green_sec: int = Field(gt=0)
