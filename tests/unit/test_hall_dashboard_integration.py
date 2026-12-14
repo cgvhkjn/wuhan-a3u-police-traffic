@@ -713,7 +713,7 @@ def test_dashboard_monitor_uses_orchestrator_and_local_frame(
     )
     with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50000)) as client:
         result = client.post("/api/monitor/timing", json={
-            "intersection_id": "sim-junction", "period_label": "09:30-16:30"
+            "intersection_id": "jiangan_sim_t_junction_01", "period_label": "09:30-16:30"
         })
         assert result.status_code == 200
         plan = result.json()
@@ -744,7 +744,7 @@ def test_demo_runs_offline_and_uses_isolated_simulation(tmp_path, monkeypatch, d
         assert response.status_code == 200 and not response.json()["needs_human_review"]
         timing = client.post(
             "/api/monitor/timing",
-            json={"intersection_id": "sim", "period_label": "09:30-16:30"},
+            json={"intersection_id": "jiangan_sim_t_junction_01", "period_label": "09:30-16:30"},
         ).json()
         assert timing["recommendation"]["simulation_only"] and len(timing["phases"]) == 3
         review = client.get("/api/snapshot").json()["review_items"][0]
