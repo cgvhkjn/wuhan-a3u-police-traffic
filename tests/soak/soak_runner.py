@@ -40,6 +40,7 @@ import yaml
 
 from contracts import (
     ApprovedActionUnit,
+    AuditLogEntry,
     AuthorizedCommand,
     ControlOwner,
     EmergencyState,
@@ -87,6 +88,7 @@ class ShutdownReceipt:
     all_stopped: bool = True
     channels: dict[str, str] = field(default_factory=dict)
     errors: list[str] = field(default_factory=list)
+    pending_nav_task_ids: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -94,6 +96,7 @@ class ShutdownReceipt:
             "all_stopped": self.all_stopped,
             "channels": dict(self.channels),
             "errors": list(self.errors),
+            "pending_nav_task_ids": list(self.pending_nav_task_ids),
         }
 
 
@@ -210,6 +213,9 @@ class SoakSummary:
     audit_unique_writes: int = 0
     missing_queue_calls: int = 0
     expected_queue_calls: int = 0
+    unknown_duration_ms: int = 0
+    expected_faults: int = 0
+    confirmed_faults: int = 0
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
@@ -410,7 +416,7 @@ def _cleanup_owned_nav_tasks(
             continue
 
         try:
-            ok = bool(nav_port.cancel_task(tid))
+            ok = nav_port.cancel_task(tid) is True
         except Exception as exc:
             remaining.append(tid)
             errors.append(f"nav.cancel_task({tid}) 异常: {type(exc).__name__}: {exc}")
@@ -418,7 +424,7 @@ def _cleanup_owned_nav_tasks(
 
         if not ok:
             remaining.append(tid)
-            errors.append(f"nav.cancel_task({tid}) 返回 False")
+            errors.append(f"nav.cancel_task({tid}) 未明确确认")
 
     owned_task_ids[:] = remaining
     return remaining, errors
@@ -506,7 +512,7 @@ def _safe_emergency_shutdown(
 
     def _obs_cancel_nav(task_id: str) -> bool:
         try:
-            res = bool(orig_cancel_nav(task_id))
+            res = orig_cancel_nav(task_id) is True
             observed["nav"][task_id] = ("ok", res)
             return res
         except Exception as exc:
@@ -610,17 +616,17 @@ def _safe_emergency_shutdown(
             errors.append(f"audio.stop_hal_audio 失败({detail})")
 
     # 4) Nav 通道逐任务独立结算与保底（覆盖编排器活跃任务 + 运行器追踪的所有未结任务）
+    pending_nav: list[str] = []
     if not snap_nav_ids:
         channels["nav"] = "not_active"
     else:
-        nav_all_ok = True
         nav_any_attempted = False
         for tid in snap_nav_ids:
             if tid in observed["nav"]:
                 nav_any_attempted = True
                 kind, val = observed["nav"][tid]
                 if not (kind == "ok" and val):
-                    nav_all_ok = False
+                    pending_nav.append(tid)
                     detail = "返回 False" if kind == "ok" else str(val)
                     errors.append(f"nav.cancel_task({tid}) 失败({detail})")
                 continue
@@ -636,15 +642,15 @@ def _safe_emergency_shutdown(
 
             nav_any_attempted = True
             try:
-                ok = bool(nav_port.cancel_task(tid))
+                ok = nav_port.cancel_task(tid) is True
                 if not ok:
-                    nav_all_ok = False
-                    errors.append(f"nav.cancel_task({tid}) 返回 False")
+                    pending_nav.append(tid)
+                    errors.append(f"nav.cancel_task({tid}) 未明确确认")
             except Exception as exc:
-                nav_all_ok = False
+                pending_nav.append(tid)
                 errors.append(f"nav.cancel_task({tid}) 异常: {type(exc).__name__}: {exc}")
 
-        if not nav_all_ok:
+        if pending_nav:
             channels["nav"] = "failed"
         elif nav_any_attempted:
             channels["nav"] = "stopped"
@@ -659,6 +665,7 @@ def _safe_emergency_shutdown(
         attempted=True,
         all_stopped=all_stopped,
         channels=channels,
+        pending_nav_task_ids=pending_nav,
         errors=errors,
     )
 
@@ -693,6 +700,7 @@ def _capture_runtime_snapshot_safe(
             "sync_skew_samples": m.sync_skew_samples,
             "sync_skew_p95_ms": m.sync_skew_p95_ms,
             "worken_active_ms": m.worken_active_ms,
+            "unknown_duration_ms": m.unknown_duration_ms,
             "fault_count": m.fault_count,
             "estop_count": m.estop_count,
             "manual_takeover_count": m.manual_takeover_count,
@@ -723,6 +731,36 @@ def _capture_runtime_snapshot_safe(
         "metrics": metrics_dict,
     }
     return fallback_snap, False, err_msg
+
+
+def _window_worken_ms(orch: MissionOrchestrator, end_ms: int) -> int:
+    """已结算的动作照计，末笔仅计受理后落入窗口的部分，不改变编排器运行状态。"""
+    # S02 在双受理时先计整笔计划时长，停止或接替时再扣回。
+    # 公开快照未提供在途区间，故与编排器同锁读取，避免重复扣减已结算的动作。
+    with orch._lock:
+        total = orch.metrics.worken_active_ms
+        start = orch._active_worken_start_ms
+        planned = orch._active_worken_planned_ms
+    if start is None:
+        return total  # 未知启动时长已由 S02 单列。
+    return total - planned + min(planned, max(0, end_ms - start))
+
+
+def _matches_queue_receipt(
+    receipts: list[AuditLogEntry], record: QueueCallRecord,
+    speech: tuple[bool, str, str] | None, called_at: int,
+) -> bool:
+    if len(receipts) != 1 or not speech or not speech[0] or not speech[1]:
+        return False
+    entry = receipts[0]
+    # 当前编排器只在摘要中写票号，核对完整字段，避免 S0018 匹配 S00180。
+    return (
+        entry.result == "CALLED"
+        and entry.trace_id == speech[1]
+        and entry.timestamp_ms == called_at
+        and entry.metadata.get("window_id") == record.window_id
+        and entry.summary.startswith(f"叫号 {record.ticket_no} -> ")
+    )
 
 
 def _worken_ms_to_floored_hours(worken_ms: int) -> float:
@@ -757,6 +795,7 @@ def run_soak_test(
 
     bound_port_types = {k: type(v).__name__ for k, v in resolved_ports.items()}
     audit_ids: set[str] = set()
+    queue_receipts: list[AuditLogEntry] = []
     audit_write_rejections = 0
     raw_audit = resolved_ports["audit"]
 
@@ -772,6 +811,8 @@ def run_soak_test(
                 audit_write_rejections += 1
                 raise
             if written is True:
+                if entry.category == "queue_call" and entry.event_id not in audit_ids:
+                    queue_receipts.append(entry)
                 audit_ids.add(entry.event_id)
             elif entry.event_id not in audit_ids:
                 # A prior successful write in this run proves an idempotent duplicate;
@@ -863,6 +904,8 @@ def run_soak_test(
         overrun_cycles = 0
         skipped_catchup_cycles = 0
         unsupported_fault_injections = 0
+        confirmed_faults = 0
+        worken_at_deadline: int | None = None
         shutdown_receipt = ShutdownReceipt()
         last_trusted_snap: dict[str, Any] | None = None
 
@@ -1008,6 +1051,11 @@ def run_soak_test(
                 )
             abort_reason = _format_shutdown_abort_reason(prefix_reason, receipt)
 
+        def _confirmed_worken(elapsed_ms: int) -> int:
+            if worken_at_deadline is not None:
+                return worken_at_deadline
+            return _window_worken_ms(orch, start_ms + elapsed_ms)
+
         def _build_summary() -> SoakSummary:
             nonlocal last_trusted_snap
             final_snap, snap_ok, snap_err = _capture_runtime_snapshot_safe(
@@ -1023,7 +1071,8 @@ def run_soak_test(
             succ_exec = int(metrics["successful_executions"])
             exec_rate = round(succ_exec / total_exec, 4) if total_exec else 1.0
 
-            elapsed_sec = (completed_cycles * step_ms + (trailing_ms if horizon_complete else 0)) / 1000
+            elapsed_ms = completed_cycles * step_ms + (trailing_ms if horizon_complete else 0)
+            elapsed_sec = elapsed_ms / 1000
             done_unavail = sum(
                 1 for cid in unavailable_cycle_ids if cid <= completed_cycles
             )
@@ -1032,8 +1081,7 @@ def run_soak_test(
                 if completed_cycles
                 else 1.0
             )
-            raw_worken_ms = int(metrics["worken_active_ms"])
-            worken_ms = min(raw_worken_ms, elapsed_sec * 1000)
+            worken_ms = _confirmed_worken(elapsed_ms)
 
             actual_mono_sec = round(max(0.0, monotonic_fn() - mono_origin), 3)
             mem_cur, mem_peak = _read_mem_kib()
@@ -1077,6 +1125,9 @@ def run_soak_test(
                 availability_ratio=avail_ratio,
                 unexpected_failures=unexpected_failures,
                 worken_active_ms=worken_ms,
+                unknown_duration_ms=int(metrics.get("unknown_duration_ms", 0)),
+                expected_faults=len(fault_cycles),
+                confirmed_faults=confirmed_faults,
                 worken_active_hours=_worken_ms_to_floored_hours(worken_ms),
                 sync_skew_samples=int(metrics["sync_skew_samples"]),
                 sync_skew_p95_ms=float(metrics["sync_skew_p95_ms"]),
@@ -1215,11 +1266,15 @@ def run_soak_test(
                     if orch.config.windows
                     else "W01"
                 )
-                if (cycle_no // 18) % 2 == 1 and isinstance(queue_port, FakeQueueCallPort):
+                via_api = (cycle_no // 18) % 2 == 1 and isinstance(queue_port, FakeQueueCallPort)
+                expected_ticket = f"{'S' if via_api else 'M'}{cycle_no:04d}"
+                expected_queue_calls += 1
+                missing_queue_calls += 1  # 即使录入或取号抛错，也保留本轮缺测。
+                if via_api:
                     # Only the built-in test double exposes a supported simulated API injection.
                     queue_port.queue.append(
                         QueueCallRecord(
-                            ticket_no=f"S{cycle_no:04d}",
+                            ticket_no=expected_ticket,
                             window_id=win_id,
                             source=QueueSource.API,
                             timestamp_ms=now_ts + 90,
@@ -1227,19 +1282,29 @@ def run_soak_test(
                     )
                 else:
                     queue_port.submit_manual_call(
-                        ticket_no=f"M{cycle_no:04d}",
+                        ticket_no=expected_ticket,
                         window_id=win_id,
                         operator_id="soak_staff",
                         timestamp_ms=now_ts + 90,
                     )
                 calls_before = tracking_executor.speak_calls
-                expected_queue_calls += 1
+                queue_receipts.clear()
                 record = orch.handle_queue_call(now_ms=now_ts + 100)
-                if record is None or tracking_executor.speak_calls <= calls_before:
-                    missing_queue_calls += 1
-                    _record_unexpected(cycle_no, "planned queue call produced no ticket or speech attempt")
+                speech = tracking_executor.last_speak_result
                 if _check_last_speak_failure(cycle_no, calls_before, "大厅叫号"):
                     queue_audio_failures += 1
+                elif (
+                    record is not None
+                    and record.ticket_no == expected_ticket and record.window_id == win_id
+                    and record.timestamp_ms == now_ts + 90
+                    and tracking_executor.speak_calls == calls_before + 1
+                    and _matches_queue_receipt(queue_receipts, record, speech, now_ts + 100)
+                ):
+                    missing_queue_calls -= 1
+                else:
+                    _record_unexpected(
+                        cycle_no, f"计划票 {expected_ticket}/{win_id} 缺少匹配的叫号或受理回执"
+                    )
 
             if cycle_no % 30 == 0:
                 perc_port = resolved_ports["perception"]
@@ -1274,6 +1339,7 @@ def run_soak_test(
                             cycle_no,
                             f"轮换巡逻航点前清理旧导航失败: {'; '.join(nav_errs)}",
                         )
+                        return  # 保留旧任务与下一航点索引，待取消确认后才能轮换。
 
                 target_id = patrol_spec.waypoints[
                     patrol_waypoint_idx % len(patrol_spec.waypoints)
@@ -1318,6 +1384,9 @@ def run_soak_test(
                     now_ms = max(prev_now_ms + 1, wall_now_ms)
                 else:
                     now_ms = start_ms + cycle * step_ms
+                # 实时阻塞可能令多个周期落在截止时间之后，先冻结窗口内的工时。
+                if now_ms > start_ms + duration_ms and worken_at_deadline is None:
+                    worken_at_deadline = _window_worken_ms(orch, start_ms + duration_ms)
                 prev_now_ms = now_ms
 
                 failures_before_cycle = unexpected_failures
@@ -1337,7 +1406,12 @@ def run_soak_test(
                             m_before = orch.metrics.snapshot()
                             with _planned_stop("planned_fault"):
                                 dec = orch.handle_traffic_publicity_step(now_ms=now_ms)
-                            if dec.executed:
+                            if (
+                                not dec.executed and orch.scene == SceneMode.FAULT
+                                and orch.metrics.snapshot().fault_count == m_before.fault_count + 1
+                            ):
+                                confirmed_faults += 1
+                            else:
                                 _record_unexpected(
                                     cycle, "灯态超时故障注入未被编排器拦截"
                                 )
@@ -1454,10 +1528,8 @@ def run_soak_test(
                         {
                             "elapsed_sec": round(cycle * cfg.step_interval_sec),
                             "scene": snap["scene"],
-                            "worken_active_ms": min(
-                                int(snap["metrics"]["worken_active_ms"]),
-                                round(cycle * cfg.step_interval_sec * 1000),
-                            ),
+                            "worken_active_ms": _confirmed_worken(cycle * step_ms),
+                            "unknown_duration_ms": snap["metrics"]["unknown_duration_ms"],
                             "sync_skew_p95_ms": snap["metrics"]["sync_skew_p95_ms"],
                             "fault_count": snap["metrics"]["fault_count"],
                             "estop_count": snap["metrics"]["estop_count"],
@@ -1538,6 +1610,13 @@ def run_soak_test(
             failed_ids, nav_errs = _cleanup_owned_nav_tasks(
                 resolved_ports["nav"], owned_nav_task_ids
             )
+            shutdown_receipt = ShutdownReceipt(
+                attempted=True,
+                all_stopped=not failed_ids,
+                channels={"nav": "failed" if failed_ids else "stopped"},
+                pending_nav_task_ids=list(failed_ids),
+                errors=nav_errs,
+            )
             if failed_ids:
                 nav_cleanup_failures += len(failed_ids)
                 _record_unexpected(
@@ -1613,6 +1692,14 @@ def evaluate_soak_acceptance(summary: SoakSummary) -> list[str]:
         violations.append("pending_audit_logs_end=unknown")
     elif summary.require_audit_drain and summary.pending_audit_logs_end > 0:
         violations.append(f"pending_audit_logs_end={summary.pending_audit_logs_end} > 0")
+    if summary.unsupported_fault_injections:
+        violations.append(f"unsupported_fault_injections={summary.unsupported_fault_injections}")
+    if summary.confirmed_faults != summary.expected_faults:
+        violations.append(f"confirmed_faults={summary.confirmed_faults}/{summary.expected_faults}")
+    if summary.worken_active_ms <= 0:
+        violations.append(f"worken_active_ms={summary.worken_active_ms}")
+    if summary.unknown_duration_ms:
+        violations.append(f"unknown_duration_ms={summary.unknown_duration_ms}")
     if summary.total_executions <= 0:
         violations.append("total_executions=0")
     if summary.execution_success_rate < 1.0:
