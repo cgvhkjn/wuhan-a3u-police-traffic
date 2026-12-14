@@ -193,6 +193,9 @@ def test_dashboard_review_count_follows_persisted_acknowledgment(
         assert before["metrics"]["human_review_pending_count"] == 1
         assert before["audit_stats"]["human_review"] == 1
         item, = before["review_items"]
+        history_before = client.get("/api/audit/recent").json()["items"]
+        pending = next(entry for entry in history_before if entry["event_id"] == item["event_id"])
+        assert pending["review_acknowledged"] is False
         confirmed = client.post(
             f"/api/audit/review/{item['event_id']}/ack", json={"operator_id": "staff_01"}
         )
@@ -202,10 +205,15 @@ def test_dashboard_review_count_follows_persisted_acknowledgment(
         assert after["metrics"]["human_review_pending_count"] == 0
         assert after["audit_stats"]["human_review"] == 0
         assert after["review_items"] == []
+        items = client.get("/api/audit/recent").json()["items"]
+        history = next(entry for entry in items if entry["event_id"] == item["event_id"])
+        assert history["human_review_required"] is True
+        assert history["review_acknowledged"] is True
         with client.websocket_connect("ws://localhost/ws/live") as live:
             pushed = live.receive_json()
             assert pushed["metrics"]["human_review_pending_count"] == 0
             assert pushed["audit_stats"]["human_review"] == 0
+            assert history in pushed["recent"]
 
 
 @pytest.mark.parametrize(

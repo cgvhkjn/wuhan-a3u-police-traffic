@@ -467,7 +467,7 @@ def create_app(
             raise HTTPException(status_code=503, detail="日志库未装配")
         return {
             "stats": store.stats(),
-            "items": store.query_recent(limit=limit, only_pending=only_pending),
+            "items": store.query_recent(limit=limit, only_pending=only_pending, include_review_status=True),
         }
 
     @app.post("/api/audit/sync")
@@ -551,7 +551,7 @@ def create_app(
             store = app.state.audit_store
             payload["queue_pending"] = queue.pending_manual_count() if queue else 0
             if store:
-                payload["recent"] = store.query_recent(limit=8)
+                payload["recent"] = store.query_recent(limit=8, include_review_status=True)
             return payload
 
         await ws.accept()
