@@ -1244,3 +1244,245 @@ def test_s02_delayed_takeover_settles_previous_task_at_actual_handover_time():
     m3 = orch3.get_runtime_snapshot()["metrics"]
     assert m3["worken_active_ms"] == 0
     assert m3["unknown_duration_ms"] == 12_000
+
+
+def test_p1_01_rerun_self_check_does_not_clear_fault_or_manual_lock():
+    """P1-01：运行中进入 FAULT / MANUAL_OVERRIDE 锁定态后，重跑自检不得解除锁定，必须人工 confirm_recovery。"""
+    orch, ports = _make_orch()
+    assert orch.run_self_check(now_ms=10_000, operator_id="op_ryy").passed is True
+
+    # 过期灯态触发 FAULT
+    ports["signal"].lamp = SignalLampState(phase=LampPhase.RED, timestamp_ms=10_000)
+    dec = orch.handle_traffic_publicity_step(now_ms=20_000)
+    assert dec.executed is False
+    assert orch.scene == SceneMode.FAULT
+
+    # 即使恢复灯态输入，重跑自检不得解除 FAULT，且依然阻断业务入口
+    ports["signal"].lamp = SignalLampState(phase=LampPhase.RED, timestamp_ms=20_100)
+    rep = orch.run_self_check(now_ms=20_100, operator_id="op_ryy")
+    assert rep.passed is False
+    assert rep.checks.get("recovery_lock_clear") is False
+    assert orch.scene == SceneMode.FAULT
+    with pytest.raises(RuntimeError):
+        orch.handle_traffic_publicity_step(now_ms=20_200)
+
+    # 经人工确认恢复后，恢复 IDLE 且可正常自检与执行
+    assert orch.confirm_recovery(operator_id="op_ryy", note="人工确认解除故障锁", now_ms=20_300) is True
+    assert orch.scene == SceneMode.IDLE
+    assert orch.run_self_check(now_ms=20_350, operator_id="op_ryy").passed is True
+
+
+def test_p1_02_unconfirmed_tts_stop_and_sw_estop_persist_across_retries():
+    """P1-02：TTS 停止持续失败时重复停止不得丢失原 trace 并报 STOPPED；普通停止不得清除未确认软件急停；冲突/过期停机失败须记 STOP_INCOMPLETE。"""
+    orch, ports = _make_orch()
+    ports["signal"].lamp = SignalLampState(phase=LampPhase.RED, timestamp_ms=10_000)
+    dec = orch.handle_traffic_publicity_step(now_ms=10_000)
+    assert dec.executed is True
+    orig_trace = orch.executor.active_trace_id
+    assert orig_trace
+
+    # 1. 原 TTS 停止持续失败：首次与再次停止均须继续点名原 trace、记 STOP_INCOMPLETE 且阻断恢复
+    stop_calls: list[str] = []
+    orig_stop_tts = ports["audio"].stop_tts
+
+    def _fail_stop_tts(tid: str) -> bool:
+        stop_calls.append(tid)
+        return False
+
+    ports["audio"].stop_tts = _fail_stop_tts
+    orch.stop_current_execution(operator_id="op_ryy", now_ms=10_100, reason="首次停机")
+    assert ports["audit"].order[-1].result == "STOP_INCOMPLETE"
+    assert orch.executor.active_trace_id == orig_trace
+    assert orch.confirm_recovery(operator_id="op_ryy", note="首次停机失败后尝试恢复", now_ms=10_150) is False
+
+    orch.stop_current_execution(operator_id="op_ryy", now_ms=10_200, reason="再次停机仍失败")
+    assert stop_calls == [orig_trace, orig_trace]
+    assert ports["audit"].order[-1].result == "STOP_INCOMPLETE"
+    assert orch.confirm_recovery(operator_id="op_ryy", note="二次停机失败仍不可恢复", now_ms=10_250) is False
+
+    # 恢复 stop_tts 后重停，原 trace 确认停止并允许恢复
+    ports["audio"].stop_tts = orig_stop_tts
+    orch.stop_current_execution(operator_id="op_ryy", now_ms=10_300, reason="通道恢复后重停")
+    assert ports["audit"].order[-1].result == "STOPPED"
+    assert orch.executor.active_trace_id is None
+    assert orch.confirm_recovery(operator_id="op_ryy", note="确认停机后恢复", now_ms=10_350) is True
+
+    # 2. 软件急停未确认时，普通停止绝不能清除软件急停未确认态
+    orig_sw = ports["safety"].trigger_software_estop
+    ports["safety"].trigger_software_estop = lambda: False
+    orch.trigger_estop(reason="软件急停RPC失败", now_ms=11_000, operator_id="op_ryy", trigger_software=True)
+    assert "软件急停未确认" in orch.get_runtime_snapshot()["stop_unconfirmed_reason"]
+
+    orch.stop_current_execution(operator_id="op_ryy", now_ms=11_100, reason="尝试普通停止覆盖")
+    assert "软件急停未确认" in orch.get_runtime_snapshot()["stop_unconfirmed_reason"]
+    assert ports["audit"].order[-1].result == "STOP_INCOMPLETE"
+    assert orch.confirm_recovery(operator_id="op_ryy", note="软件急停未确认不可恢复", now_ms=11_150) is False
+
+    # 重新成功触发软件急停并复位急停状态后方可恢复
+    ports["safety"].trigger_software_estop = orig_sw
+    orch.trigger_estop(reason="重发软件急停确认", now_ms=11_200, operator_id="op_ryy", trigger_software=True)
+    assert orch.get_runtime_snapshot()["stop_unconfirmed_reason"] == ""
+    ports["safety"].emergency = EmergencyState()
+    assert orch.confirm_recovery(operator_id="op_ryy", note="重发确认并解除后恢复", now_ms=11_250) is True
+
+    # 3. 灯态冲突分支停机失败时，日志记 STOP_INCOMPLETE 且升级 FAULT 阻断恢复
+    ports["signal"].lamp = SignalLampState(phase=LampPhase.RED, timestamp_ms=12_000)
+    assert orch.handle_traffic_publicity_step(now_ms=12_000).executed is True
+    ports["audio"].stop_tts = _fail_stop_tts
+    conflict_cmd = AuthorizedCommand(
+        command_id="cmd_p1_02_conflict",
+        operator_id="op_ryy",
+        target_phase=LampPhase.GREEN,
+        issued_at_ms=12_100,
+    )
+    dec_conflict = orch.handle_traffic_publicity_step(now_ms=12_100, command=conflict_cmd)
+    assert dec_conflict.executed is False
+    assert orch.scene == SceneMode.FAULT
+    assert ports["audit"].order[-1].result == "STOP_INCOMPLETE"
+    assert orch.confirm_recovery(operator_id="op_ryy", note="冲突停机未确认不可恢复", now_ms=12_150) is False
+
+
+def test_p1_03_dual_rejection_preserves_previous_active_session_ids():
+    """P1-03：首笔成功、第二笔动作与语音双拒时，不得覆盖或清空旧任务的 trace_id 与 motion_id。"""
+    orch, ports = _make_orch()
+    ports["signal"].lamp = SignalLampState(phase=LampPhase.RED, timestamp_ms=10_000)
+    d1 = orch.handle_traffic_publicity_step(now_ms=10_000)
+    assert d1.executed is True
+    prev_trace = orch.executor.active_trace_id
+    prev_motion = orch.executor.active_motion_id
+    assert prev_trace and prev_motion
+
+    ports["motion"].play_motion = lambda *_a, **_kw: False
+    ports["audio"].play_media_file = lambda _f, tid, _d="wuhan_traffic": (False, tid)
+    d2 = orch.handle_traffic_publicity_step(now_ms=10_100)
+    assert d2.executed is False
+    assert orch.executor.active_trace_id == prev_trace
+    assert orch.executor.active_motion_id == prev_motion
+
+    stopped_traces: list[str] = []
+    orig_stop_tts = ports["audio"].stop_tts
+
+    def _spy_stop(tid: str) -> bool:
+        stopped_traces.append(tid)
+        return orig_stop_tts(tid)
+
+    ports["audio"].stop_tts = _spy_stop
+    orch.stop_current_execution(operator_id="op_ryy", now_ms=10_200, reason="停原任务")
+    assert stopped_traces == [prev_trace]
+
+
+def test_p1_04_takeover_during_audit_check_prevents_nav_dispatch():
+    """P1-04：导航入口查审计可写性期间发生人工接管，检查返回后必须二次核验代次，新增导航派发为 0。"""
+    orch, ports = _make_orch()
+    nav_calls: list[tuple[int, int]] = []
+    orig_nav = ports["nav"].navigate_to_goal
+
+    def _spy_nav(map_id: int, target_id: int, task_id: int = 0):
+        nav_calls.append((map_id, target_id))
+        return orig_nav(map_id=map_id, target_id=target_id, task_id=task_id)
+
+    ports["nav"].navigate_to_goal = _spy_nav
+
+    def _audit_check_with_takeover() -> bool:
+        orch.takeover_manual(operator_id="op_ryy", reason="审计检查期间完成人工接管", now_ms=20_050)
+        return True
+
+    ports["audit"].health_check = _audit_check_with_takeover
+    with pytest.raises(RuntimeError, match="人工接管"):
+        orch.dispatch_patrol_waypoint(map_id=1, target_id=9, operator_id="op_ryy", now_ms=20_000)
+    assert nav_calls == []
+    assert orch.active_nav_task_ids == []
+
+
+def test_p1_06_unconfirmed_audio_receipt_never_retries_and_allows_resolution():
+    """P1-06：在线优先无离线文件时，TTS 受理但缺 trace（或拒收）绝不重复发起第二次请求；受理不明按 UNCONFIRMED 结算支持人工结案。"""
+    from hall_service.queue_service import DualSourceQueueService
+
+    queue = DualSourceQueueService(allowed_windows={"1"}, dedup_window_ms=300_000, clock=lambda: 30_000)
+    queue.submit_manual_call(ticket_no="U101", window_id="1", operator_id="op_ryy", timestamp_ms=30_000)
+
+    orch, ports = _make_orch(queue_port=queue)
+    orch.config.network_mode = "online_lan"
+    orch.config.prefer_offline_audio = False
+    orch.executor._prefer_offline = False
+
+    tts_calls: list[str] = []
+
+    def _accept_missing_trace(text: str, trace_id: str, domain: str = "wuhan_traffic"):
+        tts_calls.append(text)
+        return True, ""  # 模拟底层受理但回执缺 trace
+
+    ports["audio"].play_tts = _accept_missing_trace
+    with queue.track_attempt(require_receipt=True) as attempt:
+        rec = orch.handle_queue_call(now_ms=30_000)
+        assert rec is not None and rec.ticket_no == "U101"
+        assert attempt.settled_retry_reason == "UNCONFIRMED"
+
+    assert len(tts_calls) == 1  # 绝不重复发第二遍请求
+    assert ports["audit"].order[-1].result == "UNCONFIRMED"
+    assert queue.pending_retries()[0][1] == "UNCONFIRMED"
+    assert queue.resolve_retry("U101", lambda _r: None) is not None
+
+
+def test_p1_07_nested_track_attempt_blocks_cross_ticket_and_duplicate_dispatch():
+    """P1-07：同一外层 track_attempt 作用域内禁止传入不同票据串票，且禁止对同一认领重复派发二次播报。"""
+    from contracts.models import QueueCallRecord, QueueSource
+    from hall_service.queue_service import DualSourceQueueService
+
+    queue = DualSourceQueueService(allowed_windows={"1", "2"}, dedup_window_ms=300_000, clock=lambda: 40_000)
+    orch, ports = _make_orch(queue_port=queue)
+    rec_a = QueueCallRecord(ticket_no="T001", window_id="1", source=QueueSource.MANUAL, timestamp_ms=40_000, operator_id="op_ryy")
+    rec_b = QueueCallRecord(ticket_no="T002", window_id="1", source=QueueSource.MANUAL, timestamp_ms=40_000, operator_id="op_ryy")
+
+    # 1. 已认领 A 后传 B -> 拒绝串票，且 B 不得播报
+    with queue.track_attempt() as attempt:
+        claimed = queue.claim_manual_call(rec_a)
+        assert claimed is not None and attempt.record.ticket_no == "T001"
+        with pytest.raises(ValueError, match="拒绝串票"):
+            orch.handle_queue_call(now_ms=40_000, manual_call=rec_b)
+        assert len(ports["audio"].tts_calls) == 0
+
+    # 2. 同一作用域内先正常派发 A，再次调 handle_queue_call 传 A -> 禁止二次播报
+    rec_c = QueueCallRecord(ticket_no="T003", window_id="1", source=QueueSource.MANUAL, timestamp_ms=40_100, operator_id="op_ryy")
+    with queue.track_attempt():
+        first = orch.handle_queue_call(now_ms=40_100, manual_call=rec_c)
+        assert first is not None and first.ticket_no == "T003"
+        assert len(ports["audio"].tts_calls) == 1
+        with pytest.raises(RuntimeError, match="禁止重复派发"):
+            orch.handle_queue_call(now_ms=40_110, manual_call=rec_c)
+        assert len(ports["audio"].tts_calls) == 1
+
+
+def test_p2_contract_validation_and_vision_dedup_pruning():
+    """契约与运行态加固：拒绝非法站点 mode 与超周期配时方案，并验证视觉去重表过期清理避免内存无限增长。"""
+    from pydantic import ValidationError
+    from contracts.models import SiteConfig, TimingPlanOption, VisionEvent
+
+    with pytest.raises(ValidationError):
+        SiteConfig(site_id="bad_mode", site_name="错拼模式", mode="simulaton")
+
+    with pytest.raises(ValidationError, match="超过周期"):
+        TimingPlanOption(
+            plan_id="BAD_OVER_CYCLE",
+            name="超周期方案",
+            cycle_sec=60,
+            main_green_sec=30,
+            branch_green_sec=25,
+            pedestrian_green_sec=20,
+        )
+
+    # 视觉去重表两批各 200 条分隔 400 秒（远超 dedup_window_sec=10s）-> 旧批应被淘汰，仅留 200 键
+    orch, ports = _make_orch()
+    ports["perception"].events = [
+        VisionEvent(event_type=EventType.NO_HELMET, zone_id="z1", track_id=f"T{i:04d}", confidence=0.9, timestamp_ms=10_000)
+        for i in range(200)
+    ]
+    assert len(orch.handle_vision_events(now_ms=10_000)) == 200
+    assert len(orch._recent_vision_keys) == 200
+
+    ports["perception"].events = [
+        VisionEvent(event_type=EventType.NO_HELMET, zone_id="z1", track_id=f"T{i + 200:04d}", confidence=0.9, timestamp_ms=410_000)
+        for i in range(200)
+    ]
+    assert len(orch.handle_vision_events(now_ms=410_000)) == 200
+    assert len(orch._recent_vision_keys) == 200

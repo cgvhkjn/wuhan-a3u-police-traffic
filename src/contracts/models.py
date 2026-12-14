@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from enum import Enum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -146,7 +146,7 @@ class SiteConfig(BaseModel):
     site_id: str
     site_name: str
     robot_model: str = "远征A3 Ultra（开发版）"
-    mode: str = "simulation"
+    mode: Literal["simulation", "hardware"] = "simulation"
     network_mode: str = "offline_lan"
     indoor_floor_protection_required: bool = True
     outdoor_slope_present: bool = False
@@ -275,6 +275,15 @@ class TimingPlanOption(BaseModel):
     pedestrian_green_sec: int = Field(gt=0)
     trigger_conditions: dict[str, Any] = Field(default_factory=dict)
     rationale: str = ""
+
+    @model_validator(mode="after")
+    def validate_phase_budget(self) -> "TimingPlanOption":
+        total_green = self.main_green_sec + self.branch_green_sec + self.pedestrian_green_sec
+        if total_green > self.cycle_sec:
+            raise ValueError(
+                f"配时方案 {self.plan_id} 相位绿灯合计 {total_green}s 超过周期 {self.cycle_sec}s"
+            )
+        return self
 
 
 class TimingRecommendation(BaseModel):
