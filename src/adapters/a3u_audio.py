@@ -17,6 +17,7 @@ from collections import OrderedDict
 from typing import Any, Callable
 
 from contracts.models import AimDKEndpointsConfig, PollingGuardConfig, TTSStatus
+from .offline_speech import valid_media_name
 from .rpc_client import AimDKRpcClient, MinIntervalGate, RpcResponse
 
 logger = logging.getLogger(__name__)
@@ -44,11 +45,16 @@ class A3UAudioAdapter:
         rpc_client: AimDKRpcClient | None = None,
         priority_level: str = DEFAULT_PRIORITY_LEVEL,
         monotonic_fn: Callable[[], float] | None = None,
+        *,
+        media_ready: Callable[[str], bool] | None = None,
+        tts_online: bool = True,
     ) -> None:
         self._endpoints = endpoints or AimDKEndpointsConfig()
         self._guard = polling_guard or PollingGuardConfig()
         self._client = rpc_client or AimDKRpcClient(timeout_sec=1.5)
         self._priority_level = priority_level
+        self._media_ready = media_ready
+        self._tts_online = tts_online
 
         tts_base = f"http://{self._endpoints.hdu_ip}:{self._endpoints.tts_rpc_port}"
         hal_base = f"http://{self._endpoints.hdu_ip}:{self._endpoints.hal_audio_rpc_port}"
@@ -84,7 +90,8 @@ class A3UAudioAdapter:
     ) -> tuple[bool, str]:
         """联网 TTS 播报，返回 (is_accepted, actual_trace_id)。"""
         cleaned = text.strip()
-        if not cleaned:
+        # 编排在没有离线文件时仍可能尝试 TTS，离线站点禁止向公网通道降级。
+        if not cleaned or not self._tts_online:
             return False, trace_id
         if len(cleaned.encode("utf-8")) > MAX_TTS_UTF8_BYTES:
             logger.warning("PlayTTS 文本超过 1024 字节上限，已拦截: trace_id=%s", trace_id)
@@ -114,6 +121,16 @@ class A3UAudioAdapter:
         with self._lock:
             if trace_id in self._unconfirmed_tts:
                 return False, _UNCONFIRMED
+
+        # 直接配置的音频会绕过资产解析，必须在播放前核验 HDU 上的实际文件。
+        if not valid_media_name(cleaned) or self._media_ready is None:
+            return False, trace_id
+        try:
+            if self._media_ready(cleaned) is not True:
+                return False, trace_id
+        except Exception as exc:
+            logger.warning("HDU 音频核验失败 (%s)", type(exc).__name__)
+            return False, trace_id
 
         payload: dict[str, Any] = {
             "file_name": cleaned,
