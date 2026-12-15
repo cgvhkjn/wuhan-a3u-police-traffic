@@ -141,34 +141,71 @@ class SyncActionAudioExecutor:
         audio_mode = "offline_media"
         t_audio = self._clock_ms()
         if use_online_tts:
-            audio_ok, actual_trace = self._audio.play_tts(unit.tts_text, req_trace)
-            if audio_ok:
-                audio_mode = "online_tts"
+            try:
+                raw_ok, raw_trace = self._audio.play_tts(unit.tts_text, req_trace)
+            except Exception:
+                # 播报超时/网络异常属于结果未知，禁止降级重发离线音频
+                audio_ok, actual_trace, audio_mode = False, "", "unconfirmed"
             else:
-                if self._effective_cancel(is_cancelled):
-                    if motion_ok:
-                        try:
-                            self._motion.reset_motion(unit.motion_id)
-                        except Exception:
-                            pass
-                    return SyncExecutionReceipt(
-                        action_id=unit.action_id,
-                        motion_id=unit.motion_id,
-                        trace_id="",
-                        audio_mode="cancelled",
-                        motion_accepted=False,
-                        audio_accepted=False,
-                        start_skew_ms=0.0,
-                    )
-                # 在线 TTS 异常时自动回退离线音频文件，并按实际受理通道发起时刻重新计时（S03）
-                t_audio = self._clock_ms()
-                audio_ok, actual_trace = self._audio.play_media_file(
+                clean_trace = raw_trace.strip() if isinstance(raw_trace, str) else ""
+                if raw_ok is True and clean_trace:
+                    audio_ok, actual_trace, audio_mode = True, clean_trace, "online_tts"
+                elif (raw_ok is True and not clean_trace) or (
+                    raw_ok is not True and clean_trace.upper() == "UNCONFIRMED"
+                ):
+                    # 受理缺号或适配层标记未确认：禁止自动重发离线文件
+                    audio_ok, actual_trace, audio_mode = False, "", "unconfirmed"
+                else:
+                    if self._effective_cancel(is_cancelled):
+                        if motion_ok:
+                            try:
+                                self._motion.reset_motion(unit.motion_id)
+                            except Exception:
+                                pass
+                        return SyncExecutionReceipt(
+                            action_id=unit.action_id,
+                            motion_id=unit.motion_id,
+                            trace_id="",
+                            audio_mode="cancelled",
+                            motion_accepted=False,
+                            audio_accepted=False,
+                            start_skew_ms=0.0,
+                        )
+                    # 仅在在线 TTS 明确拒绝时回退离线音频文件，并按实际受理通道发起时刻重新计时（S03）
+                    t_audio = self._clock_ms()
+                    try:
+                        fb_ok, fb_trace = self._audio.play_media_file(
+                            unit.offline_audio_file, req_trace
+                        )
+                    except Exception:
+                        audio_ok, actual_trace, audio_mode = False, "", "unconfirmed"
+                    else:
+                        fb_clean = fb_trace.strip() if isinstance(fb_trace, str) else ""
+                        if fb_ok is True and fb_clean:
+                            audio_ok, actual_trace, audio_mode = True, fb_clean, "offline_media"
+                        elif (fb_ok is True and not fb_clean) or (
+                            fb_ok is not True and fb_clean.upper() == "UNCONFIRMED"
+                        ):
+                            audio_ok, actual_trace, audio_mode = False, "", "unconfirmed"
+                        else:
+                            audio_ok, actual_trace, audio_mode = False, fb_clean, "offline_media"
+        else:
+            try:
+                raw_ok, raw_trace = self._audio.play_media_file(
                     unit.offline_audio_file, req_trace
                 )
-        else:
-            audio_ok, actual_trace = self._audio.play_media_file(
-                unit.offline_audio_file, req_trace
-            )
+            except Exception:
+                audio_ok, actual_trace, audio_mode = False, "", "unconfirmed"
+            else:
+                clean_trace = raw_trace.strip() if isinstance(raw_trace, str) else ""
+                if raw_ok is True and clean_trace:
+                    audio_ok, actual_trace, audio_mode = True, clean_trace, "offline_media"
+                elif (raw_ok is True and not clean_trace) or (
+                    raw_ok is not True and clean_trace.upper() == "UNCONFIRMED"
+                ):
+                    audio_ok, actual_trace, audio_mode = False, "", "unconfirmed"
+                else:
+                    audio_ok, actual_trace, audio_mode = False, clean_trace, "offline_media"
 
         mono_done = time.monotonic() * 1000.0
         clock_delta = t_audio - t_motion
@@ -216,7 +253,7 @@ class SyncActionAudioExecutor:
 
         def _settle_audio_result(ok: bool, actual_trace: str, mode_name: str) -> tuple[bool, str, str]:
             clean_trace = actual_trace.strip() if isinstance(actual_trace, str) else ""
-            if ok:
+            if ok is True:
                 if not clean_trace:
                     # P1-06：底层回报受理但缺 trace，属于受理不明，禁止重发并交上层按 UNCONFIRMED 结算
                     return False, "", "unconfirmed"
@@ -233,8 +270,13 @@ class SyncActionAudioExecutor:
                     self._last_audio_status = TTSStatus.ERROR
             return False, clean_trace, mode_name
 
-        if (not self._prefer_offline) and network_online and len(text.encode("utf-8")) <= 1024:
-            ok, actual_trace = self._audio.play_tts(text, req_trace)
+        text_bytes = len(text.encode("utf-8"))
+        if (not self._prefer_offline) and network_online and text_bytes <= 1024:
+            try:
+                ok, actual_trace = self._audio.play_tts(text, req_trace)
+            except Exception:
+                # 播报超时/异常属于结果未知，绝不降级重发
+                return False, "", "unconfirmed"
             settled_ok, settled_trace, settled_mode = _settle_audio_result(ok, actual_trace, "online_tts")
             if settled_ok or settled_mode == "unconfirmed":
                 return settled_ok, settled_trace, settled_mode
@@ -245,11 +287,21 @@ class SyncActionAudioExecutor:
                 return False, settled_trace, "online_tts"
 
         if offline_file:
-            ok, actual_trace = self._audio.play_media_file(offline_file, req_trace)
+            try:
+                ok, actual_trace = self._audio.play_media_file(offline_file, req_trace)
+            except Exception:
+                return False, "", "unconfirmed"
             return _settle_audio_result(ok, actual_trace, "offline_media")
 
+        # 统一按 AimDK PlayTTS 1024 字节 UTF-8 上限校验：超长不静默截断，不超长则完整送播（消除 200 字硬截断）
+        if text_bytes > 1024:
+            return False, "", "text_too_long"
+
         # 无离线文件且非首选在线时仅尝试单次 TTS（由适配层决定本地合成或拒绝）
-        ok, actual_trace = self._audio.play_tts(text[:200], req_trace)
+        try:
+            ok, actual_trace = self._audio.play_tts(text, req_trace)
+        except Exception:
+            return False, "", "unconfirmed"
         return _settle_audio_result(ok, actual_trace, "online_tts_fallback")
 
     def poll_audio_status(self, now_ms: float | None = None) -> TTSStatus:
@@ -283,7 +335,7 @@ class SyncActionAudioExecutor:
         return status
 
     def stop_immediately(self) -> dict[str, bool]:
-        """立即打断当前语音并复位动作；仅清除已确认停止的会话 ID，失败通道保留追踪以便重停核验（P1-02）。"""
+        """立即打断当前语音并复位动作；严格仅承认布尔 True 回执，失败或非布尔通道保留追踪以便重停核验。"""
         with self._lock:
             trace_id = self._active_trace_id
             motion_id = self._active_motion_id or ""
@@ -291,17 +343,17 @@ class SyncActionAudioExecutor:
         tts_stopped = True
         if trace_id:
             try:
-                tts_stopped = bool(self._audio.stop_tts(trace_id))
+                tts_stopped = self._audio.stop_tts(trace_id) is True
             except Exception:
                 tts_stopped = False
 
         try:
-            hal_stopped = bool(self._audio.stop_hal_audio())
+            hal_stopped = self._audio.stop_hal_audio() is True
         except Exception:
             hal_stopped = False
 
         try:
-            motion_reset = bool(self._motion.reset_motion(motion_id))
+            motion_reset = self._motion.reset_motion(motion_id) is True
         except Exception:
             motion_reset = False
 

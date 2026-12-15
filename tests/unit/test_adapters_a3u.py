@@ -2041,20 +2041,30 @@ def test_p1_05_nav_control_requires_valid_matching_task_id():
 
 @pytest.mark.parametrize("site", [SITE_1F_RAMP, SITE_8F_HALL], ids=["1f", "8f"])
 def test_p1_nav_missing_id_is_unconfirmed_and_rejection_is_failed(site):
-    """任务号缺失需要人工核对，明确拒绝仍记为失败，两者均不自动重发。"""
-    data = {"state": "CommonState_SUCCESS"}
+    """明确拒绝记 FAILED 且保持 IDLE；已受理但缺任务号记 UNCONFIRMED 并锁定 FAULT 阻断继续派发，两者均不自动重发。"""
+    data = {"state": "CommonState_FAILED"}
     transport = _StubTransport(lambda *_: RpcResponse(ok=True, status_code=200, data=data))
     nav = A3UNavAdapter(rpc_client=AimDKRpcClient(transport=transport))
     orch, ports = build_scenario_orchestrator(site, port_overrides={"nav": nav})
-    for state, expected in [
-        ("CommonState_SUCCESS", "UNCONFIRMED"), ("CommonState_FAILED", "FAILED")
-    ]:
-        data["state"] = state
-        assert orch.dispatch_patrol_waypoint(1, 2, "op", 10000) == (False, "")
-        entry = ports["audit"].order[-1]
-        assert entry.result == expected and entry.human_review_required
-        assert orch.scene == SceneMode.IDLE
-        assert not orch.active_nav_task_ids and not nav.last_task_id
+
+    # 1. 明确拒绝：记 FAILED，保持 IDLE，不锁故障
+    assert orch.dispatch_patrol_waypoint(1, 2, "op", 10000) == (False, "")
+    entry_fail = ports["audit"].order[-1]
+    assert entry_fail.result == "FAILED" and entry_fail.human_review_required
+    assert orch.scene == SceneMode.IDLE
+    assert not orch.active_nav_task_ids and not nav.last_task_id
+
+    # 2. 受理但缺 task_id：记 UNCONFIRMED 并锁定 FAULT，普通停止报 STOP_INCOMPLETE 且禁止继续派发
+    data["state"] = "CommonState_SUCCESS"
+    assert orch.dispatch_patrol_waypoint(1, 2, "op", 10100) == (False, "")
+    entry_unconf = ports["audit"].order[-1]
+    assert entry_unconf.result == "UNCONFIRMED" and entry_unconf.human_review_required
+    assert orch.scene == SceneMode.FAULT
+    assert not orch.active_nav_task_ids and not nav.last_task_id
+    orch.stop_current_execution("op", 10150)
+    assert ports["audit"].order[-1].result == "STOP_INCOMPLETE"
+    with pytest.raises(RuntimeError):
+        orch.dispatch_patrol_waypoint(1, 3, "op", 10200)
     assert len(transport.calls) == 2
 
 

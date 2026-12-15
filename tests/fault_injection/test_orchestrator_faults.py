@@ -450,13 +450,26 @@ def test_a03_a05_nav_tracking_cancel_receipt_and_empty_task_id(site_yaml: Path):
     orch, ports = _make_site_orch(site_yaml)
     orig_nav = ports["nav"].navigate_to_goal
 
-    # A05：底层回报成功但 task_id 为空
+    # A05：底层回报成功但 task_id 为空 -> 锁定 FAULT，普通停止报 STOP_INCOMPLETE 且禁止继续派发
     ports["nav"].navigate_to_goal = lambda map_id, target_id, task_id=0: (True, "  ")
     ok, tid = orch.dispatch_patrol_waypoint(map_id=1, target_id=1, operator_id="op_ryy", now_ms=10_000)
     assert ok is False and tid == ""
-    assert orch.scene == SceneMode.IDLE
+    assert orch.scene == SceneMode.FAULT
     assert orch.active_nav_task_id is None
     assert ports["audit"].order[-1].result == "UNCONFIRMED"
+    assert "task_id" in orch.get_runtime_snapshot()["stop_unconfirmed_reason"]
+
+    # 未核清旧任务前普通停止不报 STOPPED、不可恢复且不可再派发
+    orch.stop_current_execution(operator_id="op_ryy", now_ms=10_020)
+    assert ports["audit"].order[-1].result == "STOP_INCOMPLETE"
+    assert orch.confirm_recovery(operator_id="op_ryy", note="未核清尝试恢复", now_ms=10_040) is False
+    with pytest.raises(RuntimeError):
+        orch.dispatch_patrol_waypoint(map_id=1, target_id=2, operator_id="op_ryy", now_ms=10_050)
+
+    # 人工核清未知导航状态并确认恢复后，恢复 IDLE 并进入 A03 正常对照
+    orch.acknowledge_unknown_nav_cleared(operator_id="op_ryy", note="现场确认旧导航已停稳", now_ms=10_060)
+    assert orch.confirm_recovery(operator_id="op_ryy", note="核清后恢复", now_ms=10_070) is True
+    assert orch.scene == SceneMode.IDLE
 
     # A03：连续派两单并让第一单取消失败，验证第一单不丢失且结果标 STOP_INCOMPLETE
     ports["nav"].navigate_to_goal = orig_nav
@@ -1524,3 +1537,142 @@ def test_v03_timing_plan_intersection_ownership_rejects_mismatch():
     assert rec_ok.recommended_plan_id != "NO_VALID_DATA"
     assert rec_ok.simulation_only is True
     assert ports["audit"].order[-1].result == "SIMULATION_ONLY"
+
+
+def test_late_hall_query_stop_failure_and_non_bool_stop_acks_block_recovery():
+    """迟到问答播报补停失败或停机通道返回非布尔值时，均必须锁定未确认态并阻断 confirm_recovery。"""
+    from contracts.models import HallQueryRequest, HallQueryResult
+
+    class _SimpleKB:
+        def query_approved_kb(self, req: HallQueryRequest, threshold: float) -> HallQueryResult:
+            return HallQueryResult(
+                answer_text="请携带身份证原件前往综合窗口办理。",
+                confidence=0.95,
+                matched_doc_ids=["doc_1"],
+                needs_human_review=False,
+            )
+
+    orch, ports = _make_orch()
+    orch._hall_kb = _SimpleKB()
+
+    # 1. 问答播报在途被接管，迟到回执触发补停但 stop_tts 返回非布尔 "UNCONFIRMED" -> 阻断恢复
+    orig_tts = ports["audio"].play_tts
+
+    def _tts_during_takeover(text: str, trace_id: str):
+        res = orig_tts(text, trace_id)
+        orch.takeover_manual(operator_id="op_ryy", reason="问答在途接管", now_ms=70_050)
+        return res
+
+    ports["audio"].play_tts = _tts_during_takeover
+    ports["audio"].stop_tts = lambda _tid: "UNCONFIRMED"  # 非布尔真不得视为确认停机
+    with pytest.raises(RuntimeError, match="人工接管"):
+        orch.handle_hall_query(HallQueryRequest(query_text="换证需要什么材料", timestamp_ms=70_000))
+    assert orch.get_runtime_snapshot()["stop_unconfirmed_reason"] != ""
+    assert orch.confirm_recovery(operator_id="op_ryy", note="迟到补停失败尝试恢复", now_ms=70_100) is False
+
+    # 2. 三路停止返回非布尔值（"ok"/1）均记 STOP_INCOMPLETE 且阻断恢复，仅字面 True 才放行
+    ports["audio"].stop_tts = lambda _tid: True
+    ports["audio"].stop_hal_audio = lambda: 1  # 非布尔 True
+    orch.stop_current_execution(operator_id="op_ryy", now_ms=70_200)
+    assert ports["audit"].order[-1].result == "STOP_INCOMPLETE"
+    assert orch.confirm_recovery(operator_id="op_ryy", note="非布尔停音尝试恢复", now_ms=70_250) is False
+
+    ports["audio"].stop_hal_audio = lambda: True
+    ports["motion"].reset_motion = lambda _mid="": "OK"  # 非布尔 True
+    orch.stop_current_execution(operator_id="op_ryy", now_ms=70_300)
+    assert ports["audit"].order[-1].result == "STOP_INCOMPLETE"
+    assert orch.confirm_recovery(operator_id="op_ryy", note="非布尔复位尝试恢复", now_ms=70_350) is False
+
+    ports["motion"].reset_motion = lambda _mid="": True
+    orch.stop_current_execution(operator_id="op_ryy", now_ms=70_400)
+    assert ports["audit"].order[-1].result == "STOPPED"
+    assert orch.confirm_recovery(operator_id="op_ryy", note="全字面True确认后恢复", now_ms=70_450) is True
+
+
+def test_phase_switch_rejection_clears_old_phase_and_escalates_on_stop_failure():
+    """灯态切换（绿转红）：新指令部分或全被拒时必须核清旧绿灯动作与语音；停不下来则锁定 FAULT 转人工。"""
+    # 1. 绿灯先执行成功 -> 切红灯且新动作与语音双拒 -> 必须立刻核清旧绿灯动作与语音并暂停
+    orch, ports = _make_orch()
+    ports["signal"].lamp = SignalLampState(phase=LampPhase.GREEN, timestamp_ms=80_000)
+    assert orch.handle_traffic_publicity_step(now_ms=80_000).executed is True
+    assert orch.executor.active_trace_id is not None and orch.executor.active_motion_id is not None
+
+    ports["signal"].lamp = SignalLampState(phase=LampPhase.RED, timestamp_ms=80_200)
+    ports["motion"].play_motion = lambda *_a, **_kw: False
+    ports["audio"].play_media_file = lambda _f, tid, _d="wuhan_traffic": (False, tid)
+    dec = orch.handle_traffic_publicity_step(now_ms=80_200)
+    assert dec.executed is False
+    assert orch.scene == SceneMode.PAUSED
+    assert orch.executor.active_trace_id is None
+    assert orch.executor.active_motion_id is None
+    assert orch.get_runtime_snapshot()["metrics"]["worken_active_ms"] == 200
+
+    # 2. 绿灯先执行成功 -> 切红灯新语音被拒且清理旧绿灯时停音失败 -> 锁定 FAULT + STOP_INCOMPLETE 阻断恢复
+    orch2, ports2 = _make_orch()
+    ports2["signal"].lamp = SignalLampState(phase=LampPhase.GREEN, timestamp_ms=81_000)
+    assert orch2.handle_traffic_publicity_step(now_ms=81_000).executed is True
+    ports2["signal"].lamp = SignalLampState(phase=LampPhase.RED, timestamp_ms=81_200)
+    ports2["audio"].play_media_file = lambda _f, tid, _d="wuhan_traffic": (False, tid)
+    ports2["audio"].stop_tts = lambda _tid: False
+    dec2 = orch2.handle_traffic_publicity_step(now_ms=81_200)
+    assert dec2.executed is False
+    assert orch2.scene == SceneMode.FAULT
+    assert ports2["audit"].order[-1].result == "STOP_INCOMPLETE"
+    assert orch2.confirm_recovery(operator_id="op_ryy", note="跨相位停不下来不可恢复", now_ms=81_300) is False
+
+
+def test_tts_timeout_never_falls_back_and_hall_query_respects_1024_byte_limit():
+    """播报超时禁重发离线音频 + 问答播报按 1024 字节上限完整送播不截断 200 字，超 1024B 拒绝谎报 ANSWERED。"""
+    from contracts.models import HallQueryRequest, HallQueryResult
+
+    # 1. 在线宣传 TTS 超时抛异常 -> 绝不回退离线媒体，receipt.audio_mode == "unconfirmed"
+    orch, ports = _make_orch()
+    orch.config.network_mode = "online_lan"
+    orch.config.prefer_offline_audio = False
+    orch.executor._prefer_offline = False
+
+    def _timeout_tts(*_a, **_kw):
+        raise TimeoutError("tts rpc timeout")
+
+    ports["audio"].play_tts = _timeout_tts
+    ports["signal"].lamp = SignalLampState(phase=LampPhase.RED, timestamp_ms=90_000)
+    dec = orch.handle_traffic_publicity_step(now_ms=90_000)
+    assert dec.executed is False
+    assert dec.receipt is not None and dec.receipt.audio_mode == "unconfirmed"
+    assert len(ports["audio"].media_calls) == 0
+
+    # 2. 合法 260 字中文问答（780B <= 1024B）必须完整送播不截断 200 字；超过 1024B 不静默截断且不记 ANSWERED
+    long_valid_answer = "请携带身份证原件与驾驶证办理。" * 18  # 270 字 / 810 字节 <= 1024B
+    too_long_answer = "超长业务说明材料清单。" * 40  # 440 字 / 1320 字节 > 1024B
+    sent_texts: list[str] = []
+
+    class _LongKB:
+        def __init__(self, text: str) -> None:
+            self.text = text
+
+        def query_approved_kb(self, req: HallQueryRequest, threshold: float) -> HallQueryResult:
+            return HallQueryResult(
+                answer_text=self.text,
+                confidence=0.92,
+                matched_doc_ids=["doc_long"],
+                needs_human_review=False,
+            )
+
+    orch2, ports2 = _make_orch()
+    orig_tts2 = ports2["audio"].play_tts
+
+    def _spy_tts(text: str, trace_id: str):
+        sent_texts.append(text)
+        return orig_tts2(text, trace_id)
+
+    ports2["audio"].play_tts = _spy_tts
+    orch2._hall_kb = _LongKB(long_valid_answer)
+    orch2.handle_hall_query(HallQueryRequest(query_text="详细办理流程", timestamp_ms=91_000))
+    assert sent_texts == [long_valid_answer]
+    assert ports2["audit"].order[-1].result == "ANSWERED"
+
+    orch2._hall_kb = _LongKB(too_long_answer)
+    orch2.handle_hall_query(HallQueryRequest(query_text="超长办理流程", timestamp_ms=92_000))
+    assert len(sent_texts) == 1  # 未截断强发
+    assert ports2["audit"].order[-1].result == "AUDIO_TOO_LONG"
+    assert ports2["audit"].order[-1].human_review_required is True
