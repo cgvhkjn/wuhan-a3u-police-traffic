@@ -23,6 +23,7 @@ logger = logging.getLogger(__name__)
 
 MAX_TTS_UTF8_BYTES = 1024
 _MAX_CACHED_TRACES = 256
+_UNCONFIRMED = "UNCONFIRMED"
 DEFAULT_PRIORITY_LEVEL = "INTERACTION_L6"
 _HEALTH_PROBE_TRACE_ID = "__wuhan_a3u_health_probe__"
 
@@ -70,6 +71,8 @@ class A3UAudioAdapter:
         self._lock = threading.Lock()
         self._statuses: OrderedDict[str, TTSStatus] = OrderedDict()
         self._pending_polls: dict[str, object] = {}
+        # 仅用于拦截同一请求的离线回退。请求号不能充当设备的播放追踪号。
+        self._unconfirmed_tts: OrderedDict[str, None] = OrderedDict()
         self._latest_probe: object | None = None
         self._audio_healthy: bool | None = None
 
@@ -95,7 +98,7 @@ class A3UAudioAdapter:
             "is_interrupted": True,
         }
         resp = self._client.post_json(self._play_tts_url, payload)
-        return self._parse_tts_submit_response(resp.ok, resp.data, trace_id)
+        return self._parse_tts_submit_response(resp.ok, resp.data, trace_id, online=True)
 
     def play_media_file(
         self,
@@ -107,6 +110,10 @@ class A3UAudioAdapter:
         cleaned = file_name.strip()
         if not cleaned:
             return False, trace_id
+        # execute_unit 在在线播报返回 False 时会用原请求号回退，受理不明时禁止重播。
+        with self._lock:
+            if trace_id in self._unconfirmed_tts:
+                return False, _UNCONFIRMED
 
         payload: dict[str, Any] = {
             "file_name": cleaned,
@@ -269,24 +276,33 @@ class A3UAudioAdapter:
         http_ok: bool,
         data: dict[str, Any],
         fallback_trace_id: str,
+        *,
+        online: bool = False,
     ) -> tuple[bool, str]:
+        """仅明确拒绝允许自动降级，超时、回执畸形和受理缺号均留待人工核对。"""
         # 优先使用协议拼写，兼容 is_success。文件播放允许原样返回追踪号。
         flag = data.get("is_sucess", data.get("is_success"))
         raw_trace = data.get("trace_id")
         server_trace = raw_trace.strip() if isinstance(raw_trace, str) else ""
-        missing_trace = http_ok and flag is True and not server_trace
-        if missing_trace:
-            logger.error("播报可能已受理，但未返回有效的 trace_id，无法追踪播放")
+        accepted = http_ok and flag is True and bool(server_trace)
+        rejected = http_ok and flag is False
+        unconfirmed = not (accepted or rejected)
+        if unconfirmed:
+            logger.warning("播报结果未确认，禁止自动重发，请核对请求 %s", fallback_trace_id)
         with self._lock:
             self._latest_probe = None
-            self._audio_healthy = http_ok and isinstance(flag, bool) and not missing_trace
-            if http_ok and flag is True and server_trace:
+            self._audio_healthy = not unconfirmed
+            if online and fallback_trace_id:
+                self._unconfirmed_tts.pop(fallback_trace_id, None)
+                if unconfirmed:
+                    self._unconfirmed_tts[fallback_trace_id] = None
+                    if len(self._unconfirmed_tts) > _MAX_CACHED_TRACES:
+                        self._unconfirmed_tts.popitem(last=False)
+            if accepted:
                 self._remember_status_locked(server_trace, TTSStatus.IN_QUE)
                 return True, server_trace
-        if not http_ok:
-            return False, fallback_trace_id
-        if missing_trace:
-            return False, ""
+        if unconfirmed:
+            return False, _UNCONFIRMED
         return False, server_trace or fallback_trace_id
 
     @staticmethod
