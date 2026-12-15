@@ -63,7 +63,7 @@ def build_adapters_from_site_config(
     rpc_client: AimDKRpcClient | None = None,
     test_signal_url: str | None = None,
     initial_mock_phase: LampPhase = LampPhase.RED,
-    require_motion_mode_for_health: bool = False,
+    require_motion_mode_for_health: bool = True,
 ) -> AdapterBundle:
     """按 SiteConfig 一键装配真机（hardware）或本地仿真（simulation）适配层。
 
@@ -72,7 +72,7 @@ def build_adapters_from_site_config(
         rpc_client: 可选共享同步 RPC 客户端（测试或自定义连接池时注入）。
         test_signal_url: 可选局域网隔离测试信号灯 GET 地址；未传时使用本地 Mock 信号源。
         initial_mock_phase: 本地 Mock 信号源的初始相位。
-        require_motion_mode_for_health: 真机模式下是否要求 health_check 校验 MOTION 模式。
+        require_motion_mode_for_health: 硬件装配默认要求自检确认 MOTION 模式。
     """
     signal_port: SignalSourcePort
     if test_signal_url:

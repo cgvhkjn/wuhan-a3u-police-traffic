@@ -427,7 +427,10 @@ class Ros2EmergencySubscriber:
         return self._topic
 
     def attach_to_node(self, ros_node: Any, msg_type: Any) -> bool:
-        """将急停订阅挂载到外部已创建的 rclpy Node 上。"""
+        """仅在已配置解码器时，将急停订阅挂载到外部创建的 rclpy Node。"""
+        if not callable(self._decoder):
+            logger.warning("未配置有效的 ROS 2 急停解码器，跳过订阅，保留 HDS 降级模式")
+            return False
         try:
             from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
         except ImportError:

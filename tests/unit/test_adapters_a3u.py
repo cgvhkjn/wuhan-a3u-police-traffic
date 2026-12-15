@@ -1240,6 +1240,9 @@ def test_ros2_emergency_subscriber_normal_error_and_attach_paths(monkeypatch):
     monkeypatch.setitem(sys.modules, "rclpy", fake_rclpy)
     monkeypatch.setitem(sys.modules, "rclpy.qos", fake_qos)
 
+    # 没有解码器时不能宣称已在接收急停状态。
+    assert not Ros2EmergencySubscriber(safety).attach_to_node(_FakeNode(), "RosMsgWrapper")
+    assert not created
     assert sub.attach_to_node(_FakeNode(), "RosMsgWrapper") is True
     assert created["qos"].kwargs == {
         "history": "KEEP_LAST",
@@ -2056,13 +2059,18 @@ def test_p1_nav_missing_id_is_unconfirmed_and_rejection_is_failed(site):
 
 
 @pytest.mark.parametrize("site", [SITE_1F_RAMP, SITE_8F_HALL], ids=["1f", "8f"])
-def test_p1_06_queue_ack_without_trace_needs_manual_resolution(site):
-    """真实音频适配器接模拟回执，叫号只发一次，审计与票据都应记作未确认。"""
+@pytest.mark.parametrize("timeout", [False, True], ids=["missing_trace", "timeout"])
+def test_p1_06_queue_unknown_receipt_needs_manual_resolution(site, timeout):
+    """叫号缺号或超时时只发一次，审计和票据都留待人工核对。"""
     from hall_service.queue_service import DualSourceQueueService
 
     queue = DualSourceQueueService(allowed_windows={"1"}, clock=lambda: 30000)
     queue.submit_manual_call(ticket_no="U101", window_id="1", operator_id="op", timestamp_ms=30000)
-    response = RpcResponse(ok=True, status_code=200, data={"is_sucess": True})
+    response = (
+        RpcResponse(ok=False, status_code=0, error="timeout")
+        if timeout
+        else RpcResponse(ok=True, status_code=200, data={"is_sucess": True})
+    )
     transport = _StubTransport(lambda *_: response)
     audio = A3UAudioAdapter(rpc_client=AimDKRpcClient(transport=transport))
     orch, ports = build_scenario_orchestrator(site, port_overrides={"audio": audio, "queue": queue})
@@ -2102,10 +2110,19 @@ def test_p1_06_missing_trace_never_replays_or_replaces_previous_speech(online):
 
 @pytest.mark.parametrize("site", [SITE_1F_RAMP, SITE_8F_HALL], ids=["1f", "8f"])
 @pytest.mark.parametrize("online", [False, True])
-def test_p1_06_publicity_missing_trace_never_replays_or_reports_full_success(site, online):
-    """动作联动时缺号不得假报同步成功或清空旧会话，回退不能产生第二次播放。"""
+@pytest.mark.parametrize("timeout", [False, True], ids=["missing_trace", "timeout"])
+def test_p1_06_publicity_unknown_receipt_never_replays(site, online, timeout):
+    """联动播报缺号或超时时保留旧会话，即使离线可用也不重复派发。"""
     data = {"is_sucess": True, "trace_id": "previous"}
-    transport = _StubTransport(lambda *_: RpcResponse(ok=True, status_code=200, data=data))
+
+    def handler(method, url, payload):
+        if timeout and "trace_id" not in data:
+            if online and url.endswith("/PlayMediaFile"):
+                return RpcResponse(ok=True, status_code=200, data={**data, "trace_id": "replay"})
+            raise TimeoutError("等待播报回执超时")
+        return RpcResponse(ok=True, status_code=200, data=data)
+
+    transport = _StubTransport(handler)
     audio = A3UAudioAdapter(rpc_client=AimDKRpcClient(transport=transport))
     orch, ports = build_scenario_orchestrator(site, port_overrides={"audio": audio})
     assert orch.executor.speak_only("旧会话", "old.pcm")[0]
@@ -2122,3 +2139,62 @@ def test_p1_06_publicity_missing_trace_never_replays_or_reports_full_success(sit
     assert transport.calls[-1][1].endswith("/PlayTTS" if online else "/PlayMediaFile")
     data["trace_id"] = "next"
     assert audio.play_media_file("new.pcm", "new") == (True, "next")
+
+
+@pytest.mark.parametrize("bad_id", [202, None, "", True, 0, "１０１", 2**64])
+def test_nav_query_ignores_invalid_receipt_and_recovers(bad_id):
+    """错号与缺号不能污染缓存，同号回执在冷却结束后仍能刷新。"""
+    clock = _FakeClock()
+    data = {"state": NavTaskState.RUNNING.value}
+    if bad_id is not None:
+        data["task_id"] = bad_id
+    transport = _StubTransport(lambda *_: RpcResponse(ok=True, status_code=200, data=data))
+    nav = A3UNavAdapter(rpc_client=AimDKRpcClient(transport=transport), monotonic_fn=clock)
+    assert nav.get_task_state("101") == NavTaskState.UNDEFINED
+    assert nav.get_task_state("101") == NavTaskState.UNDEFINED
+    assert not nav.health_check()
+    assert len(transport.calls) == 1
+
+    clock.advance(2)
+    data.update(task_id=101, state=NavTaskState.PAUSED.value)
+    assert nav.get_task_state("101") == NavTaskState.PAUSED
+    clock.advance(2)
+    data.update(task_id="202", state=NavTaskState.RUNNING.value)
+    assert nav.get_task_state("101") == NavTaskState.UNDEFINED
+    assert nav.get_task_state("101") == NavTaskState.PAUSED
+    clock.advance(2)
+    data["task_id"] = "101"
+    assert nav.get_task_state("101") == NavTaskState.RUNNING
+    assert len(transport.calls) == 4
+
+
+def test_audio_fallback_requires_explicit_rejection():
+    """网关超时、回执畸形不等于明确拒绝，只有布尔假允许同请求降级。"""
+    transport = _StubTransport(lambda *_: response)
+    audio = A3UAudioAdapter(rpc_client=AimDKRpcClient(transport=transport))
+    for index, response in enumerate([
+        RpcResponse(ok=False, status_code=504),
+        RpcResponse(ok=True, status_code=200, data={"is_success": "false"}),
+        RpcResponse(ok=True, status_code=200, data={}),
+    ]):
+        trace = f"test_{index}"
+        assert audio.play_tts("测试", trace) == (False, "UNCONFIRMED")
+        assert audio.play_media_file("test.pcm", trace) == (False, "UNCONFIRMED")
+    assert len(transport.calls) == 3
+    response = RpcResponse(ok=True, status_code=200, data={"is_success": False})
+    assert audio.play_tts("测试", "new") == (False, "new")
+    response = RpcResponse(ok=True, status_code=200, data={"is_success": True, "trace_id": "new"})
+    assert audio.play_media_file("test.pcm", "new") == (True, "new")
+    assert len(transport.calls) == 5
+
+
+@pytest.mark.parametrize("site", [SITE_1F_RAMP, SITE_8F_HALL], ids=["1f", "8f"])
+def test_hardware_factory_requires_motion_mode_by_default(site):
+    """默认硬件装配不能将仅可通信的非 MOTION 状态当作自检通过。"""
+    cfg = load_site_config(site).model_copy(update={"mode": "hardware"})
+    data = {"info": {"current_action": "MotionControlAction_IDLE"}}
+    transport = _StubTransport(lambda *_: RpcResponse(ok=True, status_code=200, data=data))
+    bundle = build_adapters_from_site_config(cfg, rpc_client=AimDKRpcClient(transport=transport))
+    assert not bundle.motion_port.health_check()
+    data["info"]["current_action"] = "MotionControlAction_MOTION"
+    assert bundle.motion_port.health_check()

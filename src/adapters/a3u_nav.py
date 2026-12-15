@@ -111,8 +111,9 @@ class A3UNavAdapter:
 
     def get_task_state(self, task_id: str) -> NavTaskState:
         """查询导航任务状态（内置 < 1 Hz 限流，未到间隔返回缓存值）。"""
-        encoded = self._encode_task_id(task_id)
-        key = str(encoded)
+        key = self._parse_task_id(task_id)
+        if not key:
+            return NavTaskState.UNDEFINED
         with self._lock:
             if not self._state_gate.try_acquire():
                 return self._cached_states.get(key, NavTaskState.UNDEFINED)
@@ -120,14 +121,21 @@ class A3UNavAdapter:
             token = object()
             self._pending_polls[key] = self._latest_probe = token
 
+        encoded = self._encode_task_id(key)
         resp = self._client.post_json(self._get_state_url, {"task_id": encoded})
+        mismatched = resp.ok and self._parse_task_id(resp.data.get("task_id")) != key
         raw_state = _as_clean_str(resp.data.get("state")) if resp.ok else ""
         state = self._parse_nav_state(raw_state)
         with self._lock:
             if self._pending_polls.get(key) is not token:
                 return self._cached_states.get(key, NavTaskState.UNDEFINED)
             if self._latest_probe is token:
-                self._last_health_ok = raw_state.startswith("PncServiceState_")
+                self._last_health_ok = not mismatched and raw_state.startswith("PncServiceState_")
+            if mismatched:
+                # 本次查询无法确认，保留此前同号回执的缓存，不能冒用其他任务的状态。
+                self._pending_polls.pop(key)
+                logger.warning("导航状态回执缺号或串号，忽略任务 %s 的查询结果", key)
+                return NavTaskState.UNDEFINED
             self._remember_task_state_locked(key, state)
             return state
 

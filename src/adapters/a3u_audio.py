@@ -279,29 +279,29 @@ class A3UAudioAdapter:
         *,
         online: bool = False,
     ) -> tuple[bool, str]:
-        """受理但缺号返回 (False, "UNCONFIRMED")，避免误报成功或伪造追踪号。"""
+        """仅明确拒绝允许自动降级，超时、回执畸形和受理缺号均留待人工核对。"""
         # 优先使用协议拼写，兼容 is_success。文件播放允许原样返回追踪号。
         flag = data.get("is_sucess", data.get("is_success"))
         raw_trace = data.get("trace_id")
         server_trace = raw_trace.strip() if isinstance(raw_trace, str) else ""
-        missing_trace = http_ok and flag is True and not server_trace
-        if missing_trace:
-            logger.error("播报可能已受理，但未返回有效的 trace_id，无法追踪播放")
+        accepted = http_ok and flag is True and bool(server_trace)
+        rejected = http_ok and flag is False
+        unconfirmed = not (accepted or rejected)
+        if unconfirmed:
+            logger.warning("播报结果未确认，禁止自动重发，请核对请求 %s", fallback_trace_id)
         with self._lock:
             self._latest_probe = None
-            self._audio_healthy = http_ok and isinstance(flag, bool) and not missing_trace
+            self._audio_healthy = not unconfirmed
             if online and fallback_trace_id:
                 self._unconfirmed_tts.pop(fallback_trace_id, None)
-                if missing_trace:
+                if unconfirmed:
                     self._unconfirmed_tts[fallback_trace_id] = None
                     if len(self._unconfirmed_tts) > _MAX_CACHED_TRACES:
                         self._unconfirmed_tts.popitem(last=False)
-            if http_ok and flag is True and server_trace:
+            if accepted:
                 self._remember_status_locked(server_trace, TTSStatus.IN_QUE)
                 return True, server_trace
-        if not http_ok:
-            return False, fallback_trace_id
-        if missing_trace:
+        if unconfirmed:
             return False, _UNCONFIRMED
         return False, server_trace or fallback_trace_id
 
