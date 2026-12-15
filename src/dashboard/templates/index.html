@@ -55,7 +55,7 @@
   th { color: var(--muted); font-weight: 600; font-size: 12px; }
   td.mono { font-family: ui-monospace, Menlo, monospace; font-size: 12px; color: var(--muted); }
   .badge { font-size: 11px; padding: 1px 7px; border-radius: 6px; }
-  .badge.sync { color: var(--ok); background: #06281c; }
+  .badge.sync, .badge.confirmed { color: var(--ok); background: #06281c; }
   .badge.pending { color: var(--warn); background: #2a210a; }
   .badge.review { color: var(--bad); background: #2c0f0f; }
   .hint { color: var(--muted); font-size: 12px; margin-top: 8px; line-height: 1.6; }
@@ -358,7 +358,12 @@ function renderLogs(items) {
   }
   body.innerHTML = items.map((it) => {
     const sync = it.synced ? '<span class="badge sync">已同步</span>' : '<span class="badge pending">待补传</span>';
-    const review = it.human_review_required ? ' <span class="badge review">需复核</span>' : '';
+    let review = "";
+    if (it.human_review_required) {
+      review = it.review_acknowledged
+        ? ' <span class="badge confirmed">已确认</span>'
+        : ' <span class="badge review">待复核</span>';
+    }
     return '<tr><td class="mono">' + fmtTime(it.timestamp_ms) + '</td>' +
       '<td>' + escapeHtml(it.category) + '</td>' +
       '<td>' + escapeHtml(it.summary) + '</td>' +

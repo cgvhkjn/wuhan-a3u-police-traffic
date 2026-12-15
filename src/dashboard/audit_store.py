@@ -239,9 +239,15 @@ class SQLiteAuditLogStore:
 
     def query_recent(
         self, limit: int = 50, *, only_pending: bool = False, category: str | None = None,
-        only_review: bool = False,
+        only_review: bool = False, include_review_status: bool = False,
     ) -> list[dict[str, Any]]:
-        sql = "SELECT * FROM audit_log"
+        sql = "SELECT audit_log.*"
+        if include_review_status:
+            sql += (
+                ", EXISTS (SELECT 1 FROM review_ack WHERE review_ack.event_id = audit_log.event_id) "
+                "AS review_acknowledged"
+            )
+        sql += " FROM audit_log"
         clauses: list[str] = []
         params: list[Any] = []
         if only_pending:
@@ -296,6 +302,8 @@ class SQLiteAuditLogStore:
             data["metadata"] = {}
         data["human_review_required"] = bool(data.get("human_review_required"))
         data["synced"] = bool(data.get("synced"))
+        if "review_acknowledged" in data:
+            data["review_acknowledged"] = bool(data["review_acknowledged"])
         return _redact_event(data)
 
 

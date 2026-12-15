@@ -57,6 +57,7 @@ class QueueAttempt:
     record: QueueCallRecord | None = None
     require_receipt: bool = False
     settled_retry_reason: RetryReason | None = None
+    fetching: bool = False
 
 
 def _default_clock() -> int:
@@ -111,20 +112,26 @@ class DualSourceQueueService:
     def fetch_next_call(self) -> QueueCallRecord | None:
         """优先拉取授权接口的下一位，失败则从人工录入队列出队。"""
         attempt = self._attempt.get()
-        if attempt is not None and attempt.record is not None:
-            raise RuntimeError("本次叫号已经取得票据")
-        if attempt is not None and attempt.retry_ticket is not None:
-            with self._lock:
-                retry = self._retry.pop(attempt.retry_ticket, None)
-                return self._claim(retry[0], attempt) if retry is not None else None
-
-        api_record = self._fetch_from_api()
         with self._lock:
-            self._expire_recent()
-            record = api_record
-            if record is None or self._is_reserved(record.ticket_no):
-                record = self._pop_manual()
-            return self._claim(record, attempt) if record is not None else None
+            self._assert_unclaimed(attempt)
+            if attempt is not None:
+                if attempt.retry_ticket is not None:
+                    retry = self._retry.pop(attempt.retry_ticket, None)
+                    return self._claim(retry[0], attempt) if retry is not None else None
+                # 授权接口在锁外拉取，同一次认领期间仍只允许一个调用取票。
+                attempt.fetching = True
+        try:
+            api_record = self._fetch_from_api()
+            with self._lock:
+                self._expire_recent()
+                record = api_record
+                if record is None or self._is_reserved(record.ticket_no):
+                    record = self._pop_manual()
+                return self._claim(record, attempt) if record is not None else None
+        finally:
+            if attempt is not None:
+                with self._lock:
+                    attempt.fetching = False
 
     def submit_manual_call(
         self, ticket_no: str, window_id: str, operator_id: str, timestamp_ms: int
@@ -209,6 +216,7 @@ class DualSourceQueueService:
             self._expire_recent()
             if self._is_reserved(record.ticket_no):
                 return None
+            self._assert_unclaimed(attempt)
             for pending in self._manual:
                 if pending.ticket_no == record.ticket_no:
                     if pending.window_id != record.window_id:
@@ -339,9 +347,15 @@ class DualSourceQueueService:
                 return record
         return None
 
+    @staticmethod
+    def _assert_unclaimed(attempt: QueueAttempt | None) -> None:
+        if attempt is not None:
+            if attempt.record is not None:
+                raise RuntimeError("本次叫号已经取得票据")
+            if attempt.fetching:
+                raise RuntimeError("本次叫号正在取票")
+
     def _claim(self, record: QueueCallRecord, attempt: QueueAttempt | None) -> QueueCallRecord:
-        if attempt is not None and attempt.record is not None:
-            raise RuntimeError("本次叫号已经取得票据")
         ticket = record.ticket_no
         # 授权接口、人工队列和直传共用一次认领，认领后即移除同票的人工副本。
         self._manual = deque(item for item in self._manual if item.ticket_no != ticket)
