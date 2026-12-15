@@ -103,8 +103,8 @@ app = create_app(
 | POST | `/api/hall/query` | WH-B1 问答（经状态机，含 TTS 播报） |
 | POST | `/api/queue/manual` / `/api/queue/next` | WH-B2 人工录入 / 叫下一号 |
 | GET | `/api/queue/status` | 双源状态及待工作人员核对的票据 |
-| POST | `/api/queue/retry/{ticket_no}` | 工作人员确认上一轮未完成播报后重试 |
-| POST | `/api/queue/resolve/{ticket_no}` | 工作人员确认未确认票已在现场播报后结案 |
+| POST | `/api/queue/retry/{ticket_no}` | 确认该轮未完成播报后重试，提交最新待核对票的 `round_id` |
+| POST | `/api/queue/resolve/{ticket_no}` | 确认该轮已在现场播报后结案，提交最新待核对票的 `round_id` |
 | GET | `/api/audit/recent` · POST `/api/audit/sync` | 日志查询与手动补传 |
 | POST | `/api/audit/review/{event_id}/ack` | 记录工作人员已查看；重复提交返回已确认 |
 | POST | `/api/estop` · `/api/recovery` | 急停与人工确认恢复（仅经编排器公开方法） |
@@ -118,8 +118,10 @@ app = create_app(
 - **审计自由文本脱敏**：车牌、身份证号和手机号在写入、读取及补传时掩码。咨询原文不进入新记录，
   旧记录读取时也会隐藏；旧数据库文件中的原始数据未就地改写。
 - **叫号回执**：看板从同一次同步编排调用取得已落库的审计回执。`taken` 表示取得票据，
-  `called` 与 `audio_accepted` 为真表示播报已受理。失败、中断或回执缺失的票进入当前运行进程的
-  待重试列表，由工作人员先核对设备后重试。成功票在去重窗口内不会重复播报。
+  `called` 表示叫号已完成，`audio_accepted` 为真表示播报已受理。静音模式的叫号显示「仅屏显」，
+  `audio_mode` 为 `muted_display_only`，`audio_accepted` 为空。
+  失败、中断或回执缺失的票进入当前进程的待核对列表。工作人员核对后一并提交票号和列表中的轮次，
+  列表已换轮时返回 409 并提示刷新。成功票在去重窗口内不会重复播报。
   播报状态未确认的票可由工作人员在现场确认已播报后结案。结案先写审计，再移出票据并计入已叫去重，全程不触发播报。
   组装看板和编排器时须使用同一实例的 `DualSourceQueueService` 与 `SQLiteAuditLogStore`。
   进程重启前请核对待重试票据，避免丢失临时队列。

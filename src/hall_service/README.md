@@ -46,7 +46,9 @@ queue = DualSourceQueueService(
 
 `data/approved_kb.yaml` 标有 `demo_only: true`。无参调用 `load_default_knowledge_base()`
 只用于演示与单测。正式装配请用 `load_default_knowledge_base("/path/to/approved")`。
-将业务部门审核通过的条目放到独立目录，补齐审核人、ISO 日期并把各条目的 `status` 置为 `approved`。
+将业务部门审核通过的条目放到独立目录，补齐审核人和 `YYYY-MM-DD` 日期，把各条目的 `status` 置为 `approved`。
+同一知识库的 `doc_id` 必须唯一。已审核条目可填写 `offline_audio_file`（如 `hall/renew.wav`），
+明确命中时交给编排层播放。低置信度、歧义和越界转人工使用编排层配置的兜底音频。
 缺少有效审核记录与仍标待审的口径不会入索引。
 没有正式条目时统一转人工。
 `answer` 建议 ≤120 字，与 `checklist`、`window_hint` 合计控制在 1000 字节内。

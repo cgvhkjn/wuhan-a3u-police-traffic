@@ -69,6 +69,13 @@ _DEFAULT_SEMANTIC_THRESHOLD = 0.70
 _DEFAULT_SEMANTIC_MARGIN = 0.06
 
 
+class _KnowledgeLoader(yaml.SafeLoader):
+    """保留审核日期原始文本，与加引号的日期使用相同校验。"""
+
+
+_KnowledgeLoader.add_constructor("tag:yaml.org,2002:timestamp", _KnowledgeLoader.construct_scalar)
+
+
 class KnowledgeDoc(BaseModel):
     """一条经审核的车管业务知识条目。"""
 
@@ -83,6 +90,7 @@ class KnowledgeDoc(BaseModel):
     approved_at: str = ""
     status: Literal["approved", "draft", "retired"] = "draft"
     requires_human_review: bool = False
+    offline_audio_file: str = ""
 
     @field_validator("doc_id", "title", "answer")
     @classmethod
@@ -295,6 +303,9 @@ class ApprovedKnowledgeBase:
         semantic_margin: float = _DEFAULT_SEMANTIC_MARGIN,
     ) -> None:
         approved = [d for d in docs if d.status == "approved"]
+        duplicate_ids = sorted(doc_id for doc_id, count in Counter(d.doc_id for d in docs).items() if count > 1)
+        if duplicate_ids:
+            raise ValueError("知识库条目 ID 重复：" + "、".join(duplicate_ids))
         self._docs = {d.doc_id: d for d in approved}
         self._threshold_default = threshold
         self._semantic_threshold = semantic_threshold
@@ -339,7 +350,7 @@ class ApprovedKnowledgeBase:
 
     @staticmethod
     def _read_yaml(path: Path, allow_demo: bool) -> list[KnowledgeDoc]:
-        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        data = yaml.load(path.read_text(encoding="utf-8"), Loader=_KnowledgeLoader) or {}
         if isinstance(data, dict) and data.get("demo_only") and not allow_demo:
             return []
         raw_docs = data.get("documents", []) if isinstance(data, dict) else data
@@ -432,6 +443,7 @@ class ApprovedKnowledgeBase:
             checklist_items=list(doc.checklist),
             needs_human_review=False,
             fallback_reason="",
+            offline_audio_file=doc.offline_audio_file.strip(),
         )
 
     # ---- 内部工具 ---------------------------------------------------------
@@ -537,4 +549,4 @@ def _has_review_record(doc: KnowledgeDoc) -> bool:
         reviewed_on = date.fromisoformat(doc.approved_at)
     except ValueError:
         return False
-    return reviewed_on <= date.today()
+    return reviewed_on.isoformat() == doc.approved_at and reviewed_on <= date.today()

@@ -18,10 +18,11 @@ from collections import deque
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+from uuid import uuid4
 
 from contracts.models import QueueCallRecord, QueueSource
 
@@ -58,6 +59,16 @@ class QueueAttempt:
     require_receipt: bool = False
     settled_retry_reason: RetryReason | None = None
     fetching: bool = False
+    retry_round_id: str | None = None
+    round_id: str = field(default_factory=lambda: uuid4().hex)
+
+
+@dataclass(frozen=True)
+class PendingQueueRetry:
+    record: QueueCallRecord
+    status: RetryReason
+    round_id: str
+    audit_event_id: str | None
 
 
 def _default_clock() -> int:
@@ -100,7 +111,7 @@ class DualSourceQueueService:
         # 保存原始事件时间和本机接收时间，异源时钟偏差不影响去重。
         self._recent: dict[str, tuple[int, int]] = {}
         self._in_flight: dict[str, QueueAttempt] = {}
-        self._retry: dict[str, tuple[QueueCallRecord, RetryReason]] = {}
+        self._retry: dict[str, PendingQueueRetry] = {}
         self._attempt: ContextVar[QueueAttempt | None] = ContextVar("queue_attempt", default=None)
         self._lock = threading.RLock()
         self.last_source: QueueSource | None = None
@@ -116,8 +127,11 @@ class DualSourceQueueService:
             self._assert_unclaimed(attempt)
             if attempt is not None:
                 if attempt.retry_ticket is not None:
-                    retry = self._retry.pop(attempt.retry_ticket, None)
-                    return self._claim(retry[0], attempt) if retry is not None else None
+                    retry = self._retry_for_round(attempt.retry_ticket, attempt.retry_round_id)
+                    if retry is None:
+                        return None
+                    del self._retry[attempt.retry_ticket]
+                    return self._claim(retry.record, attempt)
                 # 授权接口在锁外拉取，同一次认领期间仍只允许一个调用取票。
                 attempt.fetching = True
         try:
@@ -183,23 +197,32 @@ class DualSourceQueueService:
 
     @contextmanager
     def track_attempt(
-        self, retry_ticket: str | None = None, *, require_receipt: bool = False
+        self, retry_ticket: str | None = None, *, require_receipt: bool = False,
+        retry_round_id: str | None = None,
     ) -> Iterator[QueueAttempt]:
         """跟踪本次同步叫号，嵌套调用共享认领，最外层退出后保留未确认票。"""
         current = self._attempt.get()
         if current is not None:
-            if retry_ticket is not None and retry_ticket != current.retry_ticket:
+            if retry_ticket is not None and (
+                retry_ticket != current.retry_ticket or retry_round_id != current.retry_round_id
+            ):
                 raise RuntimeError("同一次叫号不能切换待重试票号")
             yield current
             return
 
-        attempt = QueueAttempt(retry_ticket=retry_ticket, require_receipt=require_receipt)
+        attempt = QueueAttempt(
+            retry_ticket=retry_ticket, require_receipt=require_receipt, retry_round_id=retry_round_id,
+        )
         token = self._attempt.set(attempt)
         try:
             yield attempt
         finally:
             self._attempt.reset(token)
-            self.finish_attempt(attempt, retry_reason="UNCONFIRMED")
+            with self._lock:
+                self._settle_attempt(
+                    attempt, retry_reason=attempt.settled_retry_reason or "UNCONFIRMED",
+                    audit_event_id=None,
+                )
 
     def claim_manual_call(self, manual_call: QueueCallRecord) -> QueueCallRecord | None:
         """在本次叫号中认领直传票，已占用、待核对或近期已叫票返回空。"""
@@ -227,40 +250,70 @@ class DualSourceQueueService:
 
     def finish_attempt(
         self, attempt: QueueAttempt, *, retry_reason: RetryReason | None,
-        receipt_confirmed: bool = False,
+        receipt_confirmed: bool = False, audit_event_id: str | None = None,
     ) -> None:
         """按本次已落库回执结算一次，保留已认领票给上层读取。"""
         with self._lock:
-            record = attempt.record
-            if record is None or self._in_flight.get(record.ticket_no) is not attempt:
-                return
             # 看板在同步调用返回后用同次 SQLite 回执核对播报结果。
-            if attempt.require_receipt and retry_reason in (None, "AUDIO_FAIL") and not receipt_confirmed:
+            if attempt.require_receipt and not receipt_confirmed:
+                record = attempt.record
+                if (
+                    retry_reason in ("INTERRUPTED", "UNCONFIRMED")
+                    and record is not None
+                    and self._in_flight.get(record.ticket_no) is attempt
+                ):
+                    attempt.settled_retry_reason = retry_reason
                 return
-            del self._in_flight[record.ticket_no]
-            if retry_reason is None:
-                self._mark_called(record)
-            else:
-                self._retry[record.ticket_no] = (record, retry_reason)
-            attempt.settled_retry_reason = retry_reason
+            self._settle_attempt(attempt, retry_reason=retry_reason, audit_event_id=audit_event_id)
+
+    def _settle_attempt(
+        self, attempt: QueueAttempt, *, retry_reason: RetryReason | None, audit_event_id: str | None,
+    ) -> None:
+        record = attempt.record
+        if record is None or self._in_flight.get(record.ticket_no) is not attempt:
+            return
+        del self._in_flight[record.ticket_no]
+        if retry_reason is None:
+            self._mark_called(record)
+        else:
+            self._retry[record.ticket_no] = PendingQueueRetry(
+                record, retry_reason, attempt.round_id, audit_event_id,
+            )
+        attempt.settled_retry_reason = retry_reason
 
     def resolve_retry(
         self, ticket_no: str, persist_resolution: Callable[[QueueCallRecord], None]
     ) -> QueueCallRecord | None:
         """现场确认未确认票已播报。审计持久化后再结案并纳入去重。"""
+        return self.resolve_retry_round(
+            ticket_no, None, lambda pending: persist_resolution(pending.record),
+        )
+
+    def resolve_retry_round(
+        self, ticket_no: str, round_id: str | None,
+        persist_resolution: Callable[[PendingQueueRetry], None],
+    ) -> QueueCallRecord | None:
         with self._lock:
-            pending = self._retry.get(ticket_no)
+            pending = self._retry_for_round(ticket_no, round_id)
             if pending is None:
                 return None
-            record, reason = pending
-            if reason != "UNCONFIRMED":
+            if pending.status != "UNCONFIRMED":
                 raise QueueValidationError("只有播报状态未确认的票据支持人工结案")
-            persist_resolution(record)
-            self._mark_called(record)
+            persist_resolution(pending)
+            self._mark_called(pending.record)
             del self._retry[ticket_no]
-            return record
+            return pending.record
+
+    def _retry_for_round(self, ticket_no: str, round_id: str | None) -> PendingQueueRetry | None:
+        pending = self._retry.get(ticket_no)
+        if pending is not None and round_id is not None and round_id != pending.round_id:
+            raise QueueValidationError("待核对票据的轮次已变化，请刷新后重新核对")
+        return pending
 
     def pending_retries(self) -> list[tuple[QueueCallRecord, RetryReason]]:
+        return [(pending.record, pending.status) for pending in self.pending_retry_details()]
+
+    def pending_retry_details(self) -> list[PendingQueueRetry]:
         with self._lock:
             return list(self._retry.values())
 
@@ -310,7 +363,15 @@ class DualSourceQueueService:
         if not isinstance(payload, dict):
             return None
         body = payload.get("data") if isinstance(payload.get("data"), dict) else payload
-        ticket = str(body.get("ticket_no") or body.get("ticketNo") or "").strip()
+        raw_ticket = body.get("ticket_no")
+        if raw_ticket is None or raw_ticket == "":
+            raw_ticket = body.get("ticketNo")
+        if raw_ticket is None:
+            return None
+        if not isinstance(raw_ticket, str):
+            self.last_error = "授权接口返回的票号必须是字符串，已丢弃"
+            return None
+        ticket = raw_ticket.strip()
         window = str(body.get("window_id") or body.get("windowId") or "").strip()
         if not ticket or not window:
             return None

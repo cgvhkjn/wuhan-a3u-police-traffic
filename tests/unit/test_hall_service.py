@@ -85,12 +85,12 @@ def test_hybrid_kb_withholds_checklist_when_high_scores_tie() -> None:
     docs = [
         KnowledgeDoc(
             doc_id="expiry", title="到期换领", question="换证", tags=["换证"],
-            answer="期满换领说明。", status="approved",
+            answer="期满换领说明。", status="approved", offline_audio_file="hall/expiry.wav",
         ),
         KnowledgeDoc(
             doc_id="review", title="破损换领", question="换证", tags=["换证"],
             answer="破损换领说明。", checklist=["原证件"], status="approved",
-            requires_human_review=True,
+            requires_human_review=True, offline_audio_file="hall/review.wav",
         ),
     ]
     kb = ApprovedKnowledgeBase(docs, embedder=lambda _text: [1.0, 0.0])
@@ -100,6 +100,7 @@ def test_hybrid_kb_withholds_checklist_when_high_scores_tie() -> None:
     assert "多项业务" in result.fallback_reason
     assert set(result.matched_doc_ids) == {"expiry", "review"}
     assert result.checklist_items == []
+    assert result.offline_audio_file == ""
 
 
 def test_kb_preserves_exact_title_advantage_above_confidence_cap() -> None:
@@ -169,6 +170,35 @@ def test_formal_kb_requires_review_record(tmp_path) -> None:
     assert kb.doc_count == 1 and kb.skipped_count == 1
     assert _ask(kb, "服务大厅怎么走").matched_doc_ids == ["valid"]
     assert _ask(kb, "特殊业务").needs_human_review
+
+
+def test_formal_kb_reads_iso_yaml_date_and_rejects_duplicate_ids(tmp_path) -> None:
+    path = tmp_path / "approved.yaml"
+    content = (
+        "- doc_id: guide\n"
+        "  title: 大厅导览\n"
+        "  question: 大厅导览\n"
+        "  answer: 请到咨询台。\n"
+        "  status: approved\n"
+        "  approved_by: 演练审核员\n"
+        "  approved_at: 2026-01-01\n"
+        "  offline_audio_file: hall/guide.wav\n"
+    )
+    path.write_text(content, encoding="utf-8")
+    kb = ApprovedKnowledgeBase.from_yaml_dir(tmp_path)
+    assert _ask(kb, "大厅导览").offline_audio_file == "hall/guide.wav"
+    assert _ask(kb, "能不能帮我免罚款").offline_audio_file == ""
+
+    other = tmp_path / "duplicate.yaml"
+    other.write_text(content, encoding="utf-8")
+    with pytest.raises(ValueError, match="ID 重复.*guide"):
+        ApprovedKnowledgeBase.from_yaml_dir(tmp_path)
+    other.unlink()
+
+    path.write_text(content.replace("2026-01-01", "2026-02-30"), encoding="utf-8")
+    invalid = ApprovedKnowledgeBase.from_yaml_dir(tmp_path)
+    assert invalid.doc_count == 0 and invalid.skipped_count == 1
+    assert _ask(invalid, "大厅导览").offline_audio_file == ""
 
 
 def test_case_specific_approval_reports_to_human(kb) -> None:
@@ -428,6 +458,20 @@ def test_queue_api_invalid_timestamp_falls_back_to_manual(monkeypatch) -> None:
     assert called is not None and called.source is QueueSource.MANUAL
     assert called.ticket_no == "C033"
     assert "无效时间戳" in queue.last_error
+
+
+@pytest.mark.parametrize("ticket", [12, True, ["A012"]])
+def test_queue_api_rejects_non_string_ticket(monkeypatch, ticket) -> None:
+    from io import BytesIO
+
+    payload = json.dumps({"ticketNo": ticket, "windowId": "3"}).encode()
+    monkeypatch.setattr(
+        "hall_service.queue_service._open_queue_endpoint", lambda *_a, **_kw: BytesIO(payload),
+    )
+    queue = _make_queue(api_url="http://127.0.0.1:9000/next")
+    manual = queue.submit_manual_call("A013", "3", "staff_01", 1000)
+    assert queue.fetch_next_call() is manual
+    assert "必须是字符串" in queue.last_error
 
 
 def test_queue_deduplicates_sources_with_different_event_clocks(monkeypatch) -> None:
