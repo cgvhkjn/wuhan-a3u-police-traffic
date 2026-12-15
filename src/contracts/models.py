@@ -152,6 +152,9 @@ class SiteConfig(BaseModel):
     outdoor_slope_present: bool = False
     signal_ttl_sec: float = Field(default=3.0, gt=0.0)
     prefer_offline_audio: bool = True
+    hall_audio_muted: bool = False
+    hall_fallback_audio_file: str = ""
+    hall_doc_audio_map: dict[str, str] = Field(default_factory=dict)
     dedup_window_sec: float = Field(default=10.0, ge=0.0)
     fallback_threshold: float = Field(default=0.65, ge=0.0, le=1.0)
     compliance: ComplianceConfig = Field(default_factory=ComplianceConfig)
@@ -242,6 +245,7 @@ class HallQueryResult(BaseModel):
     checklist_items: list[str] = Field(default_factory=list)
     needs_human_review: bool = False
     fallback_reason: str = ""
+    offline_audio_file: str = ""
 
 
 class QueueCallRecord(BaseModel):

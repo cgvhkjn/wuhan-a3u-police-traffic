@@ -31,6 +31,7 @@ from contracts.models import (
 from contracts.ports import (
     AuditLogPort,
     HallKnowledgePort,
+    OfflineSpeechAssetPort,
     PerceptionPort,
     QueueCallPort,
     RobotAudioPort,
@@ -85,6 +86,7 @@ class MissionOrchestrator:
         queue_port: QueueCallPort | None = None,
         perception_port: PerceptionPort | None = None,
         timing_advisor_port: TrafficTimingAdvisorPort | None = None,
+        offline_speech_port: OfflineSpeechAssetPort | None = None,
         offline_timing_plans: list[TimingPlanOption] | None = None,
         vision_action_map: dict[EventType, str] | None = None,
         clock_ms_fn: Callable[[], int] | None = None,
@@ -102,6 +104,7 @@ class MissionOrchestrator:
         self._queue = queue_port
         self._perception = perception_port
         self._timing_advisor = timing_advisor_port
+        self._offline_speech = offline_speech_port
         self._timing_plans = list(offline_timing_plans or [])
         self._vision_action_map = (
             dict(vision_action_map) if vision_action_map is not None else dict(DEFAULT_VISION_ACTION_MAP)
@@ -514,6 +517,8 @@ class MissionOrchestrator:
             "audit_log": _safe_health(self._audit.health_check),
             "perception": _safe_health(self._perception.health_check) if self._perception else True,
         }
+        if self._offline_speech is not None:
+            checks["offline_speech"] = _safe_health(self._offline_speech.health_check)
         details = {k: ("OK" if v else "FAILED") for k, v in checks.items()}
         if safety_reason:
             if not estop_clear:
@@ -1070,6 +1075,28 @@ class MissionOrchestrator:
                 return unit
         return None
 
+    def _resolve_hall_offline_audio(self, res: HallQueryResult) -> str:
+        """按方案 A1 解析大厅问答 HDU 本地离线音频文件名（异常安全降级为空串）。"""
+        explicit = (res.offline_audio_file or "").strip()
+        if explicit:
+            return explicit
+        if res.needs_human_review:
+            fallback_cfg = self.config.hall_fallback_audio_file.strip()
+            if fallback_cfg:
+                return fallback_cfg
+        elif len(res.matched_doc_ids) == 1:
+            mapped = self.config.hall_doc_audio_map.get(res.matched_doc_ids[0], "").strip()
+            if mapped:
+                return mapped
+        if self._offline_speech is not None:
+            try:
+                resolved = self._offline_speech.resolve_hall_answer_audio(res)
+                if isinstance(resolved, str) and resolved.strip():
+                    return resolved.strip()
+            except Exception:
+                return ""
+        return ""
+
     def handle_hall_query(self, req: HallQueryRequest) -> HallQueryResult:
         """车管大厅窗口业务辅助办理（WH-B1）：仅依据审核知识库答复，越界必转人工。"""
         with self._lock:
@@ -1086,6 +1113,12 @@ class MissionOrchestrator:
         res = hall_kb.query_approved_kb(req, threshold=self.config.fallback_threshold)
         if res.needs_human_review or res.confidence < self.config.fallback_threshold:
             fallback_text = "该事项涉及人工审核或超出当前审核知识库范围，请前往咨询台由工作人员为您办理确认。"
+            # 低分命中的文档音频严禁用于越界兜底；仅保留原生转人工结果携带的兜底音频或站点统一兜底音频
+            fallback_audio = (
+                (res.offline_audio_file or "").strip()
+                if res.needs_human_review
+                else ""
+            ) or self.config.hall_fallback_audio_file.strip()
             res = HallQueryResult(
                 answer_text=fallback_text,
                 confidence=res.confidence,
@@ -1093,19 +1126,26 @@ class MissionOrchestrator:
                 checklist_items=res.checklist_items,
                 needs_human_review=True,
                 fallback_reason=res.fallback_reason or "置信度低于阈值或涉及人工审核边界",
+                offline_audio_file=fallback_audio,
             )
+
+        offline_file = "" if self.config.hall_audio_muted else self._resolve_hall_offline_audio(res)
 
         with self._lock:
             self._assert_not_preempted_locked(epoch)
             self._active_publicity_phase = None
             self._scene = SceneMode.HALL_SERVICE
 
-        with self.executor.cancel_scope(lambda: self._is_preempted(epoch)):
-            ok, trace_id, audio_mode = self.executor.speak_only(
-                text=res.answer_text,
-                network_online=(self.config.network_mode == "online_lan"),
-                trace_prefix="hall_qa",
-            )
+        if self.config.hall_audio_muted:
+            ok, trace_id, audio_mode = True, "", "muted_display_only"
+        else:
+            with self.executor.cancel_scope(lambda: self._is_preempted(epoch)):
+                ok, trace_id, audio_mode = self.executor.speak_only(
+                    text=res.answer_text,
+                    offline_file=offline_file,
+                    network_online=(self.config.network_mode == "online_lan"),
+                    trace_prefix="hall_qa",
+                )
         preempted = False
         with self._lock:
             if self._state_epoch != epoch:
@@ -1125,6 +1165,14 @@ class MissionOrchestrator:
             hall_result = "UNCONFIRMED"
         else:
             hall_result = "AUDIO_FAIL"
+        hall_meta: dict[str, object] = {
+            "confidence": res.confidence,
+            "audio_mode": audio_mode,
+            "docs": res.matched_doc_ids,
+            "muted": self.config.hall_audio_muted,
+        }
+        if offline_file:
+            hall_meta["offline_file"] = offline_file
         self._log(
             now_ms=req.timestamp_ms,
             category="hall_query",
@@ -1132,7 +1180,7 @@ class MissionOrchestrator:
             result=hall_result,
             trace_id=trace_id,
             human_review_required=(res.needs_human_review or hall_result in ("AUDIO_TOO_LONG", "UNCONFIRMED")),
-            metadata={"confidence": res.confidence, "audio_mode": audio_mode, "docs": res.matched_doc_ids},
+            metadata=hall_meta,
             scene_override=scene_after,
         )
         return res
@@ -1195,6 +1243,24 @@ class MissionOrchestrator:
             if record is None:
                 return None
 
+            win = self._windows.get(record.window_id)
+            hint = win.direction_hint if win else f"请前往 {record.window_id} 号窗口等候办理"
+            win_label = win.label if win else f"{record.window_id}号窗口"
+            speech = f"请 {record.ticket_no} 号办理人前往 {win_label}，{hint}。"
+
+            # 离线叫号单文件制备（B2 字词拼接 / B1 轻量离线 TTS）放在锁外且位于派发登记前：
+            # 制备期间若触发急停/接管，下方临界区将直接按 INTERRUPTED 拦截而不下发播报。
+            offline_file = ""
+            if (not self.config.hall_audio_muted) and self._offline_speech is not None:
+                try:
+                    prepared = self._offline_speech.prepare_queue_call_audio(
+                        record, win_label, hint, speech
+                    )
+                    if isinstance(prepared, str) and prepared.strip():
+                        offline_file = prepared.strip()
+                except Exception:
+                    offline_file = ""
+
             try:
                 with self._lock:
                     self._assert_not_preempted_locked(epoch)
@@ -1214,17 +1280,16 @@ class MissionOrchestrator:
                     finish_fn(attempt, retry_reason="INTERRUPTED")
                 raise
 
-            win = self._windows.get(record.window_id)
-            hint = win.direction_hint if win else f"请前往 {record.window_id} 号窗口等候办理"
-            win_label = win.label if win else f"{record.window_id}号窗口"
-            speech = f"请 {record.ticket_no} 号办理人前往 {win_label}，{hint}。"
-
-            with self.executor.cancel_scope(lambda: self._is_preempted(epoch)):
-                ok, trace_id, audio_mode = self.executor.speak_only(
-                    text=speech,
-                    network_online=(self.config.network_mode == "online_lan"),
-                    trace_prefix=f"queue_{record.ticket_no}",
-                )
+            if self.config.hall_audio_muted:
+                ok, trace_id, audio_mode = True, "", "muted_display_only"
+            else:
+                with self.executor.cancel_scope(lambda: self._is_preempted(epoch)):
+                    ok, trace_id, audio_mode = self.executor.speak_only(
+                        text=speech,
+                        offline_file=offline_file,
+                        network_online=(self.config.network_mode == "online_lan"),
+                        trace_prefix=f"queue_{record.ticket_no}",
+                    )
             audio_unconfirmed = (not ok) and (audio_mode == "unconfirmed")
             preempted = False
             try:
@@ -1250,7 +1315,17 @@ class MissionOrchestrator:
                 if record.source == QueueSource.MANUAL
                 else "授权测试叫号接口推送"
             )
+            if self.config.hall_audio_muted:
+                annotation += "（现场静音避让，仅大屏展示）"
             result_code = "CALLED" if ok else ("UNCONFIRMED" if audio_unconfirmed else "AUDIO_FAIL")
+            queue_meta: dict[str, object] = {
+                "source": record.source.value,
+                "window_id": record.window_id,
+                "audio_mode": audio_mode,
+                "muted": self.config.hall_audio_muted,
+            }
+            if offline_file:
+                queue_meta["offline_file"] = offline_file
             entry = AuditLogEntry(
                 event_id=f"evt_{uuid.uuid4().hex[:12]}",
                 timestamp_ms=now_ms,
@@ -1262,7 +1337,7 @@ class MissionOrchestrator:
                 trace_id=trace_id,
                 human_review_required=audio_unconfirmed,
                 human_annotation=annotation,
-                metadata={"source": record.source.value, "window_id": record.window_id, "audio_mode": audio_mode},
+                metadata=queue_meta,
             )
             persisted = bool(self._audit.append_event(entry))
             if use_tracking and attempt is not None and persisted:

@@ -69,6 +69,24 @@ def load_site_config(path: str | Path) -> SiteConfig:
         pub.get("prefer_offline_audio", True),
         "traffic_publicity.prefer_offline_audio",
     )
+    hall_audio_muted = _require_strict_bool(
+        hall.get("audio_muted", False),
+        "hall_service.audio_muted",
+    )
+    hall_fallback_audio_raw = hall.get("fallback_audio_file", "")
+    if not isinstance(hall_fallback_audio_raw, str):
+        raise ValueError("配置字段 hall_service.fallback_audio_file 必须为字符串")
+    hall_doc_audio_raw = hall.get("doc_audio_map", {})
+    if hall_doc_audio_raw is None:
+        hall_doc_audio_raw = {}
+    hall_doc_audio_map_raw = _require_mapping(hall_doc_audio_raw, "hall_service.doc_audio_map")
+    hall_doc_audio_map: dict[str, str] = {}
+    for doc_id, audio_file in hall_doc_audio_map_raw.items():
+        if not isinstance(doc_id, str) or not doc_id.strip():
+            raise ValueError("配置字段 hall_service.doc_audio_map 的键必须为非空字符串 doc_id")
+        if not isinstance(audio_file, str) or not audio_file.strip():
+            raise ValueError(f"配置字段 hall_service.doc_audio_map[{doc_id!r}] 必须为非空音频文件名")
+        hall_doc_audio_map[doc_id.strip()] = audio_file.strip()
 
     windows_raw = hall.get("windows", [])
     if not isinstance(windows_raw, list):
@@ -84,6 +102,9 @@ def load_site_config(path: str | Path) -> SiteConfig:
         outdoor_slope_present=outdoor_slope,
         signal_ttl_sec=pub.get("signal_ttl_sec", 3.0),
         prefer_offline_audio=prefer_offline,
+        hall_audio_muted=hall_audio_muted,
+        hall_fallback_audio_file=hall_fallback_audio_raw.strip(),
+        hall_doc_audio_map=hall_doc_audio_map,
         dedup_window_sec=perc.get("dedup_window_sec", 10.0),
         fallback_threshold=hall.get("fallback_threshold", 0.65),
         compliance=ComplianceConfig(**comp_raw),

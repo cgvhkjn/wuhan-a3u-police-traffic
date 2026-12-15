@@ -43,6 +43,9 @@ hall_service:
   knowledge_base_path: "configs/hall_kb_approved.yaml"
   fallback_threshold: 0.65
   queue_source: "manual" # api | manual
+  audio_muted: false # 现场静音避让开关（true 时大厅问答/叫号仅大屏展示与留痕，避免与大厅原有广播冲突）
+  fallback_audio_file: "" # 可选：越界转人工通用离线音频（HDU 本地 16kHz 单声道 .wav/.pcm，如 hall_fallback_human.wav）
+  doc_audio_map: {} # 可选：按审核 doc_id 映射 HDU 本地预置离线音频文件（方案 A1）
   windows:
     - window_id: "W01"
       label: "1号综合业务窗口"

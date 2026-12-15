@@ -1676,3 +1676,217 @@ def test_tts_timeout_never_falls_back_and_hall_query_respects_1024_byte_limit():
     assert len(sent_texts) == 1  # 未截断强发
     assert ports2["audit"].order[-1].result == "AUDIO_TOO_LONG"
     assert ports2["audit"].order[-1].human_review_required is True
+
+
+def test_offline_hall_qa_audio_resolution_and_low_conf_isolation():
+    """方案 A1：离线无网下大厅问答按审核音频/站点映射走 PlayMediaFile，低分转人工绝不误播文档音频。"""
+    from contracts.models import HallQueryRequest, HallQueryResult
+
+    orch, ports = _make_orch()
+    orch.config.network_mode = "offline_lan"
+    orch.config.prefer_offline_audio = True
+    orch.config.hall_fallback_audio_file = "hall/fallback_human.wav"
+    orch.config.hall_doc_audio_map = {"doc_renew": "hall/doc_renew.wav"}
+
+    # 模拟纯离线现场：play_tts 不可用
+    ports["audio"].play_tts = lambda text, trace_id, domain="wuhan_traffic": (False, trace_id)
+
+    class _DynamicKB:
+        def __init__(self) -> None:
+            self.next_res: HallQueryResult | None = None
+
+        def query_approved_kb(self, req: HallQueryRequest, threshold: float) -> HallQueryResult:
+            assert self.next_res is not None
+            return self.next_res
+
+    kb = _DynamicKB()
+    orch._hall_kb = kb
+
+    # 1. 结果直接带 offline_audio_file -> 直接走 PlayMediaFile 成功
+    kb.next_res = HallQueryResult(
+        answer_text="期满换证请带身份证和体检证明。",
+        confidence=0.95,
+        matched_doc_ids=["doc_direct"],
+        needs_human_review=False,
+        offline_audio_file="hall/doc_direct.wav",
+    )
+    orch.handle_hall_query(HallQueryRequest(query_text="期满换证", timestamp_ms=100_000))
+    assert ports["audio"].media_calls[-1][0] == "hall/doc_direct.wav"
+    assert ports["audit"].order[-1].result == "ANSWERED"
+    assert ports["audit"].order[-1].metadata["audio_mode"] == "offline_media"
+    assert ports["audit"].order[-1].metadata["offline_file"] == "hall/doc_direct.wav"
+
+    # 2. 结果未带 offline_audio_file 但唯一 doc_id 在站点 hall_doc_audio_map 中 -> 走站点映射离线音频
+    kb.next_res = HallQueryResult(
+        answer_text="换证请前往1号窗口。",
+        confidence=0.90,
+        matched_doc_ids=["doc_renew"],
+        needs_human_review=False,
+    )
+    orch.handle_hall_query(HallQueryRequest(query_text="换证窗口", timestamp_ms=101_000))
+    assert ports["audio"].media_calls[-1][0] == "hall/doc_renew.wav"
+    assert ports["audit"].order[-1].result == "ANSWERED"
+
+    # 3. 命中低分文档（含 offline_audio_file）被编排转人工 -> 绝不误播文档音频，改播统一兜底音频
+    kb.next_res = HallQueryResult(
+        answer_text="不确定的答复",
+        confidence=0.20,
+        matched_doc_ids=["doc_renew"],
+        needs_human_review=False,
+        offline_audio_file="hall/doc_renew.wav",
+    )
+    res_low = orch.handle_hall_query(HallQueryRequest(query_text="特殊行政复议", timestamp_ms=102_000))
+    assert res_low.needs_human_review is True
+    assert res_low.offline_audio_file == "hall/fallback_human.wav"
+    assert ports["audio"].media_calls[-1][0] == "hall/fallback_human.wav"
+    assert ports["audit"].order[-1].result == "FALLBACK_HUMAN"
+
+    # 4. OfflineSpeechAssetPort 抛异常 -> 安全降级，无音频时记 AUDIO_FAIL 而不崩状态机
+    class _BrokenAssetPort:
+        def resolve_hall_answer_audio(self, result: HallQueryResult) -> str:
+            raise RuntimeError("hdu storage timeout")
+
+        def prepare_queue_call_audio(self, record, window_label: str, direction_hint: str, speech_text: str) -> str:
+            raise RuntimeError("hdu storage timeout")
+
+        def health_check(self) -> bool:
+            return True
+
+    orch._offline_speech = _BrokenAssetPort()
+    kb.next_res = HallQueryResult(
+        answer_text="未预录音频的新增问答。",
+        confidence=0.92,
+        matched_doc_ids=["doc_unmapped"],
+        needs_human_review=False,
+    )
+    orch.handle_hall_query(HallQueryRequest(query_text="新增业务", timestamp_ms=103_000))
+    assert ports["audit"].order[-1].result == "AUDIO_FAIL"
+
+
+def test_offline_queue_call_asset_preparation_h02_and_preemption():
+    """方案 B2/B1：离线叫号通过 OfflineSpeechAssetPort 制备单文件走 PlayMediaFile，制备期间急停按 INTERRUPTED 拦截。"""
+    from contextlib import contextmanager
+    from dataclasses import dataclass
+
+    @dataclass
+    class _Attempt:
+        record: QueueCallRecord | None = None
+        settled_retry_reason: str | None = None
+
+    class _TrackQueue:
+        def __init__(self, items: list[QueueCallRecord]) -> None:
+            self.items = list(items)
+            self.finished: list[str | None] = []
+
+        @contextmanager
+        def track_attempt(self):
+            yield _Attempt()
+
+        def claim_manual_call(self, record: QueueCallRecord) -> QueueCallRecord:
+            return record
+
+        def fetch_next_call(self) -> QueueCallRecord | None:
+            return self.items.pop(0) if self.items else None
+
+        def submit_manual_call(self, ticket_no: str, window_id: str, operator_id: str, timestamp_ms: int) -> QueueCallRecord:
+            return QueueCallRecord(ticket_no=ticket_no, window_id=window_id, source=QueueSource.MANUAL, timestamp_ms=timestamp_ms, operator_id=operator_id)
+
+        def finish_attempt(self, attempt: _Attempt, retry_reason: str | None = None) -> None:
+            attempt.settled_retry_reason = retry_reason
+            self.finished.append(retry_reason)
+
+    orch, ports = _make_orch()
+    orch.config.network_mode = "offline_lan"
+    orch.config.prefer_offline_audio = True
+    ports["audio"].play_tts = lambda text, trace_id, domain="wuhan_traffic": (False, trace_id)
+
+    prepared_calls: list[tuple[str, str]] = []
+
+    class _OfflineQueueAssetPort:
+        def __init__(self) -> None:
+            self.on_prepare = None
+
+        def resolve_hall_answer_audio(self, result) -> str:
+            return ""
+
+        def prepare_queue_call_audio(self, record: QueueCallRecord, window_label: str, direction_hint: str, speech_text: str) -> str:
+            prepared_calls.append((record.ticket_no, window_label))
+            if self.on_prepare is not None:
+                self.on_prepare()
+            return f"queue/call_{record.ticket_no}.wav"
+
+        def health_check(self) -> bool:
+            return True
+
+    asset_port = _OfflineQueueAssetPort()
+    orch._offline_speech = asset_port
+    rec1 = QueueCallRecord(ticket_no="A109", window_id="W01", source=QueueSource.MANUAL, timestamp_ms=110_000, operator_id="op1")
+    rec2 = QueueCallRecord(ticket_no="A110", window_id="W01", source=QueueSource.MANUAL, timestamp_ms=111_000, operator_id="op1")
+    queue = _TrackQueue([rec1, rec2])
+    orch._queue = queue
+
+    # 1. 正常离线叫号：单文件制备后单次调用 PlayMediaFile，成功结算
+    got = orch.handle_queue_call(now_ms=110_100)
+    assert got == rec1
+    assert prepared_calls[-1][0] == "A109"
+    assert ports["audio"].media_calls[-1][0] == "queue/call_A109.wav"
+    assert ports["audit"].order[-1].result == "CALLED"
+    assert ports["audit"].order[-1].metadata["audio_mode"] == "offline_media"
+    assert ports["audit"].order[-1].metadata["offline_file"] == "queue/call_A109.wav"
+    assert queue.finished == [None]
+
+    # 2. 制备期间发生急停：临界区拦截按 INTERRUPTED 结算，绝不发 PlayMediaFile 也不误标 UNCONFIRMED
+    media_before = len(ports["audio"].media_calls)
+    asset_port.on_prepare = lambda: orch.trigger_estop(reason="制备期间急停", now_ms=111_050)
+    with pytest.raises(RuntimeError):
+        orch.handle_queue_call(now_ms=111_100)
+    assert len(ports["audio"].media_calls) == media_before
+    assert queue.finished[-1] == "INTERRUPTED"
+
+
+def test_hall_audio_muted_display_only_mode():
+    """方案 A3/B3：开启 hall_audio_muted 后大厅问答与叫号仅屏显留痕，零音频调用且兼容结算。"""
+    from contracts.models import HallQueryRequest, HallQueryResult
+
+    orch, ports = _make_orch()
+    orch.config.hall_audio_muted = True
+
+    tts_called = []
+    ports["audio"].play_tts = lambda *a, **kw: (tts_called.append(a) or (True, "t"))
+    asset_called = []
+
+    class _SpyAssetPort:
+        def resolve_hall_answer_audio(self, result) -> str:
+            asset_called.append("hall")
+            return "hall/a.wav"
+
+        def prepare_queue_call_audio(self, record, window_label: str, direction_hint: str, speech_text: str) -> str:
+            asset_called.append("queue")
+            return "queue/q.wav"
+
+        def health_check(self) -> bool:
+            return True
+
+    class _SimpleKB:
+        def query_approved_kb(self, req: HallQueryRequest, threshold: float) -> HallQueryResult:
+            return HallQueryResult(answer_text="请携带身份证。", confidence=0.95, matched_doc_ids=["d1"])
+
+    orch._offline_speech = _SpyAssetPort()
+    orch._hall_kb = _SimpleKB()
+
+    orch.handle_hall_query(HallQueryRequest(query_text="换证", timestamp_ms=120_000))
+    qa_entry = ports["audit"].order[-1]
+    assert qa_entry.result == "ANSWERED"
+    assert qa_entry.metadata["audio_mode"] == "muted_display_only"
+    assert qa_entry.metadata["muted"] is True
+
+    manual = QueueCallRecord(ticket_no="B023", window_id="W01", source=QueueSource.MANUAL, timestamp_ms=121_000, operator_id="op1")
+    orch.handle_queue_call(now_ms=121_100, manual_call=manual)
+    q_entry = ports["audit"].order[-1]
+    assert q_entry.result == "CALLED"
+    assert q_entry.metadata["audio_mode"] == "muted_display_only"
+    assert q_entry.metadata["muted"] is True
+    assert "静音避让" in q_entry.human_annotation
+    assert len(ports["audio"].media_calls) == 0
+    assert len(tts_called) == 0
+    assert len(asset_called) == 0

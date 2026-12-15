@@ -13,6 +13,7 @@ from contracts.models import SelfCheckReport
 from contracts.ports import (
     AuditLogPort,
     HallKnowledgePort,
+    OfflineSpeechAssetPort,
     PerceptionPort,
     QueueCallPort,
     RobotAudioPort,
@@ -46,6 +47,10 @@ OPTIONAL_PORTS: dict[str, tuple[type, str]] = {
     "timing_advisor_port": (TrafficTimingAdvisorPort, "尹文卓 (src/perception/)"),
 }
 
+EXTENSION_PORTS: dict[str, tuple[type, str]] = {
+    "offline_speech_port": (OfflineSpeechAssetPort, "吴鑫 (src/adapters/)"),
+}
+
 
 @dataclass(frozen=True)
 class PortBindingStatus:
@@ -71,6 +76,19 @@ def verify_port_bindings(**ports: Any) -> list[PortBindingStatus]:
             )
         )
     for name, (proto, owner) in OPTIONAL_PORTS.items():
+        obj = ports.get(name)
+        results.append(
+            PortBindingStatus(
+                name=name,
+                owner=owner,
+                required=False,
+                bound=obj is not None,
+                compliant=(True if obj is None else isinstance(obj, proto)),
+            )
+        )
+    for name, (proto, owner) in EXTENSION_PORTS.items():
+        if name not in ports:
+            continue
         obj = ports.get(name)
         results.append(
             PortBindingStatus(
@@ -117,6 +135,7 @@ def build_orchestrator_from_files(
         queue_port=ports.get("queue_port"),
         perception_port=ports.get("perception_port"),
         timing_advisor_port=ports.get("timing_advisor_port"),
+        offline_speech_port=ports.get("offline_speech_port"),
         offline_timing_plans=plans,
     )
 

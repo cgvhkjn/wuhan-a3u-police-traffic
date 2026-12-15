@@ -59,6 +59,27 @@ class RobotAudioPort(Protocol):
 
 
 @runtime_checkable
+class OfflineSpeechAssetPort(Protocol):
+    """吴鑫（src/adapters/）HDU 侧离线语音资产制备端口（问答 A1 预置映射 + 叫号 B2 拼接 / B1 轻量离线 TTS）。"""
+
+    def resolve_hall_answer_audio(self, result: HallQueryResult) -> str:
+        """解析并确认 HDU 本地可播放的大厅问答离线音频文件名；未就绪返回空串。"""
+        ...
+
+    def prepare_queue_call_audio(
+        self,
+        record: QueueCallRecord,
+        window_label: str,
+        direction_hint: str,
+        speech_text: str,
+    ) -> str:
+        """为动态叫号制备单个 16kHz 单声道 .wav/.pcm 文件并确认落盘到 HDU 音频目录后返回文件名；失败返回空串。"""
+        ...
+
+    def health_check(self) -> bool: ...
+
+
+@runtime_checkable
 class RobotNavPort(Protocol):
     """吴鑫（src/adapters/）：对应 AimDK PncService 规划导航与任务控制。"""
 

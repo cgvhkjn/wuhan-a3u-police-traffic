@@ -187,3 +187,78 @@ def test_orchestrator_supervisor_enforces_self_check_and_fail_closed_monitoring(
     finally:
         sup.stop()
         assert sup.is_running is False
+
+
+def test_offline_speech_port_binding_self_check_and_site_config_loading(tmp_path: Path):
+    """离线语音资产端口可选装配、自检联动，以及站点 hall_service 离线语音/静音配置强校验。"""
+    import yaml
+    from orchestrator.config_loader import load_site_config
+
+    class _FakeOfflineSpeechPort:
+        def __init__(self, healthy: bool = True) -> None:
+            self.healthy = healthy
+
+        def resolve_hall_answer_audio(self, result) -> str:
+            return "hall/default.wav"
+
+        def prepare_queue_call_audio(self, record, window_label: str, direction_hint: str, speech_text: str) -> str:
+            return f"queue/{record.ticket_no}.wav"
+
+        def health_check(self) -> bool:
+            return self.healthy
+
+    # 1. 可选扩展端口契约校验（不合规对象必须拦截）与自检联动
+    with pytest.raises(TypeError, match="offline_speech_port"):
+        build_orchestrator_from_files(
+            REPO_ROOT / "configs" / "scene_template.yaml",
+            REPO_ROOT / "configs" / "approved_actions.yaml",
+            REPO_ROOT / "configs" / "traffic_timing_plans_template.yaml",
+            motion_port=FakeMotionPort(),
+            audio_port=FakeAudioPort(),
+            nav_port=FakeNavPort(),
+            safety_port=FakeSafetyPort(),
+            signal_port=FakeSignalSourcePort(SignalLampState(phase=LampPhase.RED, timestamp_ms=1000)),
+            audit_port=FakeAuditLogPort(),
+            offline_speech_port=object(),
+        )
+
+    offline_port = _FakeOfflineSpeechPort(healthy=False)
+    orch = build_orchestrator_from_files(
+        REPO_ROOT / "configs" / "scene_template.yaml",
+        REPO_ROOT / "configs" / "approved_actions.yaml",
+        REPO_ROOT / "configs" / "traffic_timing_plans_template.yaml",
+        motion_port=FakeMotionPort(),
+        audio_port=FakeAudioPort(),
+        nav_port=FakeNavPort(),
+        safety_port=FakeSafetyPort(),
+        signal_port=FakeSignalSourcePort(SignalLampState(phase=LampPhase.RED, timestamp_ms=1000)),
+        audit_port=FakeAuditLogPort(),
+        offline_speech_port=offline_port,
+    )
+    rep_fail = orch.run_self_check(now_ms=1000, operator_id="op_ryy")
+    assert rep_fail.passed is False
+    assert rep_fail.checks["offline_speech"] is False
+
+    offline_port.healthy = True
+    assert orch.confirm_recovery(operator_id="op_ryy", note="离线语音就绪", now_ms=1100) is True
+    rep_ok = orch.run_self_check(now_ms=1200, operator_id="op_ryy")
+    assert rep_ok.passed is True
+    assert rep_ok.checks["offline_speech"] is True
+
+    # 2. 站点 YAML 新增 hall_service 离线语音配置解析与严格布尔校验
+    raw = yaml.safe_load((REPO_ROOT / "configs" / "scene_template.yaml").read_text(encoding="utf-8"))
+    raw["hall_service"]["audio_muted"] = True
+    raw["hall_service"]["fallback_audio_file"] = "hall/fallback_human.wav"
+    raw["hall_service"]["doc_audio_map"] = {"kb_001": "hall/kb_001.wav"}
+    good_cfg = tmp_path / "site_good.yaml"
+    good_cfg.write_text(yaml.safe_dump(raw, allow_unicode=True), encoding="utf-8")
+    loaded = load_site_config(good_cfg)
+    assert loaded.hall_audio_muted is True
+    assert loaded.hall_fallback_audio_file == "hall/fallback_human.wav"
+    assert loaded.hall_doc_audio_map == {"kb_001": "hall/kb_001.wav"}
+
+    raw["hall_service"]["audio_muted"] = "false"
+    bad_cfg = tmp_path / "site_bad.yaml"
+    bad_cfg.write_text(yaml.safe_dump(raw, allow_unicode=True), encoding="utf-8")
+    with pytest.raises(ValueError, match="hall_service.audio_muted"):
+        load_site_config(bad_cfg)
