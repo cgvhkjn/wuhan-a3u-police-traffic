@@ -390,6 +390,49 @@ def test_tracked_direct_call_shares_settlement_with_dashboard(
             assert len(audio.tts_calls) == 2
 
 
+def test_dashboard_pushes_queue_retry_changes_to_an_open_dashboard(
+    m1_queue_runtime, dashboard_api,
+) -> None:
+    create_app, TestClient = dashboard_api
+    orch, store, queue, audio = m1_queue_runtime
+    app = create_app(orchestrator=orch, audit_store=store, queue_service=queue, live_interval_s=0.5)
+    client_options = {"base_url": "http://localhost", "client": ("127.0.0.1", 50000)}
+    with (
+        TestClient(app, **client_options) as viewer,
+        TestClient(app, **client_options) as operator,
+        viewer.websocket_connect("ws://localhost/ws/live") as live,
+    ):
+        assert live.receive_json()["queue_status"]["pending_retries"] == []
+
+        window_id = orch.config.windows[0].window_id
+        submitted = operator.post(
+            "/api/queue/manual", json={"ticket_no": "A123", "window_id": window_id, "operator_id": "staff_01"}
+        )
+        assert submitted.status_code == 200, submitted.text
+        record = orch.handle_queue_call(now_ms=submitted.json()["timestamp_ms"])
+        assert record is not None and record.ticket_no == "A123"
+        status = operator.get("/api/queue/status").json()
+        assert [(item["ticket_no"], item["status"]) for item in status["pending_retries"]] == [
+            ("A123", "AUDIO_FAIL"),
+        ]
+        for _ in range(4):
+            pushed = live.receive_json()
+            if pushed["queue_status"]["pending_retries"]:
+                break
+        assert pushed["queue_status"] == status
+        assert pushed["queue_pending"] == status["pending_manual"] == 0
+
+        audio.tts_available = True
+        retried = operator.post("/api/queue/retry/A123", json={"confirmed": True})
+        assert retried.json()["status"] == "CALLED"
+        for _ in range(4):
+            pushed = live.receive_json()
+            if not pushed["queue_status"]["pending_retries"]:
+                break
+        assert pushed["queue_status"]["pending_retries"] == []
+        assert len(audio.tts_calls) == 2
+
+
 @pytest.mark.parametrize("source", [QueueSource.API, QueueSource.MANUAL])
 def test_m1_call_failure_can_be_retried_without_redialing_success(
     m1_queue_runtime, dashboard_api, monkeypatch, source,
