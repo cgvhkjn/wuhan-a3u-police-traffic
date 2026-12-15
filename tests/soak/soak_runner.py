@@ -6,8 +6,8 @@
    （availability_ratio，扣除故障/急停/接管/非预期失败不可用周期）、故障与人工介入次数；
 2. 双模式运行：
    - 虚拟时钟步进模式（默认，供 CI / `python -m pytest -v` 秒级跑完 8h 逻辑周期）；
-   - 真实墙钟挂机模式（`--realtime`，使用真实 wall-clock 时间戳、基于 `time.monotonic()`
-     的漂移补偿睡眠与超时重锚定防突发连跑，支持定时原子落盘 checkpoint 与逐通道安全停机）；
+   - 真实挂机模式（`--realtime`，以启动墙钟为锚点，基于 `time.monotonic()`
+     推进业务时戳及补偿漂移，墙钟回拨或丢失整周期时拒验并走统一停机）；
 3. 支持通过 `ports` 注入外部真实/仿真适配层，显式记录受测端口类型、按站点配置驱动巡逻、
    监测大厅/叫号业务播报失败与审计清账状态、支持 SQLite 多批循环补传与 `tracemalloc` 观测。
 
@@ -105,6 +105,23 @@ class ShutdownReceipt:
 
 class _PlannedStopFailure(RuntimeError):
     """演练未取得完整停止回执，禁止自动复位与恢复。"""
+
+
+@dataclass
+class _StrictStopPort:
+    """只为压测代理端口。先校验原始停机回执，避免执行器将非空字符串等转成 True。"""
+
+    port: Any
+
+    def __getattr__(self, name: str) -> Any:
+        method = getattr(self.port, name)
+        if name not in ("reset_motion", "stop_tts", "stop_hal_audio"):
+            return method
+
+        def confirmed(*args: Any, **kwargs: Any) -> bool:
+            return method(*args, **kwargs) is True
+
+        return confirmed
 
 
 class _TrackingSyncExecutor(SyncActionAudioExecutor):
@@ -220,6 +237,11 @@ class SoakSummary:
     unknown_duration_ms: int = 0
     expected_faults: int = 0
     confirmed_faults: int = 0
+    realtime: bool = False
+    wall_start_ms: int | None = None
+    wall_last_ms: int | None = None
+    monitored_cycles: int = 0
+    expected_executions: int = 0
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
@@ -528,7 +550,7 @@ def _safe_emergency_shutdown(
     1. 停机前按通道分别快照 `active_motion_id`、`active_trace_id`、`active_nav_task_id`
        及运行器追踪的自有导航任务列表（绝不用音频 trace 推断动作活跃）；
     2. 即使编排器或执行器在停音阶段抛错，仍逐通道独立保底调用动作复位与导航取消；
-    3. 精准捕获底层返回 `False` 或抛错，如实写入 `ShutdownReceipt`，绝不伪造成功终态。
+    3. 仅承认底层返回布尔 `True`，其余回执或抛错均如实写入 `ShutdownReceipt`，绝不伪造成功终态。
     """
     snap_motion_id: str | None = orch.executor.active_motion_id
     snap_trace_id: str | None = orch.executor.active_trace_id
@@ -552,7 +574,7 @@ def _safe_emergency_shutdown(
 
     def _obs_reset_motion(motion_id: str = "") -> bool:
         try:
-            res = bool(orig_reset_motion(motion_id))
+            res = orig_reset_motion(motion_id) is True
             observed["motion"] = ("ok", res)
             return res
         except Exception as exc:
@@ -561,7 +583,7 @@ def _safe_emergency_shutdown(
 
     def _obs_stop_tts(trace_id: str) -> bool:
         try:
-            res = bool(orig_stop_tts(trace_id))
+            res = orig_stop_tts(trace_id) is True
             observed["audio_tts"] = ("ok", res)
             return res
         except Exception as exc:
@@ -570,7 +592,7 @@ def _safe_emergency_shutdown(
 
     def _obs_stop_hal() -> bool:
         try:
-            res = bool(orig_stop_hal())
+            res = orig_stop_hal() is True
             observed["audio_hal"] = ("ok", res)
             return res
         except Exception as exc:
@@ -586,6 +608,8 @@ def _safe_emergency_shutdown(
             observed["nav"][task_id] = ("error", f"{type(exc).__name__}: {exc}")
             raise
 
+    tracker = orch.executor if isinstance(orch.executor, _TrackingSyncExecutor) else None
+    before = tracker.stop_calls if tracker is not None else 0
     orch_stop_error: str | None = None
     with ExitStack() as stack:
         _try_patch_observer(stack, motion_port, "reset_motion", _obs_reset_motion)
@@ -597,18 +621,17 @@ def _safe_emergency_shutdown(
         except Exception as exc:
             orch_stop_error = f"{type(exc).__name__}: {exc}"
 
-    # 二层观测回退：对不可动态打补丁的端口，从 _TrackingSyncExecutor 读取停机字典
-    if (
-        isinstance(orch.executor, _TrackingSyncExecutor)
-        and orch.executor.last_stop_info is not None
-    ):
-        stop_info = orch.executor.last_stop_info
+    # 编排器在调用执行器前抛错时，不能把上一次演练的回执当作本次停机证据。
+    stop_info = (
+        tracker.last_stop_info if tracker is not None and tracker.stop_calls == before + 1 else None
+    )
+    if stop_info is not None:
         if observed["motion"] is None and "motion_reset" in stop_info:
-            observed["motion"] = ("ok", bool(stop_info["motion_reset"]))
+            observed["motion"] = ("ok", stop_info["motion_reset"] is True)
         if observed["audio_hal"] is None and "hal_audio_stopped" in stop_info:
-            observed["audio_hal"] = ("ok", bool(stop_info["hal_audio_stopped"]))
+            observed["audio_hal"] = ("ok", stop_info["hal_audio_stopped"] is True)
         if observed["audio_tts"] is None and snap_trace_id and "tts_stopped" in stop_info:
-            observed["audio_tts"] = ("ok", bool(stop_info["tts_stopped"]))
+            observed["audio_tts"] = ("ok", stop_info["tts_stopped"] is True)
 
     channels: dict[str, str] = {}
     errors: list[str] = []
@@ -621,10 +644,10 @@ def _safe_emergency_shutdown(
     if motion_obs is None:
         if motion_needed:
             try:
-                ok = bool(motion_port.reset_motion(snap_motion_id or ""))
+                ok = motion_port.reset_motion(snap_motion_id or "") is True
                 channels["motion"] = "stopped" if ok else "failed"
                 if not ok:
-                    errors.append("motion.reset_motion 返回 False")
+                    errors.append("motion.reset_motion 未明确确认")
             except Exception as exc:
                 channels["motion"] = "failed"
                 errors.append(f"motion.reset_motion 异常: {type(exc).__name__}: {exc}")
@@ -636,7 +659,7 @@ def _safe_emergency_shutdown(
             channels["motion"] = "stopped"
         else:
             channels["motion"] = "failed"
-            detail = "返回 False" if kind == "ok" else str(val)
+            detail = "未明确确认" if kind == "ok" else str(val)
             errors.append(f"motion.reset_motion 失败({detail})")
 
     # 2) Audio TTS 通道独立结算与保底
@@ -644,10 +667,10 @@ def _safe_emergency_shutdown(
     if tts_obs is None:
         if snap_trace_id:
             try:
-                ok = bool(audio_port.stop_tts(snap_trace_id))
+                ok = audio_port.stop_tts(snap_trace_id) is True
                 channels["audio_tts"] = "stopped" if ok else "failed"
                 if not ok:
-                    errors.append(f"audio.stop_tts({snap_trace_id}) 返回 False")
+                    errors.append(f"audio.stop_tts({snap_trace_id}) 未明确确认")
             except Exception as exc:
                 channels["audio_tts"] = "failed"
                 errors.append(f"audio.stop_tts 异常: {type(exc).__name__}: {exc}")
@@ -659,17 +682,17 @@ def _safe_emergency_shutdown(
             channels["audio_tts"] = "stopped"
         else:
             channels["audio_tts"] = "failed"
-            detail = "返回 False" if kind == "ok" else str(val)
+            detail = "未明确确认" if kind == "ok" else str(val)
             errors.append(f"audio.stop_tts 失败({detail})")
 
     # 3) Audio HAL 通道独立结算与保底
     hal_obs = observed["audio_hal"]
     if hal_obs is None:
         try:
-            ok = bool(audio_port.stop_hal_audio())
+            ok = audio_port.stop_hal_audio() is True
             channels["audio_hal"] = "stopped" if ok else "failed"
             if not ok:
-                errors.append("audio.stop_hal_audio 返回 False")
+                errors.append("audio.stop_hal_audio 未明确确认")
         except Exception as exc:
             channels["audio_hal"] = "failed"
             errors.append(f"audio.stop_hal_audio 异常: {type(exc).__name__}: {exc}")
@@ -679,7 +702,7 @@ def _safe_emergency_shutdown(
             channels["audio_hal"] = "stopped"
         else:
             channels["audio_hal"] = "failed"
-            detail = "返回 False" if kind == "ok" else str(val)
+            detail = "未明确确认" if kind == "ok" else str(val)
             errors.append(f"audio.stop_hal_audio 失败({detail})")
 
     # 4) Nav 通道逐任务独立结算与保底（覆盖编排器活跃任务 + 运行器追踪的所有未结任务）
@@ -694,7 +717,7 @@ def _safe_emergency_shutdown(
                 kind, val = observed["nav"][tid]
                 if not (kind == "ok" and val):
                     pending_nav.append(tid)
-                    detail = "返回 False" if kind == "ok" else str(val)
+                    detail = "未明确确认" if kind == "ok" else str(val)
                     errors.append(f"nav.cancel_task({tid}) 失败({detail})")
                 continue
 
@@ -835,6 +858,32 @@ def _worken_ms_to_floored_hours(worken_ms: int) -> float:
     return ((max(0, int(worken_ms)) * 10_000) // 3_600_000) / 10_000.0
 
 
+class _CoverageFailure(RuntimeError):
+    """本轮缺少可核实的时序或巡检证据，不允许继续派发任务。"""
+
+
+class _ObservedSafety:
+    """只观测真实端口调用；不能把限频时直接返回的 poll 当作巡检。"""
+
+    def __init__(self, port: Any) -> None:
+        self.port = port
+        self.state_reads = 0
+        self.alert_reads = 0
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.port, name)
+
+    def get_emergency_state(self) -> EmergencyState:
+        state = self.port.get_emergency_state()
+        self.state_reads += 1
+        return state
+
+    def get_active_alerts(self) -> Any:
+        alerts = self.port.get_active_alerts()
+        self.alert_reads += 1
+        return alerts
+
+
 def run_soak_test(
     cfg: SoakConfig,
     *,
@@ -905,6 +954,8 @@ def run_soak_test(
             return written
 
     orch._audit = _ObservedAudit()
+    safety = _ObservedSafety(resolved_ports["safety"])
+    orch._safety = safety
 
     # 虚拟时钟模式注入确定性微抖动时钟；realtime 模式使用真实单调时钟
     skew_pattern_ms = (25.0, 45.0, 60.0, 80.0, 95.0, 110.0, 130.0, 155.0, 185.0, 220.0)
@@ -921,6 +972,12 @@ def run_soak_test(
         skew_state["base_ms"] += 1_000.0
         return val
 
+    # 只包裹本次运行的引用，不改变调用方端口或报告中的实际端口类型。
+    resolved_ports = {
+        **resolved_ports,
+        "motion": _StrictStopPort(resolved_ports["motion"]),
+        "audio": _StrictStopPort(resolved_ports["audio"]),
+    }
     tracking_executor = _TrackingSyncExecutor(
         motion_port=resolved_ports["motion"],
         audio_port=resolved_ports["audio"],
@@ -944,7 +1001,10 @@ def run_soak_test(
     mem_start_kib, _ = _read_mem_kib()
 
     try:
-        start_ms = int(wall_time_fn() * 1000) if cfg.realtime else 1_000_000
+        wall_start_ms = int(wall_time_fn() * 1000) if cfg.realtime else None
+        wall_last_ms = wall_start_ms
+        start_ms = wall_start_ms if wall_start_ms is not None else 1_000_000
+        check_start_mono = monotonic_fn() if cfg.realtime else 0.0
         self_check = orch.run_self_check(now_ms=start_ms, operator_id="soak_runner")
         if not self_check.passed:
             raise RuntimeError(f"压测启动自检失败: {self_check.details}")
@@ -979,7 +1039,8 @@ def run_soak_test(
         unexpected_failures = 0
         consecutive_failures = 0
         offline_sync_recovered_total = 0
-        safety_poll_invocations = 0
+        monitored_cycles = 0
+        expected_executions = 0
         completed_cycles = 0
         in_progress_cycle: int | None = None
         interrupted = False
@@ -993,10 +1054,53 @@ def run_soak_test(
         shutdown_receipt = ShutdownReceipt()
         last_trusted_snap: dict[str, Any] | None = None
 
-        action_busy_until_ms = start_ms
         mono_origin = monotonic_fn()
-        next_target_mono = mono_origin + cfg.step_interval_sec
+        if cfg.realtime:
+            # 自检与准备不占压测窗口；后续所有业务时间只叠加单调经过时间。
+            if not math.isfinite(mono_origin - check_start_mono) or mono_origin < check_start_mono:
+                raise ValueError("启动自检期间单调时钟异常")
+            start_ms += round((mono_origin - check_start_mono) * 1000)
+        action_busy_until_ms = start_ms
         prev_now_ms = start_ms
+        now_mono = mono_origin
+        next_target_mono = mono_origin + step_ms / 1000
+
+        def _realtime_tick(target: float, *, tail: bool = False) -> int:
+            nonlocal now_mono, wall_last_ms, next_target_mono
+            nonlocal overrun_cycles, skipped_catchup_cycles
+            now = monotonic_fn()
+            if not math.isfinite(now) or now < now_mono:
+                raise _CoverageFailure("单调时钟异常")
+            if now < target:
+                sleep_fn(target - now)
+                now = monotonic_fn()
+            elif not tail:
+                overrun_cycles += 1
+                # 业务阻塞超时后重锚，禁止突发追赶。
+                next_target_mono = now
+            if not math.isfinite(now) or now < target:
+                raise _CoverageFailure("单调时钟未覆盖目标时段")
+
+            elapsed_ms = round((now - mono_origin) * 1000)
+            logical_ms = start_ms + elapsed_ms
+            prev_wall = wall_last_ms
+            wall_now = wall_time_fn()
+            if not math.isfinite(wall_now):
+                raise _CoverageFailure("墙钟读数无效")
+            wall_last_ms = int(wall_now * 1000)
+            # 保存原始墙钟供对照，绝不用 prev+1 拼凑时间或加快轮询。
+            if prev_wall is None or wall_last_ms < prev_wall:
+                raise _CoverageFailure(f"墙钟回拨: {prev_wall} -> {wall_last_ms}")
+            if abs(wall_last_ms - logical_ms) >= min_poll_sec * 1000:
+                raise _CoverageFailure("墙钟与单调时钟偏差达到巡检最小间隔")
+            # 即便睡过头后重锚，整拍丢失也不能用窗口外的动作补齐。
+            if not tail:
+                missed = elapsed_ms // step_ms - (completed_cycles + 1)
+                if missed > 0:
+                    skipped_catchup_cycles += missed
+                    raise _CoverageFailure(f"巡检覆盖丢失 {missed} 个周期")
+            now_mono = now
+            return logical_ms
 
         def _record_unexpected(cycle_no: int, message: str) -> None:
             nonlocal unexpected_failures
@@ -1166,21 +1270,14 @@ def run_soak_test(
             done_unavail = sum(
                 1 for cid in unavailable_cycle_ids if cid <= completed_cycles
             )
-            avail_ratio = (
-                round((completed_cycles - done_unavail) / completed_cycles, 4)
-                if completed_cycles
-                else 1.0
-            )
+            # 异常终止时只报告已证实可用的比例，未测周期不算可用。
+            basis = total_cycles if run_status in ("aborted", "interrupted") else completed_cycles
+            avail_ratio = round((completed_cycles - done_unavail) / basis, 4) if basis else 0.0
             worken_ms = _confirmed_worken(elapsed_ms)
 
             actual_mono_sec = round(max(0.0, monotonic_fn() - mono_origin), 3)
             mem_cur, mem_peak = _read_mem_kib()
             mem_growth = round(mem_cur - mem_start_kib, 2) if cfg.track_memory else 0.0
-            safety_polls = int(
-                getattr(
-                    resolved_ports["safety"], "poll_calls", safety_poll_invocations
-                )
-            )
 
             raw_pending = final_snap.get("pending_audit_logs")
             pending_end: int | None = int(raw_pending) if raw_pending is not None else None
@@ -1227,7 +1324,12 @@ def run_soak_test(
                 human_review_pending_count=int(metrics["human_review_pending_count"]),
                 pending_audit_logs_end=pending_end,
                 offline_sync_recovered_total=offline_sync_recovered_total,
-                safety_polls_executed=safety_polls,
+                safety_polls_executed=safety.state_reads,
+                monitored_cycles=monitored_cycles,
+                expected_executions=expected_executions,
+                realtime=cfg.realtime,
+                wall_start_ms=wall_start_ms,
+                wall_last_ms=wall_last_ms,
                 memory_start_kib=mem_start_kib,
                 memory_end_kib=mem_cur,
                 memory_peak_kib=mem_peak,
@@ -1271,11 +1373,12 @@ def run_soak_test(
             return False
 
         def _execute_regular_workload(cycle_no: int, now_ts: int) -> None:
-            nonlocal expected_queue_calls, missing_queue_calls
+            nonlocal expected_queue_calls, missing_queue_calls, expected_executions
             nonlocal action_busy_until_ms, patrol_waypoint_idx
             nonlocal hall_audio_failures, queue_audio_failures, nav_cleanup_failures
 
             if now_ts >= action_busy_until_ms:
+                expected_executions += 1
                 phase = LampPhase.RED if cycle_no % 2 == 0 else LampPhase.GREEN
                 lamp_injected = _set_signal_lamp(
                     resolved_ports["signal"], phase, now_ts - 100
@@ -1291,6 +1394,8 @@ def run_soak_test(
                     if lamp_injected
                     else None
                 )
+                # 先封住常规重发：若调用抛错或时序非法，不能假定底层尚未受理。
+                action_busy_until_ms = math.inf
                 dec = orch.handle_traffic_publicity_step(now_ms=now_ts, command=cmd)
                 receipt = dec.receipt
                 fully_accepted = (
@@ -1308,7 +1413,22 @@ def run_soak_test(
                     dur_ms = _resolve_executed_action_duration_ms(
                         receipt, approved_actions, phase if lamp_injected else None
                     )
-                    action_busy_until_ms = max(action_busy_until_ms, now_ts + dur_ms)
+                    # 不混用执行器绝对单调时刻与站点时间。即使动作/语音时钟
+                    # 回拨，执行器仍提供单调耗时用于保护；工时仍由 S02 单列未知。
+                    delay_ms = receipt.dispatch_delay_ms
+                    if not math.isfinite(delay_ms) or delay_ms < 0:
+                        raise ValueError("宣传受理延迟无效，禁止盲目重发")
+                    guard_start_ms = now_ts + math.ceil(delay_ms)
+                    if cfg.realtime:
+                        # 覆盖执行器之外的等待，取同一压测时基下更晚的返回时点。
+                        returned = monotonic_fn()
+                        if not math.isfinite(returned) or returned < now_mono:
+                            raise ValueError("宣传受理期间单调时钟异常，禁止盲目重发")
+                        returned_ms = start_ms + math.ceil((returned - mono_origin) * 1000)
+                        guard_start_ms = max(guard_start_ms, returned_ms)
+                    action_busy_until_ms = guard_start_ms + dur_ms
+                elif not dec.executed:
+                    action_busy_until_ms = now_ts
 
                 if not fully_accepted:
                     _record_unexpected(
@@ -1457,21 +1577,9 @@ def run_soak_test(
             for cycle in range(1, total_cycles + 1):
                 in_progress_cycle = cycle
                 if cfg.realtime:
-                    now_mono = monotonic_fn()
-                    remaining = next_target_mono - now_mono
-                    if remaining > 0:
-                        sleep_fn(remaining)
-                        now_mono = monotonic_fn()
-                        next_target_mono += cfg.step_interval_sec
-                    else:
-                        overrun_cycles += 1
-                        lag = -remaining
-                        missed = int(lag // cfg.step_interval_sec)
-                        skipped_catchup_cycles += missed
-                        # 超时后重锚定下一目标节拍，禁止无睡眠突发追赶打爆 AimDK 轮询限制
-                        next_target_mono = now_mono + cfg.step_interval_sec
-                    wall_now_ms = int(wall_time_fn() * 1000)
-                    now_ms = max(prev_now_ms + 1, wall_now_ms)
+                    target = max(next_target_mono, now_mono + min_poll_sec)
+                    now_ms = _realtime_tick(target)
+                    next_target_mono += step_ms / 1000
                 else:
                     now_ms = start_ms + cycle * step_ms
                 # 实时阻塞可能令多个周期落在截止时间之后，先冻结窗口内的工时。
@@ -1482,8 +1590,14 @@ def run_soak_test(
                 failures_before_cycle = unexpected_failures
                 try:
                     # 1) 按 AimDK <= 0.2 Hz 节拍巡检安全与 HDS 告警状态
-                    orch.poll_safety_monitors(now_ms=now_ms)
-                    safety_poll_invocations += 1
+                    states, alerts = safety.state_reads, safety.alert_reads
+                    triggered = orch.poll_safety_monitors(now_ms=now_ms)
+                    # 已触发急停时编排器会直接返回，除此之外还须读到告警。
+                    if safety.state_reads == states or (
+                        not triggered and safety.alert_reads == alerts
+                    ):
+                        raise _CoverageFailure("本周期未完成实际安全巡检")
+                    monitored_cycles += 1
 
                     # 2) 若当前已被外部人工接管或处于未确认归属锁定，严禁擅自恢复或下发自动业务
                     if _is_externally_locked_or_human():
@@ -1571,6 +1685,8 @@ def run_soak_test(
                             _execute_regular_workload(cycle, now_ms)
                     else:
                         _execute_regular_workload(cycle, now_ms)
+                except _CoverageFailure:
+                    raise
                 except _PlannedStopFailure as exc:
                     _record_unexpected(cycle, str(exc))
                     run_status = "aborted"
@@ -1658,8 +1774,13 @@ def run_soak_test(
             if run_status == "running":
                 # Wait out a partial interval without scheduling an extra safety poll.
                 if cfg.realtime and trailing_ms:
-                    sleep_fn(trailing_ms / 1000)
+                    _realtime_tick(mono_origin + duration_ms / 1000, tail=True)
                 horizon_complete = True
+        except _CoverageFailure as exc:
+            run_status = "aborted"
+            failed_cycle = in_progress_cycle or completed_cycles
+            pending_shutdown_prefix = f"周期 {failed_cycle} {exc}"
+            _record_unexpected(failed_cycle, str(exc))
         except KeyboardInterrupt:
             interrupted = True
             run_status = "interrupted"
@@ -1751,6 +1872,23 @@ def evaluate_soak_acceptance(summary: SoakSummary) -> list[str]:
         violations.append(f"completed_cycles={summary.completed_cycles}/{summary.total_cycles}")
     if summary.simulated_elapsed_sec != summary.planned_duration_sec:
         violations.append(f"duration_coverage={summary.simulated_elapsed_sec}/{summary.planned_duration_sec}")
+    if summary.realtime and (
+        not math.isfinite(summary.actual_monotonic_elapsed_sec)
+        or summary.actual_monotonic_elapsed_sec < summary.planned_duration_sec
+    ):
+        violations.append(
+            f"monotonic_coverage={summary.actual_monotonic_elapsed_sec}/{summary.planned_duration_sec}"
+        )
+    if summary.skipped_catchup_cycles:
+        violations.append(f"skipped_catchup_cycles={summary.skipped_catchup_cycles}")
+    if summary.monitored_cycles != summary.total_cycles:
+        violations.append(f"monitored_cycles={summary.monitored_cycles}/{summary.total_cycles}")
+    if summary.safety_polls_executed < summary.monitored_cycles:
+        violations.append(f"safety_polls_executed={summary.safety_polls_executed}")
+    if summary.total_executions != summary.expected_executions:
+        violations.append(
+            f"execution_coverage={summary.total_executions}/{summary.expected_executions}"
+        )
     if summary.audit_write_rejections or not summary.audit_unique_writes:
         violations.append(f"audit_writes={summary.audit_unique_writes}; rejected={summary.audit_write_rejections}")
     if summary.missing_queue_calls:
