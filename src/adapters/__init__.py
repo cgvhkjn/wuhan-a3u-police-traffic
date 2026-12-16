@@ -1,6 +1,6 @@
 """A3U 硬件适配层与模拟测试源统一导出（吴鑫负责模块）。
 
-支持按 SiteConfig.mode（"hardware" | "simulation"）一键装配全部 5 个契约端口：
+支持按 SiteConfig.mode（"hardware" | "simulation"）装配五个基础端口，可另注入离线语音资产端口：
 - RobotMotionPort
 - RobotAudioPort
 - RobotNavPort
@@ -15,6 +15,7 @@ from typing import Any
 
 from contracts.models import LampPhase, SiteConfig
 from contracts.ports import (
+    OfflineSpeechAssetPort,
     RobotAudioPort,
     RobotMotionPort,
     RobotNavPort,
@@ -25,6 +26,8 @@ from .a3u_audio import A3UAudioAdapter
 from .a3u_motion import A3UMotionAdapter
 from .a3u_nav import A3UNavAdapter
 from .a3u_safety import A3USafetyAdapter, Ros2EmergencySubscriber
+from .hdu_speech import HduSpeechClient, create_hdu_server
+from .offline_speech import OfflineSpeechAdapter
 from .mock_adapters import (
     SimAudioAdapter,
     SimMotionAdapter,
@@ -45,16 +48,20 @@ class AdapterBundle:
     nav_port: RobotNavPort
     safety_port: RobotSafetyPort
     signal_port: SignalSourcePort
+    offline_speech_port: OfflineSpeechAssetPort | None = None
 
     def as_orchestrator_kwargs(self) -> dict[str, Any]:
         """转换为编排层构造函数所需的关键字参数字典。"""
-        return {
+        ports: dict[str, Any] = {
             "motion_port": self.motion_port,
             "audio_port": self.audio_port,
             "nav_port": self.nav_port,
             "safety_port": self.safety_port,
             "signal_port": self.signal_port,
         }
+        if self.offline_speech_port is not None:
+            ports["offline_speech_port"] = self.offline_speech_port
+        return ports
 
 
 def build_adapters_from_site_config(
@@ -64,6 +71,7 @@ def build_adapters_from_site_config(
     test_signal_url: str | None = None,
     initial_mock_phase: LampPhase = LampPhase.RED,
     require_motion_mode_for_health: bool = True,
+    offline_speech_port: OfflineSpeechAdapter | HduSpeechClient | None = None,
 ) -> AdapterBundle:
     """按 SiteConfig 一键装配真机（hardware）或本地仿真（simulation）适配层。
 
@@ -72,6 +80,8 @@ def build_adapters_from_site_config(
         rpc_client: 可选共享同步 RPC 客户端（测试或自定义连接池时注入）。
         test_signal_url: 可选局域网隔离测试信号灯 GET 地址；未传时使用本地 Mock 信号源。
         initial_mock_phase: 本地 Mock 信号源的初始相位。
+        offline_speech_port: 跨机注入 HduSpeechClient，同机或仿真可传 OfflineSpeechAdapter。
+            未注入时硬件端无法核验文件，拒绝离线播放。仿真保留原有纯模拟行为。
         require_motion_mode_for_health: 硬件装配默认要求自检确认 MOTION 模式。
     """
     signal_port: SignalSourcePort
@@ -83,7 +93,13 @@ def build_adapters_from_site_config(
     else:
         signal_port = MockSignalSourceAdapter(initial_phase=initial_mock_phase)
 
+    check = offline_speech_port.media_ready if offline_speech_port is not None else None
     if site_config.mode == "hardware":
+        if (
+            isinstance(offline_speech_port, HduSpeechClient)
+            and offline_speech_port.hdu_ip != site_config.aimdk.hdu_ip
+        ):
+            raise ValueError("语音制备与播放必须指向同一台 HDU")
         client = rpc_client or AimDKRpcClient(timeout_sec=1.5)
         return AdapterBundle(
             motion_port=A3UMotionAdapter(
@@ -91,7 +107,10 @@ def build_adapters_from_site_config(
                 rpc_client=client,
                 require_motion_mode_for_health=require_motion_mode_for_health,
             ),
+            offline_speech_port=offline_speech_port,
             audio_port=A3UAudioAdapter(
+                media_ready=check,
+                tts_online=site_config.network_mode == "online_lan",
                 endpoints=site_config.aimdk,
                 polling_guard=site_config.polling_guard,
                 rpc_client=client,
@@ -113,7 +132,8 @@ def build_adapters_from_site_config(
         tts_online = site_config.network_mode == "online_lan"
         return AdapterBundle(
             motion_port=SimMotionAdapter(),
-            audio_port=SimAudioAdapter(tts_online=tts_online),
+            offline_speech_port=offline_speech_port,
+            audio_port=SimAudioAdapter(tts_online=tts_online, media_ready=check),
             nav_port=SimNavAdapter(),
             safety_port=SimSafetyAdapter(),
             signal_port=signal_port,
@@ -129,7 +149,10 @@ __all__ = [
     "A3USafetyAdapter",
     "AdapterBundle",
     "AimDKRpcClient",
+    "HduSpeechClient",
     "HttpTestSignalSourceAdapter",
+    "OfflineSpeechAdapter",
+    "create_hdu_server",
     "MinIntervalGate",
     "MockSignalSourceAdapter",
     "Ros2EmergencySubscriber",

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import threading
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from contracts.models import AlertLevel, EmergencyState, HDSAlert, NavTaskState, TTSStatus
@@ -80,7 +81,14 @@ class SimMotionAdapter:
 class SimAudioAdapter:
     """本地仿真语音适配器（实现 RobotAudioPort）。"""
 
-    def __init__(self, healthy: bool = True, tts_online: bool = False) -> None:
+    def __init__(
+        self,
+        healthy: bool = True,
+        tts_online: bool = False,
+        *,
+        media_ready: Callable[[str], bool] | None = None,
+    ) -> None:
+        self._media_ready = media_ready
         self.healthy = healthy
         self.tts_online = tts_online
         self._lock = threading.Lock()
@@ -120,6 +128,8 @@ class SimAudioAdapter:
         if not self.healthy or not cleaned or not actual_trace:
             return False, trace_id
 
+        if self._media_ready is not None and self._media_ready(cleaned) is not True:
+            return False, trace_id
         with self._lock:
             self.media_history.append((cleaned, actual_trace, domain))
             self._statuses[actual_trace] = TTSStatus.PLAYING
