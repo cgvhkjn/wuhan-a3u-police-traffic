@@ -102,27 +102,53 @@ class ROS2TopicFrameSource:
         from rclpy.qos import QoSProfile, QoSHistoryPolicy, QoSReliabilityPolicy
         from sensor_msgs.msg import Image
 
-        self._rclpy = rclpy
         # 同进程可能与 src/adapters/ 共享 rclpy 上下文：先判 ok() 再 init。
         with self._context_lock:
-            if self._node is not None:
+            if self._node is not None and self._subscription is not None:
                 return
-            if not rclpy.ok():
-                rclpy.init(args=None)
-                self._owns_context = True
-            self._node = rclpy.create_node(self.node_name)
-            qos = QoSProfile(
-                history=QoSHistoryPolicy.KEEP_LAST,
-                depth=self.qos_depth,
-                reliability=QoSReliabilityPolicy.BEST_EFFORT,
-            )
-            self._subscription = self._node.create_subscription(
-                Image, self.topic, self._on_image, qos
-            )
+
+            owns_context = False
+            node = None
+            subscription = None
+            try:
+                if not rclpy.ok():
+                    rclpy.init(args=None)
+                    owns_context = True
+                node = rclpy.create_node(self.node_name)
+                qos = QoSProfile(
+                    history=QoSHistoryPolicy.KEEP_LAST,
+                    depth=self.qos_depth,
+                    reliability=QoSReliabilityPolicy.BEST_EFFORT,
+                )
+                subscription = node.create_subscription(
+                    Image, self.topic, self._on_image, qos
+                )
+            except Exception:
+                try:
+                    if subscription is not None:
+                        subscription.destroy()
+                except Exception:
+                    pass
+                try:
+                    if node is not None:
+                        node.destroy_node()
+                except Exception:
+                    pass
+                try:
+                    if owns_context and rclpy.ok():
+                        rclpy.shutdown()
+                except Exception:
+                    pass
+                raise
+
+            self._rclpy = rclpy
+            self._owns_context = owns_context
+            self._node = node
+            self._subscription = subscription
             context_key = id(rclpy)
             entry = self._context_users.get(context_key)
             if entry is None:
-                self._context_users[context_key] = (rclpy, 1, self._owns_context)
+                self._context_users[context_key] = (rclpy, 1, owns_context)
             else:
                 self._context_users[context_key] = (rclpy, entry[1] + 1, entry[2])
             self._context_registered = True
