@@ -21,7 +21,12 @@ import pytest
 from contracts.models import HallQueryRequest, QueueCallRecord, QueueSource, SceneMode
 from contracts.ports import PerceptionPort
 from dashboard.audit_store import SQLiteAuditLogStore
-from hall_service import ApprovedKnowledgeBase, DualSourceQueueService, load_default_knowledge_base
+from hall_service import (
+    ApprovedKnowledgeBase,
+    DualSourceQueueService,
+    KnowledgeDoc,
+    load_default_knowledge_base,
+)
 from orchestrator import (
     MissionOrchestrator,
     load_approved_actions,
@@ -177,6 +182,11 @@ def m1_queue_runtime(request, tmp_path):
             request.param, port_overrides={"queue": queue, "audit": store, "audio": audio}
         )
         yield orch, store, queue, audio
+
+
+def _pending_round(client, ticket_no: str) -> str:
+    retries = client.get("/api/queue/status").json()["pending_retries"]
+    return next(item["round_id"] for item in retries if item["ticket_no"] == ticket_no)
 
 
 def test_dashboard_review_count_follows_persisted_acknowledgment(
@@ -393,7 +403,10 @@ def test_tracked_direct_call_shares_settlement_with_dashboard(
             assert queue.pending_retries() == [(registered, outcome)]
             assert client.post(retry_url, json={}).status_code == 409
             audio.tts_available = True
-            assert client.post(retry_url, json={"confirmed": True}).json()["status"] == "CALLED"
+            round_id = _pending_round(client, registered.ticket_no)
+            assert client.post(
+                retry_url, json={"confirmed": True, "round_id": round_id},
+            ).json()["status"] == "CALLED"
             assert client.post(retry_url, json={"confirmed": True}).status_code == 404
             assert len(audio.tts_calls) == 2
 
@@ -431,7 +444,10 @@ def test_dashboard_pushes_queue_retry_changes_to_an_open_dashboard(
         assert pushed["queue_pending"] == status["pending_manual"] == 0
 
         audio.tts_available = True
-        retried = operator.post("/api/queue/retry/A123", json={"confirmed": True})
+        retry, = status["pending_retries"]
+        retried = operator.post(
+            "/api/queue/retry/A123", json={"confirmed": True, "round_id": retry["round_id"]},
+        )
         assert retried.json()["status"] == "CALLED"
         for _ in range(4):
             pushed = live.receive_json()
@@ -467,15 +483,18 @@ def test_m1_call_failure_can_be_retried_without_redialing_success(
         assert audited["result"] == "AUDIO_FAIL"
         pending, = client.get("/api/queue/status").json()["pending_retries"]
         assert pending["ticket_no"] == carrier.ticket_no and pending["source"] == source.value
+        assert pending["audit_event_id"] == audited["event_id"]
         assert client.post("/api/queue/next").json()["status"] == "EMPTY"
         assert client.post("/api/queue/resolve/A123", json={
-            "confirmed": True, "operator_id": "staff_01",
+            "confirmed": True, "operator_id": "staff_01", "round_id": pending["round_id"],
         }).status_code == 409
         assert client.post("/api/queue/retry/A123", json={}).status_code == 409
         assert len(audio.tts_calls) == 1
 
         audio.tts_available = True
-        retried = client.post("/api/queue/retry/A123", json={"confirmed": True}).json()
+        retried = client.post(
+            "/api/queue/retry/A123", json={"confirmed": True, "round_id": pending["round_id"]},
+        ).json()
         assert retried["status"] == "CALLED" and retried["called"] and retried["audio_accepted"]
         assert retried["source"] == source.value
         assert client.get("/api/queue/status").json()["pending_retries"] == []
@@ -519,9 +538,10 @@ def test_m1_takeover_keeps_ticket_for_retry_after_recovery(
         assert interrupted.json()["ticket_no"] == "B321"
         assert store.query_recent(limit=1, category="queue_call")[0]["result"] == "INTERRUPTED"
         assert audio.tts_calls == []
-        assert client.post("/api/queue/retry/B321", json={"confirmed": True}).status_code == 409
+        retry_body = {"confirmed": True, "round_id": _pending_round(client, "B321")}
+        assert client.post("/api/queue/retry/B321", json=retry_body).status_code == 409
         assert client.post("/api/recovery", json={}).json()["recovered"]
-        retried = client.post("/api/queue/retry/B321", json={"confirmed": True})
+        retried = client.post("/api/queue/retry/B321", json=retry_body)
         assert retried.json()["status"] == "CALLED"
         assert len(audio.tts_calls) == 1
 
@@ -564,6 +584,7 @@ def test_operator_resolves_unconfirmed_ticket_without_replaying_audio(
         assert queue.recent_calls() == {}
         assert len(audio.tts_calls) == 1
         assert client.post(resolve_url, json={"operator_id": "staff_02"}).status_code == 409
+        confirmed["round_id"] = _pending_round(client, "R107")
 
         store._conn.execute("PRAGMA query_only = ON")
         try:
@@ -624,7 +645,7 @@ def test_queue_call_reports_unknown_when_receipt_write_fails_after_playback(
 
         store._conn.execute("DROP TRIGGER reject_call_receipt")
         resolved = client.post("/api/queue/resolve/A113", json={
-            "confirmed": True, "operator_id": "staff_02",
+            "confirmed": True, "operator_id": "staff_02", "round_id": _pending_round(client, "A113"),
         })
         assert resolved.status_code == 200 and resolved.json()["status"] == "RESOLVED"
         assert queue.pending_retries() == [] and len(audio.tts_calls) == 1
@@ -657,11 +678,88 @@ def test_dashboard_preserves_unconfirmed_interruption_reported_by_orchestrator(
         assert queue.pending_retries() == [(registered, "UNCONFIRMED")]
         event, = store.query_recent(category="queue_call")
         assert event["result"] == "UNCONFIRMED"
+        assert response.json()["audit_event_id"] == event["event_id"]
         resolved = client.post("/api/queue/resolve/A114", json={
-            "confirmed": True, "operator_id": "staff_02",
+            "confirmed": True, "operator_id": "staff_02", "round_id": _pending_round(client, "A114"),
         })
         assert resolved.status_code == 200 and resolved.json()["status"] == "RESOLVED"
         assert len(audio.tts_calls) == 1
+
+
+def test_dashboard_rejects_an_old_confirmation_after_another_client_retries(
+    m1_queue_runtime, dashboard_api, monkeypatch,
+) -> None:
+    create_app, TestClient = dashboard_api
+    orch, store, queue, audio = m1_queue_runtime
+    queue.submit_manual_call("A123", orch.config.windows[0].window_id, "staff_01", 1000)
+
+    def accept_without_trace(text, trace_id):
+        audio.tts_calls.append((text, trace_id))
+        return True, ""
+
+    monkeypatch.setattr(audio, "play_tts", accept_without_trace)
+    app = create_app(orchestrator=orch, audit_store=store, queue_service=queue)
+    options = {"base_url": "http://localhost", "client": ("127.0.0.1", 50000)}
+    retry_path, resolve_path = "/api/queue/retry/A123", "/api/queue/resolve/A123"
+    with TestClient(app, **options) as first, TestClient(app, **options) as second:
+        initial = first.post("/api/queue/next").json()
+        assert initial["status"] == "UNCONFIRMED" and initial["audit_event_id"]
+        old_round = _pending_round(second, "A123")
+        old_confirmation = {"confirmed": True, "round_id": old_round}
+        retried = first.post(retry_path, json=old_confirmation).json()
+        assert retried["status"] == "UNCONFIRMED" and retried["audit_event_id"]
+        assert retried["audit_event_id"] != initial["audit_event_id"]
+        current, = second.get("/api/queue/status").json()["pending_retries"]
+        assert current["round_id"] != old_round
+        assert current["audit_event_id"] == retried["audit_event_id"]
+
+        for path in (retry_path, resolve_path):
+            stale = second.post(path, json={**old_confirmation, "operator_id": "staff_02"})
+            missing = second.post(path, json={"confirmed": True, "operator_id": "staff_02"})
+            assert stale.status_code == missing.status_code == 409
+            assert "请刷新" in stale.json()["detail"]
+        assert second.get("/api/queue/status").json()["pending_retries"] == [current]
+        assert len(audio.tts_calls) == len(store.query_recent()) == 2
+
+        closed = second.post(resolve_path, json={
+            "confirmed": True, "round_id": current["round_id"], "operator_id": "staff_02",
+        })
+        assert closed.status_code == 200
+        resolution, = store.query_recent(category="queue_resolution")
+        assert resolution["metadata"]["prior_audit_event_id"] == retried["audit_event_id"]
+        assert resolution["metadata"]["round_id"] == current["round_id"]
+        assert queue.pending_retries() == [] and len(audio.tts_calls) == 2
+
+
+def test_dashboard_reports_muted_queue_and_hall_without_sending_audio(
+    m1_queue_runtime, dashboard_api,
+) -> None:
+    create_app, TestClient = dashboard_api
+    orch, store, queue, audio = m1_queue_runtime
+    orch._hall_kb = ApprovedKnowledgeBase([KnowledgeDoc(
+        doc_id="renew", title="驾驶证期满换证", question="驾驶证期满换证", answer="请到咨询台。",
+        status="approved", offline_audio_file="hall/renew.wav",
+    )])
+    orch.config.hall_fallback_audio_file = "hall/fallback.wav"
+    queue.submit_manual_call("A123", orch.config.windows[0].window_id, "staff_01", 1000)
+    app = create_app(orchestrator=orch, audit_store=store, queue_service=queue)
+    with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50000)) as client:
+        query = {"query_text": "驾驶证期满换证"}
+        answer = client.post("/api/hall/query", json=query).json()
+        assert not answer["needs_human_review"]
+        assert audio.media_calls[-1][0] == "hall/renew.wav"
+        fallback = client.post("/api/hall/query", json={"query_text": "能不能帮我免罚款"}).json()
+        assert fallback["needs_human_review"]
+        assert audio.media_calls[-1][0] == "hall/fallback.wav"
+
+        orch.config.hall_audio_muted = True
+        assert client.post("/api/hall/query", json=query).json()["audio_mode"] == "muted_display_only"
+        muted = client.post("/api/queue/next").json()
+        assert muted["status"] == "CALLED" and muted["called"]
+        assert muted["audio_accepted"] is None and muted["audio_mode"] == "muted_display_only"
+        assert len(audio.media_calls) == 2 and audio.tts_calls == []
+        recent = client.get("/api/audit/recent").json()["items"]
+        assert sum(row["metadata"].get("audio_mode") == "muted_display_only" for row in recent) == 2
 
 
 def test_concurrent_calls_at_same_timestamp_keep_their_own_receipts(

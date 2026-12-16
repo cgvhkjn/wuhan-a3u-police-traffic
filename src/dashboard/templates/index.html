@@ -364,10 +364,12 @@ function renderLogs(items) {
         ? ' <span class="badge confirmed">已确认</span>'
         : ' <span class="badge review">待复核</span>';
     }
+    const muted = it.metadata?.audio_mode === "muted_display_only"
+      ? ' <span class="badge confirmed">仅屏显</span>' : '';
     return '<tr><td class="mono">' + fmtTime(it.timestamp_ms) + '</td>' +
       '<td>' + escapeHtml(it.category) + '</td>' +
       '<td>' + escapeHtml(it.summary) + '</td>' +
-      '<td>' + escapeHtml(it.result) + review + '</td>' +
+      '<td>' + escapeHtml(it.result) + review + muted + '</td>' +
       '<td>' + sync + '</td></tr>';
   }).join("");
 }
@@ -388,7 +390,9 @@ function renderQueueStatus(st) {
 
 function renderQueueRetries(tickets) {
   // 相同的推送保留现有按钮和键盘焦点。
-  const key = JSON.stringify(tickets.map(({ ticket_no, window_id, status }) => [ticket_no, window_id, status]));
+  const key = JSON.stringify(tickets.map((item) => [
+    item.ticket_no, item.window_id, item.status, item.round_id
+  ]));
   if (key === queueRetriesKey) return;
   queueRetriesKey = key;
   const list = $("queueRetryList");
@@ -400,7 +404,7 @@ function renderQueueRetries(tickets) {
     button.type = "button";
     button.textContent = "核对后重试 " + item.ticket_no;
     button.disabled = !canOperate;
-    button.addEventListener("click", () => retryQueueCall(item.ticket_no));
+    button.addEventListener("click", () => retryQueueCall(item.ticket_no, item.round_id));
     row.append(button);
     if (item.status === "UNCONFIRMED") {
       const resolve = document.createElement("button");
@@ -408,7 +412,7 @@ function renderQueueRetries(tickets) {
       resolve.textContent = "确认已播报，结束处理";
       resolve.setAttribute("aria-label", "确认 " + item.ticket_no + " 已播报，结束处理");
       resolve.disabled = !canOperate;
-      resolve.addEventListener("click", () => resolveQueueCall(item.ticket_no));
+      resolve.addEventListener("click", () => resolveQueueCall(item.ticket_no, item.round_id));
       row.append(" ", resolve);
     }
     return row;
@@ -454,7 +458,8 @@ async function hallQuery() {
     const list = (res.checklist_items || []).length
       ? '<ul class="checklist">' + res.checklist_items.map((i) => "<li>" + escapeHtml(i) + "</li>").join("") + "</ul>"
       : "";
-    box.innerHTML = tag + '<span class="tag">置信度 ' + Number(res.confidence || 0).toFixed(2) + '</span>' +
+    const muted = res.audio_mode === "muted_display_only" ? ' <span class="tag">静音，仅屏显</span>' : '';
+    box.innerHTML = tag + muted + '<span class="tag">置信度 ' + Number(res.confidence || 0).toFixed(2) + '</span>' +
       '<div style="margin-top:8px">' + escapeHtml(res.answer_text) + "</div>" + list;
   } catch (e) {
     box.innerHTML = '<span class="tag human">失败</span> ' + escapeHtml(e.message);
@@ -481,17 +486,19 @@ async function callNext() {
   await dispatchQueueCall("/api/queue/next");
 }
 
-async function retryQueueCall(ticket) {
+async function retryQueueCall(ticket, roundId) {
   if (!confirm("请确认 " + ticket + " 上一轮没有完成播报，再重试。")) return;
-  await dispatchQueueCall("/api/queue/retry/" + encodeURIComponent(ticket), { confirmed: true });
+  await dispatchQueueCall(
+    "/api/queue/retry/" + encodeURIComponent(ticket), { confirmed: true, round_id: roundId }
+  );
 }
 
-async function resolveQueueCall(ticket) {
+async function resolveQueueCall(ticket, roundId) {
   if (!confirm("确认现场已经听到 " + ticket + " 的播报并结束处理？")) return;
   try {
     const res = await api("/api/queue/resolve/" + encodeURIComponent(ticket), {
       method: "POST",
-      body: JSON.stringify({ confirmed: true, operator_id: $("operator").value.trim() }),
+      body: JSON.stringify({ confirmed: true, round_id: roundId, operator_id: $("operator").value.trim() }),
     });
     $("queueFeedback").textContent = res.ticket_no + " 已人工确认并结案。";
   } catch (e) {
@@ -505,9 +512,9 @@ async function dispatchQueueCall(path, payload) {
   try {
     const res = await api(path, { method: "POST", body: payload ? JSON.stringify(payload) : undefined });
     const where = res.taken ? res.ticket_no + " → " + res.window_id + " 号窗口" : "";
-    $("queueFeedback").textContent = res.audio_accepted
-      ? "播报已受理：" + where
-      : [where, res.detail].filter(Boolean).join("｜");
+    const audioLabel = res.audio_mode === "muted_display_only" ? "静音，仅屏显" : "播报已受理";
+    $("queueFeedback").textContent = res.called
+      ? audioLabel + "：" + where : [where, res.detail].filter(Boolean).join("｜");
   } catch (e) {
     $("queueFeedback").textContent = "叫号失败：" + e.message;
   } finally {
