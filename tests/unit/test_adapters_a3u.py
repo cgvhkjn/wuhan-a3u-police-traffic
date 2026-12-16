@@ -25,6 +25,7 @@ from adapters import (
     AimDKRpcClient,
     HttpTestSignalSourceAdapter,
     MockSignalSourceAdapter,
+    OfflineSpeechAdapter,
     Ros2EmergencySubscriber,
     RpcResponse,
     SimAudioAdapter,
@@ -89,6 +90,17 @@ class _StubTransport:
     ) -> RpcResponse:
         self.calls.append((method, url, payload))
         return self._handler(method, url, payload)
+
+
+@pytest.fixture
+def assets(tmp_path):
+    """为原有回执测试准备非空的本地模拟 HDU 资产。"""
+    for stem in (
+        "traffic_red_publicity", "traffic_green_publicity", "a", "b", "old", "new",
+        "test", "fallback",
+    ):
+        (tmp_path / f"{stem}.pcm").write_bytes(bytes(32))
+    return OfflineSpeechAdapter(tmp_path, synthesize=lambda _: bytes(32))
 
 
 def test_all_adapters_satisfy_runtime_checkable_protocols():
@@ -164,7 +176,7 @@ def test_a3u_motion_adapter_protocol_and_empty_reset():
     assert send_calls[2][2]["motion_id"] == "/agibot/data/stop.mcap"
 
 
-def test_a3u_audio_adapter_official_quirks_and_rate_limit():
+def test_a3u_audio_adapter_official_quirks_and_rate_limit(assets):
     clock = _FakeClock(10.0)
     status_seq = ["TTSStatusType_Playing", "TTSStatusType_NOTInQue"]
     status_idx = 0
@@ -221,6 +233,7 @@ def test_a3u_audio_adapter_official_quirks_and_rate_limit():
 
     transport = _StubTransport(handler)
     audio = A3UAudioAdapter(
+        media_ready=assets.media_ready,
         endpoints=AimDKEndpointsConfig(),
         polling_guard=PollingGuardConfig(audio_poll_interval_sec=1.25),
         rpc_client=AimDKRpcClient(transport=transport),
@@ -508,7 +521,7 @@ def test_sim_adapters_end_to_end_with_mission_orchestrator():
     assert orch.scene == SceneMode.IDLE
 
 
-def test_hardware_adapters_end_to_end_with_mission_orchestrator():
+def test_hardware_adapters_end_to_end_with_mission_orchestrator(assets):
     def handler(method: str, url: str, payload: dict[str, Any] | None) -> RpcResponse:
         if url.endswith("/rpc/aimdk.protocol.MotionControlActionService/GetAction"):
             return RpcResponse(
@@ -557,7 +570,7 @@ def test_hardware_adapters_end_to_end_with_mission_orchestrator():
     )
     transport = _StubTransport(handler)
     bundle = build_adapters_from_site_config(
-        cfg,
+        cfg, offline_speech_port=assets,
         rpc_client=AimDKRpcClient(transport=transport),
     )
     orch = build_orchestrator_from_files(
@@ -1435,11 +1448,14 @@ def test_nav_requires_valid_server_task_id_without_retry():
     assert len(transport.calls) == len(bad_ids) + 3
 
 
-def test_audio_rejects_non_boolean_flags_and_preserves_unconfirmed_receipts():
+def test_audio_rejects_non_boolean_flags_and_preserves_unconfirmed_receipts(assets):
     """布尔真但缺 trace 属于受理未确认，其他非布尔回执不得视为受理。"""
     data = {"trace_id": "req_srv"}
     transport = _StubTransport(lambda *_: RpcResponse(ok=True, status_code=200, data=data))
-    audio = A3UAudioAdapter(rpc_client=AimDKRpcClient(transport=transport))
+    audio = A3UAudioAdapter(
+        media_ready=assets.media_ready,
+        rpc_client=AimDKRpcClient(transport=transport),
+    )
     for flag in [False, None, "false", "0", "true", 1, [], {}]:
         data["is_success"] = flag
         assert not audio.play_tts("测试", "req")[0]
@@ -1459,7 +1475,7 @@ def test_audio_rejects_non_boolean_flags_and_preserves_unconfirmed_receipts():
 
 
 @pytest.mark.parametrize("online", [False, True])
-def test_echoed_audio_id_remains_healthy_and_stoppable(online):
+def test_echoed_audio_id_remains_healthy_and_stoppable(assets, online):
     """设备原样回传 ID 时不重复播放，健康检查和按 ID 打断保持可用。"""
     from orchestrator.sync_executor import SyncActionAudioExecutor
 
@@ -1474,7 +1490,10 @@ def test_echoed_audio_id_remains_healthy_and_stoppable(online):
 
     clock = _FakeClock()
     transport = _StubTransport(handler)
-    audio = A3UAudioAdapter(rpc_client=AimDKRpcClient(transport=transport), monotonic_fn=clock)
+    audio = A3UAudioAdapter(
+        media_ready=assets.media_ready,
+        rpc_client=AimDKRpcClient(transport=transport), monotonic_fn=clock,
+    )
     executor = SyncActionAudioExecutor(
         SimMotionAdapter(), audio, PollingGuardConfig(), prefer_offline_audio=not online
     )
@@ -1720,7 +1739,7 @@ def test_sim_critical_unknown_and_hal_stop():
     assert audio.hal_stop_count == 1
 
 
-def test_failed_queries_replace_prior_status_without_extra_rpc():
+def test_failed_queries_replace_prior_status_without_extra_rpc(assets):
     """失败结果同样受频控，冷却期内不再返回之前的排队或运行状态。"""
     clock = _FakeClock()
 
@@ -1737,7 +1756,10 @@ def test_failed_queries_replace_prior_status_without_extra_rpc():
 
     transport = _StubTransport(handler)
     client = AimDKRpcClient(transport=transport)
-    audio = A3UAudioAdapter(rpc_client=client, monotonic_fn=clock)
+    audio = A3UAudioAdapter(
+        media_ready=assets.media_ready,
+        rpc_client=client, monotonic_fn=clock,
+    )
     nav = A3UNavAdapter(rpc_client=client, monotonic_fn=clock)
     assert audio.play_media_file("a.pcm", "a")[0]
     assert nav.navigate_to_goal(1, 2)[0]
@@ -1751,7 +1773,7 @@ def test_failed_queries_replace_prior_status_without_extra_rpc():
 
 @pytest.mark.parametrize("late_failure", [False, True])
 @pytest.mark.parametrize("control", ["stop", "hal", "pause", "resume", "cancel", "new", "reuse"])
-def test_late_status_cannot_overwrite_control(control, late_failure):
+def test_late_status_cannot_overwrite_control(assets, control, late_failure):
     """精确阻塞查询，验证停止、切换及复用任务号后迟到的成功和失败回执。"""
     clock = _FakeClock()
     started = threading.Event()
@@ -1779,7 +1801,10 @@ def test_late_status_cannot_overwrite_control(control, late_failure):
     transport = _StubTransport(handler)
     client = AimDKRpcClient(transport=transport)
     nav = A3UNavAdapter(rpc_client=client, monotonic_fn=clock)
-    audio = A3UAudioAdapter(rpc_client=client, monotonic_fn=clock)
+    audio = A3UAudioAdapter(
+        media_ready=assets.media_ready,
+        rpc_client=client, monotonic_fn=clock,
+    )
     if control in ("stop", "hal", "new", "reuse"):
         assert audio.play_media_file("a.pcm", "a")[0]
         query, key = audio.get_audio_status, "a"
@@ -2095,13 +2120,16 @@ def test_p1_06_queue_unknown_receipt_needs_manual_resolution(site, timeout):
 
 
 @pytest.mark.parametrize("online", [True, False])
-def test_p1_06_missing_trace_never_replays_or_replaces_previous_speech(online):
+def test_p1_06_missing_trace_never_replays_or_replaces_previous_speech(assets, online):
     """在线与离线均不重发未确认播报，旧会话仍可追踪，明确拒绝才允许降级。"""
     from orchestrator.sync_executor import SyncActionAudioExecutor
 
     data = {"is_success": True, "trace_id": "previous"}
     transport = _StubTransport(lambda *_: RpcResponse(ok=True, status_code=200, data=data))
-    audio = A3UAudioAdapter(rpc_client=AimDKRpcClient(transport=transport))
+    audio = A3UAudioAdapter(
+        media_ready=assets.media_ready,
+        rpc_client=AimDKRpcClient(transport=transport),
+    )
     executor = SyncActionAudioExecutor(
         SimMotionAdapter(), audio, PollingGuardConfig(), prefer_offline_audio=False
     )
@@ -2121,7 +2149,7 @@ def test_p1_06_missing_trace_never_replays_or_replaces_previous_speech(online):
 @pytest.mark.parametrize("site", [SITE_1F_RAMP, SITE_8F_HALL], ids=["1f", "8f"])
 @pytest.mark.parametrize("online", [False, True])
 @pytest.mark.parametrize("timeout", [False, True], ids=["missing_trace", "timeout"])
-def test_p1_06_publicity_unknown_receipt_never_replays(site, online, timeout):
+def test_p1_06_publicity_unknown_receipt_never_replays(assets, site, online, timeout):
     """联动播报缺号或超时时保留旧会话，即使离线可用也不重复派发。"""
     data = {"is_sucess": True, "trace_id": "previous"}
 
@@ -2133,7 +2161,10 @@ def test_p1_06_publicity_unknown_receipt_never_replays(site, online, timeout):
         return RpcResponse(ok=True, status_code=200, data=data)
 
     transport = _StubTransport(handler)
-    audio = A3UAudioAdapter(rpc_client=AimDKRpcClient(transport=transport))
+    audio = A3UAudioAdapter(
+        media_ready=assets.media_ready,
+        rpc_client=AimDKRpcClient(transport=transport),
+    )
     orch, ports = build_scenario_orchestrator(site, port_overrides={"audio": audio})
     assert orch.executor.speak_only("旧会话", "old.pcm")[0]
     if online:
@@ -2178,10 +2209,13 @@ def test_nav_query_ignores_invalid_receipt_and_recovers(bad_id):
     assert len(transport.calls) == 4
 
 
-def test_audio_fallback_requires_explicit_rejection():
+def test_audio_fallback_requires_explicit_rejection(assets):
     """网关超时、回执畸形不等于明确拒绝，只有布尔假允许同请求降级。"""
     transport = _StubTransport(lambda *_: response)
-    audio = A3UAudioAdapter(rpc_client=AimDKRpcClient(transport=transport))
+    audio = A3UAudioAdapter(
+        media_ready=assets.media_ready,
+        rpc_client=AimDKRpcClient(transport=transport),
+    )
     for index, response in enumerate([
         RpcResponse(ok=False, status_code=504),
         RpcResponse(ok=True, status_code=200, data={"is_success": "false"}),
