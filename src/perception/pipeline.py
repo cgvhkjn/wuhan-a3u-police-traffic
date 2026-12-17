@@ -132,6 +132,7 @@ class PerceptionService(OfflineTimingAdvisor):
                     obstruction_detected=False,
                     line_pressing_count=0,
                     timestamp_ms=0,
+                    source_site_id=self.scene.source_site_id,
                 )
             return snapshot
 

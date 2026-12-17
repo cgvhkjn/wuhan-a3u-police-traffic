@@ -88,6 +88,7 @@ class SceneConfig:
     congestion_person_threshold: int = 8
     dedup_window_sec: float = 10.0
     camera_topic: str = ""
+    source_site_id: str = ""
 
     def __post_init__(self) -> None:
         """拒绝无效阈值字段（V05）；保留 obstruction_min_ms=0 等合法边界。"""
@@ -107,7 +108,9 @@ class SceneConfig:
             not _is_finite_number(self.wrong_way_min_distance_px)
             or self.wrong_way_min_distance_px <= 0
         ):
-            raise ValueError("wrong_way_min_distance_px 必须是有限正数")
+            raise ValueError(
+                "wrong_way_min_distance_px 必须是大于 0 的有限正数"
+            )
         if (
             not _is_finite_number(self.wrong_way_min_cos)
             or not 0 <= self.wrong_way_min_cos <= 1
@@ -218,6 +221,7 @@ class SceneConfig:
         wrong_way_min_points = int(wrong_way_min_points_raw)
         return cls(
             scene_id=raw.get("scene_id", site.get("site_id", "unnamed_scene")),
+            source_site_id=str(site.get("site_id", raw.get("site_id", "")) or "").strip(),
             lanes=lanes,
             zones=zones,
             min_confidence=cfg("min_confidence", 0.5, float),

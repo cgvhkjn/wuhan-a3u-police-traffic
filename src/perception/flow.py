@@ -127,4 +127,5 @@ class FlowAggregator:
             obstruction_detected=bool(self.obstruction_detected),
             line_pressing_count=int(self.line_pressing_count),
             timestamp_ms=int(self.last_update_ms),
+            source_site_id=self.scene.source_site_id,
         )

@@ -1298,7 +1298,10 @@ def test_wrong_way_and_stop_line_configuration_reject_invalid_geometry():
         )
     with pytest.raises(ValueError, match="wrong_way_min_points"):
         SceneConfig(scene_id="bad-points", wrong_way_min_points=2.5)
-    with pytest.raises(ValueError, match="wrong_way_min_distance_px"):
+    with pytest.raises(
+        ValueError,
+        match=r"wrong_way_min_distance_px 必须是大于 0 的有限正数",
+    ):
         SceneConfig(scene_id="bad-distance", wrong_way_min_distance_px=0)
     with pytest.raises(ValueError, match="wrong_way_min_cos"):
         SceneConfig(scene_id="bad-cosine", wrong_way_min_cos=float("nan"))
@@ -1403,3 +1406,38 @@ def test_v01_endpoint_extension_detours_and_crossing_controls():
         assert not crossed_line(touch_then_retreat[::-1], stop_line)
         assert crossed_line(direct_crossing, stop_line)
         assert crossed_line(direct_crossing[::-1], stop_line)
+
+
+def test_flow_snapshot_carries_calibrated_source_site_id(monkeypatch):
+    now_ms = 1_800_000_000_000
+    monkeypatch.setattr("perception.pipeline.time.time", lambda: now_ms / 1000)
+
+    sites = (
+        ("jiangan_1f_ramp_junction_sim.yaml", "wuhan_jiangan_1f_ramp_junction_sim"),
+        ("jiangan_8f_hall_sim.yaml", "wuhan_jiangan_8f_hall_sim"),
+    )
+    for filename, expected_site_id in sites:
+        scene = load_scene_config(_REPO_ROOT / "configs" / "sites" / filename)
+        assert scene.source_site_id == expected_site_id
+
+        service = PerceptionService(scene, auto_step_on_poll=False)
+        service.process_frame(Frame(now_ms))
+        snapshot = service.get_flow_snapshot("simulated_intersection", "08:00-09:00")
+
+        assert snapshot.source_site_id == expected_site_id
+
+        no_frame_service = PerceptionService(scene, auto_step_on_poll=False)
+        invalid_snapshot = no_frame_service.get_flow_snapshot(
+            "simulated_intersection", "08:00-09:00"
+        )
+        assert invalid_snapshot.timestamp_ms == 0
+        assert invalid_snapshot.source_site_id == expected_site_id
+
+        independent_scene = SceneConfig.from_dict(
+            {
+                "scene_id": "calibration_revision_7",
+                "site": {"site_id": expected_site_id},
+            }
+        )
+        assert independent_scene.scene_id != independent_scene.source_site_id
+        assert independent_scene.source_site_id == expected_site_id
