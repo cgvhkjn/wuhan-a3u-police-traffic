@@ -1324,3 +1324,82 @@ def test_legacy_timing_plan_file_inherits_root_intersection_id():
 
     assert recommendation.recommended_plan_id != "NO_VALID_DATA"
     assert recommendation.simulation_only
+
+
+def test_v01_endpoint_extension_detours_and_crossing_controls():
+    main_stop_line = ((80, 390), (340, 390))
+    for y in (389, 390, 391):
+        near_endpoint_path = [(325, 380), (345, y), (325, 400)]
+        assert not crossed_line(near_endpoint_path, main_stop_line)
+        assert not crossed_line(near_endpoint_path[::-1], main_stop_line)
+
+    cases = [
+        (
+            main_stop_line,
+            [(325, 380), (345, 390), (325, 400)],
+        ),
+        (
+            ((390, 190), (390, 370)),
+            [(380, 355), (390, 375), (400, 355)],
+        ),
+        (
+            ((120, 420), (520, 420)),
+            [(505, 410), (525, 420), (505, 430)],
+        ),
+    ]
+
+    for case_index, (stop_line, detour) in enumerate(cases):
+        for direction_index, trajectory in enumerate((detour, detour[::-1])):
+            assert not crossed_line(trajectory, stop_line)
+            assert not crossed_line(
+                trajectory, stop_line, latest_step_only=False
+            )
+
+            lane = LaneConfig(
+                roi_id=f"endpoint-detour-{case_index}-{direction_index}",
+                polygon=((-1000, -1000), (1000, -1000), (1000, 1000), (-1000, 1000)),
+                stop_line=stop_line,
+            )
+            scene = _scene(lanes=(lane,))
+            state = _state(
+                f"T{case_index + 1:04X}",
+                "car",
+                trajectory,
+            )
+            x, y = trajectory[-1]
+            detection = Detection(
+                "car",
+                (x - 32, y - 24, x + 32, y + 24),
+                0.99,
+                state.track_id,
+            )
+            events = EventJudger(scene).judge(
+                1000,
+                [(state, detection)],
+                [detection],
+                LampPhase.RED,
+            )
+            assert not any(
+                event.event_type == EventType.RED_LIGHT_RUN for event in events
+            )
+
+        (x1, y1), (x2, y2) = stop_line
+        midpoint = ((x1 + x2) / 2, (y1 + y2) / 2)
+        if x1 == x2:
+            before = (x1 - 10, midpoint[1])
+            after = (x1 + 10, midpoint[1])
+            retreat = (x1 - 5, midpoint[1])
+        else:
+            before = (midpoint[0], y1 - 10)
+            after = (midpoint[0], y1 + 10)
+            retreat = (midpoint[0], y1 - 5)
+
+        touch_then_cross = [before, midpoint, after]
+        touch_then_retreat = [before, midpoint, retreat]
+        direct_crossing = [before, after]
+        assert crossed_line(touch_then_cross, stop_line)
+        assert crossed_line(touch_then_cross[::-1], stop_line)
+        assert not crossed_line(touch_then_retreat, stop_line)
+        assert not crossed_line(touch_then_retreat[::-1], stop_line)
+        assert crossed_line(direct_crossing, stop_line)
+        assert crossed_line(direct_crossing[::-1], stop_line)

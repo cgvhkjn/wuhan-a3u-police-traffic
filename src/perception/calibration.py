@@ -368,12 +368,11 @@ def crossed_line(
         previous_side = _line_side(points[previous], line)
         if previous_side * end_side >= 0:
             continue
-        crossed_on_segment = strictly_crosses_line((points[previous], end), line)
         crossed_at_finite_touch = any(
             _point_on_segment(points[point_index], line)
             for point_index in range(previous + 1, index + 1)
         )
-        if crossed_on_segment or crossed_at_finite_touch:
+        if crossed_at_finite_touch:
             return True
     return False
 
