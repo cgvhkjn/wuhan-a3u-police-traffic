@@ -162,6 +162,7 @@ class OrchestratorSupervisor:
         self._last_self_check: SelfCheckReport | None = None
         self._poll_cycles: int = 0
         self._lock = threading.Lock()
+        self._orch.attach_supervisor(self)
 
     @property
     def is_running(self) -> bool:
@@ -178,6 +179,7 @@ class OrchestratorSupervisor:
 
     def start(self) -> SelfCheckReport:
         """强制先执行启动自检；自检未通过则拒绝进入后台监控运行态。"""
+        self._orch.attach_supervisor(self)
         report = self._orch.run_self_check(now_ms=self._now_ms(), operator_id=self._operator_id)
         self._last_self_check = report
         if not report.passed:
@@ -200,6 +202,9 @@ class OrchestratorSupervisor:
         ts = now_ms if now_ms is not None else self._now_ms()
         self._poll_cycles += 1
         try:
+            # 接入吴鑫 P0-01 SafetySnapshotPort 时直接单次原子快照巡检，避免旁路 health_check 漏消费瞬时告警
+            if callable(getattr(self._orch._safety, "get_safety_snapshot", None)):
+                return self._orch.poll_safety_monitors(now_ms=ts, force_consume=True)
             health_fn = getattr(self._orch._safety, "health_check", None)
             if callable(health_fn) and not health_fn():
                 self._orch._lock_on_safety_risk(
@@ -233,3 +238,4 @@ class OrchestratorSupervisor:
             t = self._thread
         if t is not None and t.is_alive():
             t.join(timeout=timeout_sec)
+        self._orch.detach_supervisor(self)

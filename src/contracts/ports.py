@@ -9,7 +9,8 @@
 
 from __future__ import annotations
 
-from typing import Protocol, runtime_checkable
+from contextlib import AbstractContextManager
+from typing import Any, Protocol, runtime_checkable
 
 from .models import (
     AuditLogEntry,
@@ -19,6 +20,7 @@ from .models import (
     HDSAlert,
     NavTaskState,
     QueueCallRecord,
+    SafetySnapshot,
     SignalLampState,
     TimingPlanOption,
     TimingRecommendation,
@@ -56,6 +58,15 @@ class RobotAudioPort(Protocol):
     def stop_tts(self, trace_id: str) -> bool: ...
     def stop_hal_audio(self) -> bool: ...
     def health_check(self) -> bool: ...
+
+
+@runtime_checkable
+class OfflineMediaCheckPort(Protocol):
+    """吴鑫（src/adapters/）音频端口可选实时预检能力（hardware 离线/首选离线模式必选）。"""
+
+    def media_ready(self, file_name: str) -> bool:
+        """无副作用实时核验目标离线文件在 HDU 上就绪且属本站合法用途；异常或非布尔 True 视作未就绪。"""
+        ...
 
 
 @runtime_checkable
@@ -104,6 +115,19 @@ class RobotSafetyPort(Protocol):
 
 
 @runtime_checkable
+class SafetySnapshotPort(Protocol):
+    """吴鑫（src/adapters/）安全端口扩展协议（P0-01 / P1-02）：原子安全快照与关键告警显式确认消费。"""
+
+    def get_safety_snapshot(self) -> SafetySnapshot:
+        """返回当次受控安全快照（含实时健康态、急停态、活跃告警与未消费瞬时关键告警）。"""
+        ...
+
+    def acknowledge_critical_alerts(self, snapshot_seq: int) -> None:
+        """编排完成风险锁定并登记处置责任后确认消费 <= snapshot_seq 的待处理关键告警。"""
+        ...
+
+
+@runtime_checkable
 class SignalSourcePort(Protocol):
     """吴鑫（src/adapters/）：隔离测试/模拟信号灯状态源。"""
 
@@ -125,6 +149,22 @@ class QueueCallPort(Protocol):
     def submit_manual_call(
         self, ticket_no: str, window_id: str, operator_id: str, timestamp_ms: int
     ) -> QueueCallRecord: ...
+
+
+@runtime_checkable
+class QueueAttemptSettlementPort(Protocol):
+    """汪佩琦（src/hall_service/）叫号唯一结算扩展协议（P1-10 / P1-13）：认领、播报与回执结算对齐。"""
+
+    def track_attempt(self, *args: Any, **kwargs: Any) -> AbstractContextManager[Any]: ...
+    def claim_manual_call(self, manual_call: QueueCallRecord) -> QueueCallRecord | None: ...
+    def finish_attempt(
+        self,
+        attempt: Any,
+        retry_reason: str | None = None,
+        *,
+        receipt_confirmed: bool = False,
+        audit_event_id: str | None = None,
+    ) -> None: ...
 
 
 @runtime_checkable

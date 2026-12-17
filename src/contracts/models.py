@@ -243,6 +243,7 @@ class HallQueryResult(BaseModel):
     confidence: float = Field(ge=0.0, le=1.0)
     matched_doc_ids: list[str] = Field(default_factory=list)
     selected_doc_id: str = ""
+    site_id: str = ""
     checklist_items: list[str] = Field(default_factory=list)
     needs_human_review: bool = False
     fallback_reason: str = ""
@@ -333,6 +334,23 @@ class HDSAlert(BaseModel):
     level: AlertLevel
     state: str = "AlertState_ACTIVE"
     description: str = ""
+
+
+class SafetySnapshot(BaseModel):
+    """安全通道单次原子快照（配合 P0-01 / P0-02 / P1-02）。
+
+    生产方：吴鑫（src/adapters/a3u_safety.py）。
+    消费方：任玉印（src/orchestrator/state_machine.py）。
+    `pending_critical_alerts` 保存已读到但尚未经编排确认消费的关键告警（A2000003 / H1_FATAL），
+    仅当编排锁定风险并登记处置责任后调用 `acknowledge_critical_alerts(snapshot_seq)` 方可释放。
+    """
+
+    healthy: bool = True
+    emergency_state: EmergencyState = Field(default_factory=EmergencyState)
+    active_alerts: list[HDSAlert] = Field(default_factory=list)
+    pending_critical_alerts: list[HDSAlert] = Field(default_factory=list)
+    snapshot_seq: int = 0
+    hds_rate_limited: bool = False
 
 
 class SelfCheckReport(BaseModel):

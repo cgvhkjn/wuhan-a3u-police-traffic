@@ -19,13 +19,14 @@ class SyncExecutionReceipt:
     action_id: str
     motion_id: str
     trace_id: str
-    audio_mode: str  # "offline_media" | "online_tts"
+    audio_mode: str  # "offline_media" | "online_tts" | "unconfirmed" | "cancelled" | "offline_media_unavailable"
     motion_accepted: bool
     audio_accepted: bool
     start_skew_ms: float
     dispatch_delay_ms: float = 0.0
     accepted_monotonic_ms: float | None = None
     clock_backwards: bool = False
+    compensation_reset_ok: bool | None = None
 
 
 class SyncActionAudioExecutor:
@@ -38,11 +39,13 @@ class SyncActionAudioExecutor:
         polling_guard: PollingGuardConfig,
         prefer_offline_audio: bool = True,
         monotonic_ms_fn: Callable[[], float] | None = None,
+        require_media_ready: bool = False,
     ) -> None:
         self._motion = motion_port
         self._audio = audio_port
         self._guard = polling_guard
         self._prefer_offline = prefer_offline_audio
+        self._require_media_ready = bool(require_media_ready)
         self._clock_ms = monotonic_ms_fn or (lambda: time.monotonic() * 1000.0)
         self._lock = threading.RLock()
         self._active_trace_id: str | None = None
@@ -67,6 +70,29 @@ class SyncActionAudioExecutor:
     def _effective_cancel(self, is_cancelled: Callable[[], bool] | None) -> bool:
         fn = is_cancelled if is_cancelled is not None else self._cancel_check_var.get()
         return bool(fn()) if fn is not None else False
+
+    def _check_offline_media_ready(self, file_name: str) -> bool:
+        """P0-07 / P2-05：核验离线音频就绪。
+
+        - 若音频端口显式声明了 `media_ready` 属性，必须可调用且返回字面布尔 True（不可调用、None 或异常绝不静默跳过）；
+        - 若 `require_media_ready=True`（hardware 离线/首选离线），缺失 `media_ready` 同样必须拒绝。
+        """
+        has_attr = hasattr(self._audio, "media_ready")
+        media_ready_fn = getattr(self._audio, "media_ready", None) if has_attr else None
+        if not has_attr:
+            return not self._require_media_ready
+        if not callable(media_ready_fn):
+            return False
+        try:
+            return media_ready_fn(file_name) is True
+        except Exception:
+            return False
+
+    def _compensate_reset_motion(self, motion_id: str) -> bool:
+        try:
+            return self._motion.reset_motion(motion_id) is True
+        except Exception:
+            return False
 
     @property
     def active_trace_id(self) -> str | None:
@@ -114,33 +140,27 @@ class SyncActionAudioExecutor:
 
         use_online_tts = (not self._prefer_offline) and network_online
         if not use_online_tts:
-            # #33：离线同步动作派发前实时预检必需素材，缺素材/异常/超时一律不发动作与播放。
-            media_ready_fn = getattr(self._audio, "media_ready", None)
-            if callable(media_ready_fn):
-                try:
-                    clip_ready = media_ready_fn(unit.offline_audio_file) is True
-                except Exception:
-                    clip_ready = False
-                if not clip_ready:
-                    return SyncExecutionReceipt(
-                        action_id=unit.action_id,
-                        motion_id=unit.motion_id,
-                        trace_id="",
-                        audio_mode="offline_media_unavailable",
-                        motion_accepted=False,
-                        audio_accepted=False,
-                        start_skew_ms=0.0,
-                    )
-                if self._effective_cancel(is_cancelled):
-                    return SyncExecutionReceipt(
-                        action_id=unit.action_id,
-                        motion_id=unit.motion_id,
-                        trace_id="",
-                        audio_mode="cancelled",
-                        motion_accepted=False,
-                        audio_accepted=False,
-                        start_skew_ms=0.0,
-                    )
+            # P0-07 / P2-05 / #33：离线同步动作派发前实时预检必需素材，缺失/不可调用/异常/超时一律不发动作与播放。
+            if not self._check_offline_media_ready(unit.offline_audio_file):
+                return SyncExecutionReceipt(
+                    action_id=unit.action_id,
+                    motion_id=unit.motion_id,
+                    trace_id="",
+                    audio_mode="offline_media_unavailable",
+                    motion_accepted=False,
+                    audio_accepted=False,
+                    start_skew_ms=0.0,
+                )
+            if self._effective_cancel(is_cancelled):
+                return SyncExecutionReceipt(
+                    action_id=unit.action_id,
+                    motion_id=unit.motion_id,
+                    trace_id="",
+                    audio_mode="cancelled",
+                    motion_accepted=False,
+                    audio_accepted=False,
+                    start_skew_ms=0.0,
+                )
 
         mono_start = time.monotonic() * 1000.0
         t_motion = self._clock_ms()
@@ -151,20 +171,22 @@ class SyncActionAudioExecutor:
         )
 
         if self._effective_cancel(is_cancelled):
-            # 动作等待期间已被急停/接管/手动停止抢占：立即复位动作且绝不发起任何音频请求
+            # 动作等待期间已被急停/接管/手动停止/清理抢占：立即复位动作且绝不发起任何音频请求
+            comp_ok: bool | None = None
             if motion_ok:
-                try:
-                    self._motion.reset_motion(unit.motion_id)
-                except Exception:
-                    pass
+                comp_ok = self._compensate_reset_motion(unit.motion_id)
+                if not comp_ok:
+                    with self._lock:
+                        self._active_motion_id = unit.motion_id
             return SyncExecutionReceipt(
                 action_id=unit.action_id,
                 motion_id=unit.motion_id,
                 trace_id="",
                 audio_mode="cancelled",
-                motion_accepted=False,
+                motion_accepted=motion_ok,
                 audio_accepted=False,
                 start_skew_ms=0.0,
+                compensation_reset_ok=comp_ok,
             )
 
         audio_mode = "offline_media"
@@ -186,38 +208,61 @@ class SyncActionAudioExecutor:
                     audio_ok, actual_trace, audio_mode = False, "", "unconfirmed"
                 else:
                     if self._effective_cancel(is_cancelled):
+                        comp_ok = None
                         if motion_ok:
-                            try:
-                                self._motion.reset_motion(unit.motion_id)
-                            except Exception:
-                                pass
+                            comp_ok = self._compensate_reset_motion(unit.motion_id)
+                            if not comp_ok:
+                                with self._lock:
+                                    self._active_motion_id = unit.motion_id
                         return SyncExecutionReceipt(
                             action_id=unit.action_id,
                             motion_id=unit.motion_id,
                             trace_id="",
                             audio_mode="cancelled",
-                            motion_accepted=False,
+                            motion_accepted=motion_ok,
                             audio_accepted=False,
                             start_skew_ms=0.0,
+                            compensation_reset_ok=comp_ok,
                         )
-                    # 仅在在线 TTS 明确拒绝时回退离线音频文件，并按实际受理通道发起时刻重新计时（S03）
-                    t_audio = self._clock_ms()
-                    try:
-                        fb_ok, fb_trace = self._audio.play_media_file(
-                            unit.offline_audio_file, req_trace
+                    # P0-05 / P2-05：回退离线媒体前核验素材就绪并再次检查失效信号
+                    if not self._check_offline_media_ready(unit.offline_audio_file):
+                        audio_ok, actual_trace, audio_mode = False, "", "offline_media_unavailable"
+                    elif self._effective_cancel(is_cancelled):
+                        comp_ok = None
+                        if motion_ok:
+                            comp_ok = self._compensate_reset_motion(unit.motion_id)
+                            if not comp_ok:
+                                with self._lock:
+                                    self._active_motion_id = unit.motion_id
+                        return SyncExecutionReceipt(
+                            action_id=unit.action_id,
+                            motion_id=unit.motion_id,
+                            trace_id="",
+                            audio_mode="cancelled",
+                            motion_accepted=motion_ok,
+                            audio_accepted=False,
+                            start_skew_ms=0.0,
+                            compensation_reset_ok=comp_ok,
                         )
-                    except Exception:
-                        audio_ok, actual_trace, audio_mode = False, "", "unconfirmed"
                     else:
-                        fb_clean = fb_trace.strip() if isinstance(fb_trace, str) else ""
-                        if fb_ok is True and fb_clean:
-                            audio_ok, actual_trace, audio_mode = True, fb_clean, "offline_media"
-                        elif (fb_ok is True and not fb_clean) or (
-                            fb_ok is not True and fb_clean.upper() == "UNCONFIRMED"
-                        ):
+                        # 仅在在线 TTS 明确拒绝时回退离线音频文件，并按实际受理通道发起时刻重新计时（S03）
+                        t_audio = self._clock_ms()
+                        try:
+                            fb_ok, fb_trace = self._audio.play_media_file(
+                                unit.offline_audio_file, req_trace
+                            )
+                        except Exception:
                             audio_ok, actual_trace, audio_mode = False, "", "unconfirmed"
                         else:
-                            audio_ok, actual_trace, audio_mode = False, fb_clean, "offline_media"
+                            fb_clean = fb_trace.strip() if isinstance(fb_trace, str) else ""
+                            if fb_ok is True and fb_clean:
+                                audio_ok, actual_trace, audio_mode = True, fb_clean, "offline_media"
+                            elif (fb_ok is True and not fb_clean) or (
+                                fb_ok is not True and fb_clean.upper() == "UNCONFIRMED"
+                            ):
+                                audio_ok, actual_trace, audio_mode = False, "", "unconfirmed"
+                            else:
+                                audio_ok, actual_trace, audio_mode = False, fb_clean, "offline_media"
         else:
             try:
                 raw_ok, raw_trace = self._audio.play_media_file(
@@ -242,9 +287,15 @@ class SyncActionAudioExecutor:
         mono_delay = max(0.0, mono_done - mono_start)
         dispatch_delay_ms = max(mono_delay, max(0.0, clock_delta))
         skew_ms = abs(clock_delta)
+
+        # P1-05：动作已受理但音频失败（明确拒绝或未确认）时执行动作补偿复位，禁止重发音频
+        compensation_reset_ok: bool | None = None
+        if motion_ok and (not audio_ok) and (not self._effective_cancel(is_cancelled)):
+            compensation_reset_ok = self._compensate_reset_motion(unit.motion_id)
+
         with self._lock:
-            # P1-03：仅当新动作/新语音实际受理时才更新活跃追踪 ID，拒绝覆盖或丢失仍在运行的旧任务追踪
-            if motion_ok:
+            # P1-03 / P0-04：仅当新动作/新语音实际受理时更新活跃追踪 ID；若补偿复位成功则不再保留无效动作追踪
+            if motion_ok and compensation_reset_ok is not True:
                 self._active_motion_id = unit.motion_id
             if audio_ok:
                 self._active_trace_id = actual_trace
@@ -265,6 +316,7 @@ class SyncActionAudioExecutor:
             dispatch_delay_ms=round(dispatch_delay_ms, 2),
             accepted_monotonic_ms=mono_done,
             clock_backwards=clock_backwards,
+            compensation_reset_ok=compensation_reset_ok,
         )
 
     def speak_only(
@@ -316,6 +368,10 @@ class SyncActionAudioExecutor:
                 return False, settled_trace, "online_tts"
 
         if offline_file:
+            if not self._check_offline_media_ready(offline_file):
+                return False, "", "offline_media_unavailable"
+            if self._effective_cancel(is_cancelled):
+                return False, "", "cancelled"
             try:
                 ok, actual_trace = self._audio.play_media_file(offline_file, req_trace)
             except Exception:
@@ -325,6 +381,9 @@ class SyncActionAudioExecutor:
         # 统一按 AimDK PlayTTS 1024 字节 UTF-8 上限校验：超长不静默截断，不超长则完整送播（消除 200 字硬截断）
         if text_bytes > 1024:
             return False, "", "text_too_long"
+
+        if self._effective_cancel(is_cancelled):
+            return False, "", "cancelled"
 
         # 无离线文件且非首选在线时仅尝试单次 TTS（由适配层决定本地合成或拒绝）
         try:
@@ -363,16 +422,27 @@ class SyncActionAudioExecutor:
                 self._active_trace_id = None
         return status
 
-    def stop_immediately(self) -> dict[str, bool]:
-        """立即打断当前语音并复位动作；严格仅承认布尔 True 回执，失败或非布尔通道保留追踪以便重停核验。"""
+    def stop_immediately(
+        self,
+        *,
+        extra_trace_id: str = "",
+        extra_motion_id: str = "",
+    ) -> dict[str, bool]:
+        """立即打断当前语音并复位动作；支持迟到补停显式指定 trace_id/motion_id，严格仅承认布尔 True 回执。"""
         with self._lock:
-            trace_id = self._active_trace_id
-            motion_id = self._active_motion_id or ""
+            active_trace = self._active_trace_id
+            active_motion = self._active_motion_id or ""
+
+        traces_to_stop: list[str] = []
+        for tid in (active_trace, extra_trace_id.strip()):
+            if tid and tid not in traces_to_stop:
+                traces_to_stop.append(tid)
 
         tts_stopped = True
-        if trace_id:
+        for tid in traces_to_stop:
             try:
-                tts_stopped = self._audio.stop_tts(trace_id) is True
+                if self._audio.stop_tts(tid) is not True:
+                    tts_stopped = False
             except Exception:
                 tts_stopped = False
 
@@ -381,10 +451,22 @@ class SyncActionAudioExecutor:
         except Exception:
             hal_stopped = False
 
-        try:
-            motion_reset = self._motion.reset_motion(motion_id) is True
-        except Exception:
-            motion_reset = False
+        motions_to_reset: list[str] = []
+        if active_motion:
+            motions_to_reset.append(active_motion)
+        cleaned_extra_motion = extra_motion_id.strip()
+        if cleaned_extra_motion and cleaned_extra_motion not in motions_to_reset:
+            motions_to_reset.append(cleaned_extra_motion)
+        if not motions_to_reset:
+            motions_to_reset.append("")
+
+        motion_reset = True
+        for mid in motions_to_reset:
+            try:
+                if self._motion.reset_motion(mid) is not True:
+                    motion_reset = False
+            except Exception:
+                motion_reset = False
 
         info = {
             "tts_stopped": tts_stopped,
@@ -392,11 +474,11 @@ class SyncActionAudioExecutor:
             "motion_reset": motion_reset,
         }
         with self._lock:
-            if tts_stopped and self._active_trace_id == trace_id:
+            if tts_stopped and self._active_trace_id in traces_to_stop:
                 self._active_trace_id = None
                 self._last_audio_poll_trace_id = None
                 self._last_audio_status = TTSStatus.STOP
-            if motion_reset and (self._active_motion_id or "") == motion_id:
+            if motion_reset and (self._active_motion_id or "") in motions_to_reset:
                 self._active_motion_id = None
             self._last_stop_info = dict(info)
         return info

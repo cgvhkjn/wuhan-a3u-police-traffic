@@ -5,18 +5,21 @@ from __future__ import annotations
 import re
 
 from contracts.models import (
+    ApprovedActionUnit,
     AuthorizedCommand,
     ComplianceConfig,
     TimingRecommendation,
     VisionEvent,
 )
 
-# 防御性拦截：禁止匿名字段被误填入疑似中国大陆车牌号或身份证号（含大小写与下划线紧贴边界）
+# 防御性拦截：禁止匿名字段被误填入疑似中国大陆车牌号、身份证号或手机号
 _PLATE_PATTERN = re.compile(
     r"[京津沪渝冀豫云辽黑湘皖鲁新苏浙赣鄂桂甘晋蒙陕吉闽贵粤青藏川宁琼][A-Z][A-Z0-9]{4,6}",
     re.IGNORECASE,
 )
 _ID_CARD_PATTERN = re.compile(r"(?<!\d)\d{17}[\dXx](?!\d)")
+_PHONE_PATTERN = re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")
+PLACEHOLDER_APPROVAL_MARKERS = ("待确认", "TBD", "TODO", "PLACEHOLDER")
 
 
 class ComplianceViolationError(RuntimeError):
@@ -56,3 +59,28 @@ def verify_authorized_command(cmd: AuthorizedCommand) -> None:
 def verify_timing_recommendation(rec: TimingRecommendation) -> None:
     if not rec.simulation_only:
         raise ComplianceViolationError("信号配时建议必须仅用于模拟信号灯验证，严禁接入真实信控")
+
+
+def find_placeholder_action_approvals(
+    actions: dict[str, ApprovedActionUnit],
+) -> list[str]:
+    """返回所有审批人为空或仍含待确认占位词的动作 ID（P0-07 生产/硬件门禁共享）。"""
+    invalid: list[str] = []
+    for action_id, unit in actions.items():
+        approver = (unit.approved_by or "").strip()
+        upper = approver.upper()
+        if not approver or any(
+            marker in upper or marker in approver for marker in PLACEHOLDER_APPROVAL_MARKERS
+        ):
+            invalid.append(action_id)
+    return invalid
+
+
+def redact_audit_text(text: str) -> str:
+    """对编排层写入审计的自由/来源字符串做脱敏保护（P2-04）。"""
+    if not text:
+        return ""
+    masked = _ID_CARD_PATTERN.sub("[已脱敏]", text)
+    masked = _PHONE_PATTERN.sub("[已脱敏]", masked)
+    masked = _PLATE_PATTERN.sub("[已脱敏]", masked)
+    return masked
