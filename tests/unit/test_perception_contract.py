@@ -91,6 +91,7 @@ def _plans() -> list[TimingPlanOption]:
     return [
         TimingPlanOption(
             plan_id="PLAN_OFF_PEAK",
+            intersection_id="jiangan_sim_t_junction_01",
             name="平峰均衡配时方案",
             applicable_periods=["09:30-16:30"],
             cycle_sec=80,
@@ -101,6 +102,7 @@ def _plans() -> list[TimingPlanOption]:
         ),
         TimingPlanOption(
             plan_id="PLAN_MAIN_PEAK",
+            intersection_id="jiangan_sim_t_junction_01",
             name="主干道高峰优先方案",
             applicable_periods=["07:00-09:30"],
             cycle_sec=110,
@@ -112,6 +114,7 @@ def _plans() -> list[TimingPlanOption]:
         ),
         TimingPlanOption(
             plan_id="PLAN_PEDESTRIAN_SAFE",
+            intersection_id="jiangan_sim_t_junction_01",
             name="行人密集与压线占道安全疏导方案",
             applicable_periods=["07:00-22:00"],
             cycle_sec=95,
@@ -1156,3 +1159,247 @@ def test_ros2_shared_context_waits_for_last_frame_source_to_close(monkeypatch):
 
     second.close()
     assert not ctx.initialized
+
+
+def test_timing_plan_intersection_id_is_checked_when_contract_field_exists():
+    plans = _plans()
+    for plan in plans:
+        object.__setattr__(plan, "intersection_id", "other_intersection")
+
+    snapshot = _snapshot()
+    rejected = PerceptionService(_scene()).recommend_plan(snapshot, plans)
+
+    assert rejected.recommended_plan_id == "NO_VALID_DATA"
+    assert rejected.estimated_queue_reduction_pct == 0.0
+
+    matching = _plans()
+    object.__setattr__(matching[0], "intersection_id", snapshot.intersection_id)
+    for plan in matching[1:]:
+        object.__setattr__(plan, "intersection_id", "other_intersection")
+    accepted = PerceptionService(_scene()).recommend_plan(snapshot, matching)
+
+    assert accepted.recommended_plan_id == matching[0].plan_id
+
+
+
+def test_v01_three_frame_detour_around_stop_line_endpoint_is_not_crossing():
+    stop = ((0, 100), (200, 100))
+    trajectory = [(190, 90), (210, 90), (210, 110)]
+
+    assert not crossed_line(trajectory, stop, latest_step_only=False)
+
+    lane = LaneConfig(
+        roi_id="endpoint-detour-lane",
+        polygon=((0, 0), (300, 0), (300, 200), (0, 200)),
+        stop_line=stop,
+    )
+    scene = _scene(lanes=(lane,))
+    state = _state("T1001", "car", trajectory)
+    detection = Detection("car", (205, 105, 215, 115), 0.9, "T1001")
+
+    events = EventJudger(scene).judge(
+        3000, [(state, detection)], [detection], LampPhase.RED
+    )
+
+    assert not any(event.event_type == EventType.RED_LIGHT_RUN for event in events)
+
+
+
+def test_obstruction_duration_continues_across_short_detection_gap():
+    scene = _scene(
+        lanes=(_lane(),),
+        obstruction_min_ms=1500,
+        stationary_frames_for_obstruction=2,
+    )
+    tracker = SimpleTracker()
+    judger = EventJudger(scene)
+    car = Detection("car", (90, 90, 110, 110), 0.9)
+
+    first_pairs = tracker.update([car], 1000)
+    judger.judge(1000, first_pairs, [car])
+    second_pairs = tracker.update([car], 1100)
+    assert judger.judge(1100, second_pairs, [car]) == []
+    track = second_pairs[0][0]
+    obstruction_since = track.obstruction_since_ms
+    assert obstruction_since == 1100
+
+    for timestamp in (1200, 1300):
+        assert tracker.update([], timestamp) == []
+        judger.judge(timestamp, [], [])
+
+    resumed_pairs = tracker.update([car], 2600)
+    assert resumed_pairs[0][0] is track
+    resumed_events = judger.judge(2600, resumed_pairs, [car])
+
+    assert any(event.event_type == EventType.LANE_OBSTRUCTION for event in resumed_events)
+    assert track.obstruction_since_ms == obstruction_since
+
+
+
+def test_ros2_first_subscription_failure_can_be_retried(monkeypatch):
+    rclpy, ctx = build_fake_rclpy()
+    sensor_msgs = build_fake_sensor_msgs()
+    monkeypatch.setitem(sys.modules, "rclpy", rclpy)
+    monkeypatch.setitem(sys.modules, "rclpy.qos", rclpy.qos)
+    monkeypatch.setitem(sys.modules, "sensor_msgs", sensor_msgs)
+    monkeypatch.setitem(sys.modules, "sensor_msgs.msg", sensor_msgs.msg)
+
+    original_create_node = rclpy.create_node
+    attempts = {"count": 0}
+
+    def create_node(name):
+        node = original_create_node(name)
+        if attempts["count"] == 0:
+            attempts["count"] += 1
+
+            def fail_subscription(*args, **kwargs):
+                raise RuntimeError("temporary subscription failure")
+
+            node.create_subscription = fail_subscription
+        return node
+
+    monkeypatch.setattr(rclpy, "create_node", create_node)
+    source = ROS2TopicFrameSource(startup_grace_sec=0.3)
+
+    with pytest.raises(RuntimeError, match="temporary subscription failure"):
+        source.next_frame()
+
+    assert ctx.nodes[0].destroyed
+    assert not ctx.initialized
+    assert source._node is None
+    assert source._subscription is None
+
+    assert source.health_check()
+    assert len(ctx.nodes) == 2
+    source.close()
+    assert not ctx.initialized
+
+
+
+def test_wrong_way_and_stop_line_configuration_reject_invalid_geometry():
+    lane_polygon = ((0, 0), (200, 0), (200, 200), (0, 200))
+
+    with pytest.raises(ValueError, match="allowed_direction"):
+        LaneConfig("bad-direction", lane_polygon, allowed_direction=(0, 0))
+    with pytest.raises(ValueError, match="allowed_direction"):
+        LaneConfig("bad-direction", lane_polygon, allowed_direction=(float("nan"), 1))
+    with pytest.raises(ValueError, match="stop_line"):
+        LaneConfig(
+            "bad-stop-line",
+            lane_polygon,
+            stop_line=((0, 100), (0, 100)),
+        )
+    with pytest.raises(ValueError, match="stop_line_kind"):
+        LaneConfig(
+            "bad-line-kind",
+            lane_polygon,
+            stop_line=((0, 100), (200, 100)),
+            stop_line_kind="unknown",
+        )
+    with pytest.raises(ValueError, match="wrong_way_min_points"):
+        SceneConfig(scene_id="bad-points", wrong_way_min_points=2.5)
+    with pytest.raises(ValueError, match="wrong_way_min_distance_px"):
+        SceneConfig(scene_id="bad-distance", wrong_way_min_distance_px=0)
+    with pytest.raises(ValueError, match="wrong_way_min_cos"):
+        SceneConfig(scene_id="bad-cosine", wrong_way_min_cos=float("nan"))
+    with pytest.raises(ValueError, match="wrong_way_min_points"):
+        SceneConfig.from_dict(
+            {"perception": {"wrong_way_min_points": 2.5}}
+        )
+
+
+
+def test_legacy_timing_plan_file_inherits_root_intersection_id():
+    from orchestrator.config_loader import load_offline_timing_plans
+
+    plans = load_offline_timing_plans(
+        _REPO_ROOT / "configs" / "traffic_timing_plans_template.yaml"
+    )
+    assert all(
+        plan.intersection_id == "jiangan_sim_t_junction_01" for plan in plans
+    )
+
+    snapshot = _snapshot(intersection_id="jiangan_sim_t_junction_01")
+    recommendation = PerceptionService(_scene()).recommend_plan(snapshot, plans)
+
+    assert recommendation.recommended_plan_id != "NO_VALID_DATA"
+    assert recommendation.simulation_only
+
+
+def test_v01_endpoint_extension_detours_and_crossing_controls():
+    main_stop_line = ((80, 390), (340, 390))
+    for y in (389, 390, 391):
+        near_endpoint_path = [(325, 380), (345, y), (325, 400)]
+        assert not crossed_line(near_endpoint_path, main_stop_line)
+        assert not crossed_line(near_endpoint_path[::-1], main_stop_line)
+
+    cases = [
+        (
+            main_stop_line,
+            [(325, 380), (345, 390), (325, 400)],
+        ),
+        (
+            ((390, 190), (390, 370)),
+            [(380, 355), (390, 375), (400, 355)],
+        ),
+        (
+            ((120, 420), (520, 420)),
+            [(505, 410), (525, 420), (505, 430)],
+        ),
+    ]
+
+    for case_index, (stop_line, detour) in enumerate(cases):
+        for direction_index, trajectory in enumerate((detour, detour[::-1])):
+            assert not crossed_line(trajectory, stop_line)
+            assert not crossed_line(
+                trajectory, stop_line, latest_step_only=False
+            )
+
+            lane = LaneConfig(
+                roi_id=f"endpoint-detour-{case_index}-{direction_index}",
+                polygon=((-1000, -1000), (1000, -1000), (1000, 1000), (-1000, 1000)),
+                stop_line=stop_line,
+            )
+            scene = _scene(lanes=(lane,))
+            state = _state(
+                f"T{case_index + 1:04X}",
+                "car",
+                trajectory,
+            )
+            x, y = trajectory[-1]
+            detection = Detection(
+                "car",
+                (x - 32, y - 24, x + 32, y + 24),
+                0.99,
+                state.track_id,
+            )
+            events = EventJudger(scene).judge(
+                1000,
+                [(state, detection)],
+                [detection],
+                LampPhase.RED,
+            )
+            assert not any(
+                event.event_type == EventType.RED_LIGHT_RUN for event in events
+            )
+
+        (x1, y1), (x2, y2) = stop_line
+        midpoint = ((x1 + x2) / 2, (y1 + y2) / 2)
+        if x1 == x2:
+            before = (x1 - 10, midpoint[1])
+            after = (x1 + 10, midpoint[1])
+            retreat = (x1 - 5, midpoint[1])
+        else:
+            before = (midpoint[0], y1 - 10)
+            after = (midpoint[0], y1 + 10)
+            retreat = (midpoint[0], y1 - 5)
+
+        touch_then_cross = [before, midpoint, after]
+        touch_then_retreat = [before, midpoint, retreat]
+        direct_crossing = [before, after]
+        assert crossed_line(touch_then_cross, stop_line)
+        assert crossed_line(touch_then_cross[::-1], stop_line)
+        assert not crossed_line(touch_then_retreat, stop_line)
+        assert not crossed_line(touch_then_retreat[::-1], stop_line)
+        assert crossed_line(direct_crossing, stop_line)
+        assert crossed_line(direct_crossing[::-1], stop_line)

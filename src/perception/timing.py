@@ -47,6 +47,21 @@ _RISK_SCORE = 6.0
 _NORMAL_SCORE = 2.0
 
 
+def _plan_matches_intersection(
+    snapshot: TrafficFlowSnapshot, plan: TimingPlanOption
+) -> bool:
+    """契约支持时校验方案路口归属，兼容旧版无该字段的方案对象。"""
+
+    plan_intersection_id = getattr(plan, "intersection_id", None)
+    if plan_intersection_id is None:
+        return True
+    return (
+        isinstance(plan_intersection_id, str)
+        and bool(plan_intersection_id.strip())
+        and plan_intersection_id == snapshot.intersection_id
+    )
+
+
 def _has_risk(snapshot: TrafficFlowSnapshot) -> bool:
     """当前态势是否存在安全风险（占道 / 压线）。"""
     return snapshot.obstruction_detected or snapshot.line_pressing_count > 0
@@ -119,8 +134,24 @@ class OfflineTimingAdvisor:
                 estimated_queue_reduction_pct=0.0,
             )
 
+        eligible_plans = [
+            plan for plan in plans if _plan_matches_intersection(snapshot, plan)
+        ]
+        if not eligible_plans:
+            return TimingRecommendation(
+                intersection_id=snapshot.intersection_id,
+                recommended_plan_id="NO_VALID_DATA",
+                recommended_plan_name="方案路口归属不匹配，暂不推荐",
+                rationale=(
+                    "离线方案未通过路口归属双重校验，未生成配时建议与效果估计，"
+                    "请人工复核；仅用于本地模拟验证，禁止接入真实信号控制系统。"
+                ),
+                simulation_only=True,
+                estimated_queue_reduction_pct=0.0,
+            )
+
         scored: list[tuple[float, int, TimingPlanOption]] = []
-        for index, plan in enumerate(plans):
+        for index, plan in enumerate(eligible_plans):
             scored.append((self._score(snapshot, plan), index, plan))
         scored.sort(key=lambda item: (-item[0], item[1]))
         chosen = scored[0][2]

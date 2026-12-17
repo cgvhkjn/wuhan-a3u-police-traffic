@@ -22,6 +22,22 @@ LINE_KIND_SIGNAL_STOP = "signal_stop"
 LINE_KIND_NO_CROSS = "no_cross"
 
 
+def _is_finite_number(value: Any) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+    )
+
+
+def _is_finite_point(point: Any) -> bool:
+    return (
+        isinstance(point, (tuple, list))
+        and len(point) == 2
+        and all(_is_finite_number(coordinate) for coordinate in point)
+    )
+
+
 @dataclass(frozen=True)
 class LaneConfig:
     roi_id: str
@@ -32,6 +48,20 @@ class LaneConfig:
     light_group: str = ""
     max_vehicles: int = 8
     is_main: bool = True
+
+    def __post_init__(self) -> None:
+        if not _is_finite_point(self.allowed_direction):
+            raise ValueError("allowed_direction 必须是有限二维向量")
+        if math.hypot(*self.allowed_direction) == 0:
+            raise ValueError("allowed_direction 不能是零向量")
+        if self.stop_line_kind not in (LINE_KIND_SIGNAL_STOP, LINE_KIND_NO_CROSS):
+            raise ValueError("stop_line_kind 必须是 signal_stop 或 no_cross")
+        if self.stop_line is not None and (
+            len(self.stop_line) != 2
+            or any(not _is_finite_point(point) for point in self.stop_line)
+            or self.stop_line[0] == self.stop_line[1]
+        ):
+            raise ValueError("stop_line 必须由两个不同的有限二维端点组成")
 
 
 @dataclass(frozen=True)
@@ -67,12 +97,22 @@ class SceneConfig:
 
         if invalid(self.min_confidence, 0.0, 1.0):
             raise ValueError("min_confidence 必须在 [0, 1]")
-        if invalid(self.wrong_way_min_points, 2):
-            raise ValueError("wrong_way_min_points 必须 >= 2")
-        if invalid(self.wrong_way_min_distance_px, 0.0):
-            raise ValueError("wrong_way_min_distance_px 必须 > 0")
-        if invalid(self.wrong_way_min_cos, 0.0, 1.0):
-            raise ValueError("wrong_way_min_cos 必须在 [0, 1]")
+        if (
+            not isinstance(self.wrong_way_min_points, int)
+            or isinstance(self.wrong_way_min_points, bool)
+            or self.wrong_way_min_points < 2
+        ):
+            raise ValueError("wrong_way_min_points 必须是 >= 2 的整数")
+        if (
+            not _is_finite_number(self.wrong_way_min_distance_px)
+            or self.wrong_way_min_distance_px <= 0
+        ):
+            raise ValueError("wrong_way_min_distance_px 必须是有限正数")
+        if (
+            not _is_finite_number(self.wrong_way_min_cos)
+            or not 0 <= self.wrong_way_min_cos <= 1
+        ):
+            raise ValueError("wrong_way_min_cos 必须是 [0, 1] 内的有限数")
         if invalid(self.line_press_tolerance_px, 0.0):
             raise ValueError("line_press_tolerance_px 必须 >= 0")
         if invalid(self.obstruction_min_ms, 0):
@@ -169,12 +209,19 @@ class SceneConfig:
                 )
 
         dedup = cfg("dedup_window_sec", 10.0, float)
+        wrong_way_min_points_raw = cfg("wrong_way_min_points", 3, lambda value: value)
+        if isinstance(wrong_way_min_points_raw, bool) or (
+            isinstance(wrong_way_min_points_raw, float)
+            and not wrong_way_min_points_raw.is_integer()
+        ):
+            raise ValueError("wrong_way_min_points 必须是整数")
+        wrong_way_min_points = int(wrong_way_min_points_raw)
         return cls(
             scene_id=raw.get("scene_id", site.get("site_id", "unnamed_scene")),
             lanes=lanes,
             zones=zones,
             min_confidence=cfg("min_confidence", 0.5, float),
-            wrong_way_min_points=cfg("wrong_way_min_points", 3, int),
+            wrong_way_min_points=wrong_way_min_points,
             wrong_way_min_distance_px=cfg("wrong_way_min_distance_px", 15.0, float),
             wrong_way_min_cos=cfg("wrong_way_min_cos", 0.7, float),
             line_press_tolerance_px=cfg("line_press_tolerance_px", 12.0, float),
@@ -321,12 +368,11 @@ def crossed_line(
         previous_side = _line_side(points[previous], line)
         if previous_side * end_side >= 0:
             continue
-        crossed_on_segment = strictly_crosses_line((points[previous], end), line)
         crossed_at_finite_touch = any(
             _point_on_segment(points[point_index], line)
             for point_index in range(previous + 1, index + 1)
         )
-        if crossed_on_segment or crossed_at_finite_touch:
+        if crossed_at_finite_touch:
             return True
     return False
 
