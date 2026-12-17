@@ -47,6 +47,8 @@ queue = DualSourceQueueService(
 `data/approved_kb.yaml` 标有 `demo_only: true`。无参调用 `load_default_knowledge_base()`
 只用于演示与单测。正式装配请用 `load_default_knowledge_base("/path/to/approved")`。
 将业务部门审核通过的条目放到独立目录，补齐审核人和 `YYYY-MM-DD` 日期，把各条目的 `status` 置为 `approved`。
+用 `site_ids` 标记适用的 `SiteConfig.site_id`，确认各站通用的条目可填 `["*"]`。
+为现场编排装配知识库时传入 `site_id=config.site_id`。指定站点后，未声明适用范围和仅适用于其他站点的正式条目不会参与检索。
 同一知识库的 `doc_id` 必须唯一。已审核条目可填写 `offline_audio_file`（如 `hall/renew.wav`），
 明确命中时交给编排层播放。低置信度、歧义和越界转人工使用编排层配置的兜底音频。
 缺少有效审核记录与仍标待审的口径不会入索引。

@@ -5,14 +5,18 @@ from __future__ import annotations
 import base64
 import json
 import sqlite3
+from os import environ
 from pathlib import Path
+from subprocess import run
+from sys import executable
 from threading import Event, Thread
+from uuid import UUID
 
 import pytest
 
 from contracts.models import AuditLogEntry, SceneMode
 from contracts.ports import AuditLogPort
-from dashboard.audit_store import SQLiteAuditLogStore, replay_entries
+from dashboard.audit_store import AuditConflictError, SQLiteAuditLogStore, replay_entries
 from hall_service import DualSourceQueueService, load_default_knowledge_base
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -57,6 +61,303 @@ def dashboard_api():
 def test_store_satisfies_port_contract(store: SQLiteAuditLogStore) -> None:
     assert isinstance(store, AuditLogPort)
     assert store.health_check() is True
+
+
+def test_recovery_keeps_the_claim_and_receipt_before_settlement(tmp_path: Path) -> None:
+    database = tmp_path / "audit.db"
+    queue = DualSourceQueueService(allowed_windows=["W01"])
+    with SQLiteAuditLogStore(database) as store:
+        entry = _entry("evt-uncertain", category="queue_call", result="UNCONFIRMED")
+        queue.bind_recovery_store(entry.site_id, store)
+        record = queue.submit_manual_call("H001", "W01", "staff_01", 1000)
+        with queue.track_attempt(require_receipt=True) as attempt, store.capture_queue_receipts(attempt):
+            assert queue.fetch_next_call() is record
+            with SQLiteAuditLogStore(database) as reopened:
+                before, = reopened.load_queue_recovery(entry.site_id)
+                assert before.record == record and before.status == "UNCONFIRMED"
+                assert before.round_id == attempt.round_id and before.audit_event_id is None
+                assert store.append_event(entry)
+                after, = reopened.load_queue_recovery(entry.site_id)
+                assert after.round_id == before.round_id
+                assert after.audit_event_id == entry.event_id
+
+
+def test_recovery_imports_identifiable_legacy_tickets_once(tmp_path: Path) -> None:
+    path = tmp_path / "legacy.db"
+    fields = {"category": "queue_call", "result": "UNCONFIRMED",
+              "metadata": {"source": "manual", "window_id": "W01"}}
+    with SQLiteAuditLogStore(path) as store:
+        opening = _entry("evt-old", summary="叫号 H001 -> 一号窗口", **fields)
+        store.append_event(opening)
+        store.append_event(_entry("evt-resolved", summary="叫号 H002 -> 一号窗口", **fields))
+        store.append_event(_entry(
+            "evt-closed", category="queue_resolution", result="RESOLVED", metadata={"ticket_no": "H002"},
+        ))
+        pending, = store.load_queue_recovery(opening.site_id)
+        assert pending.record.ticket_no == "H001" and pending.audit_event_id == opening.event_id
+        assert pending.round_id and store.load_queue_recovery("other-site") == []
+        store.settle_queue_round(opening.site_id, "H001", pending.round_id, None)
+
+    with SQLiteAuditLogStore(path) as store:
+        assert store.load_queue_recovery(opening.site_id) == []
+
+
+@pytest.mark.parametrize("site_id", ["1f", "8f"])
+def test_verified_references_survive_a_new_process_without_trusting_forged_fields(
+    tmp_path, monkeypatch, site_id,
+) -> None:
+    database = tmp_path / "audit.db"
+    round_id = "7b827719947446099026f0b47b4e530c"
+    event_id = "evt_a13812345678"
+    monkeypatch.setattr("hall_service.queue_service.uuid4", lambda: UUID(round_id))
+    queue = DualSourceQueueService(allowed_windows=["W01"])
+    call = _entry(
+        event_id, site_id=site_id, category="queue_call", result="UNCONFIRMED",
+        summary="叫号 H001 -> 一号窗口", human_review_required=True,
+        metadata={"source": "manual", "window_id": "W01"},
+    )
+    with SQLiteAuditLogStore(database) as store:
+        queue.bind_recovery_store(site_id, store)
+        queue.submit_manual_call("H001", "W01", "staff_01", 1000)
+        with queue.track_attempt(require_receipt=True) as attempt, store.capture_queue_receipts(attempt):
+            record = queue.fetch_next_call()
+            assert store.append_event(call)
+            queue.finish_attempt(
+                attempt, retry_reason="UNCONFIRMED", receipt_confirmed=True, audit_event_id=event_id,
+            )
+        def make_resolution(_pending):
+            return _entry(
+                "resolution", 1100, site_id=site_id, category="queue_resolution", result="RESOLVED",
+                metadata={"ticket_no": "H001", "note": "tel13812345678"},
+            )
+
+        assert queue.resolve_retry_round("H001", round_id, make_resolution) == record
+        assert store.acknowledge_review(event_id, "staff_02", 1200) == "acknowledged"
+        assert store.append_event(_entry(
+            "forged", 1300, site_id=site_id, category="queue_resolution", result="RESOLVED",
+            metadata={"round_id": round_id, "prior_audit_event_id": event_id},
+        ))
+        # 模拟旧库行，回读仍须校验来源，即使库内保留了未脱敏的伪造字段。
+        store._conn.execute(
+            "UPDATE audit_log SET metadata = ? WHERE event_id = 'forged'",
+            (json.dumps({"round_id": round_id, "prior_audit_event_id": event_id}),),
+        )
+        store._conn.commit()
+
+    script = """
+import json
+import sys
+from dashboard.audit_store import SQLiteAuditLogStore
+
+sent = []
+with SQLiteAuditLogStore(sys.argv[1], syncer=lambda batch: sent.extend(batch) or True) as db:
+    history = db.query_recent(include_review_status=True)
+    pending = db.pending_entries()
+    assert db.sync_pending() == len(pending)
+    assert db.sync_pending() == 0
+    print(json.dumps([history, pending, sent], ensure_ascii=False))
+"""
+    child = run(
+        [executable, "-c", script, str(database)], cwd=REPO_ROOT,
+        env={**environ, "PYTHONPATH": str(REPO_ROOT / "src"), "PYTHONUTF8": "1"},
+        capture_output=True, encoding="utf-8", check=True, timeout=15,
+    )
+    for rows in json.loads(child.stdout):
+        by_id = {item["event_id"]: item for item in rows}
+        meta = by_id["resolution"]["metadata"]
+        assert meta["round_id"] == round_id and meta["prior_audit_event_id"] == event_id
+        assert meta["note"] == "tel[已脱敏]"
+        assert by_id[f"review_ack:{event_id}"]["metadata"]["reviewed_event_id"] == event_id
+        assert by_id["forged"]["metadata"] == {
+            "round_id": "7b[已脱敏]f0b47b4e530c", "prior_audit_event_id": "evt_a[已脱敏]",
+        }
+        assert all("created_at_ms" in row and not any(k.startswith("verified_") for k in row) for row in rows)
+
+
+def test_dashboard_review_ack_rolls_back_conflicts_and_storage_failures(store, dashboard_api) -> None:
+    create_app, TestClient = dashboard_api
+    original = _entry("evt_a13812345678", human_review_required=True)
+    ack_event = f"review_ack:{original.event_id}"
+    assert store.append_event(original)
+    assert store.append_event(_entry(ack_event, site_id="other-site", category="review_ack", result="FAILED"))
+    app = create_app(audit_store=store)
+    path = f"/api/audit/review/{original.event_id}/ack"
+    operator = {"operator_id": "staff_01"}
+    with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50000)) as client:
+        assert client.post(path, json=operator).status_code == 409
+        assert store.stats()["human_review"] == 1
+        assert store.query_recent(category="review_ack")[0]["result"] == "FAILED"
+
+        with store._conn:
+            store._conn.execute("DELETE FROM audit_log WHERE event_id = ?", (ack_event,))
+            store._conn.execute(
+                "CREATE TEMP TRIGGER reject_ack BEFORE INSERT ON audit_log "
+                "WHEN NEW.category = 'review_ack' BEGIN SELECT RAISE(ABORT, 'test'); END"
+            )
+        assert client.post(path, json=operator).status_code == 503
+        assert store.stats()["human_review"] == 1
+        with store._conn:
+            store._conn.execute("DROP TRIGGER reject_ack")
+
+        assert client.post(path, json=operator).json()["status"] == "acknowledged"
+        assert client.post(path, json=operator).json()["status"] == "already_acknowledged"
+        assert store.stats()["human_review"] == 0
+        ack, = store.query_recent(category="review_ack")
+        assert ack["metadata"]["reviewed_event_id"] == original.event_id
+
+
+def test_repeat_acknowledges_a_regular_event_with_a_redacted_identifier(store, dashboard_api) -> None:
+    create_app, TestClient = dashboard_api
+    original = _entry("manual_13812345678", human_review_required=True)
+    assert store.append_event(original)
+    app = create_app(audit_store=store)
+    with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50000)) as client:
+        path = f"/api/audit/review/{original.event_id}/ack"
+        body = {"operator_id": "staff_01"}
+        assert client.post(path, json=body).json() == {"status": "acknowledged"}
+        assert client.post(path, json=body).json() == {"status": "already_acknowledged"}
+    ack, = store.query_recent(category="review_ack")
+    assert ack["metadata"] == {"reviewed_event_id": "manual_[已脱敏]"}
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    ['{"reviewed_event_id":"evt_bbbbbbbbbbbb"}', "{}", "{", "[]", b"\xff"],
+)
+def test_repeat_rejects_damaged_raw_review_metadata_without_writing(store, dashboard_api, metadata) -> None:
+    create_app, TestClient = dashboard_api
+    event_id = "evt_a13812345678"
+    assert store.append_event(_entry(event_id, human_review_required=True))
+    assert store.acknowledge_review(event_id, "staff_01", 2000) == "acknowledged"
+    with store._conn:
+        store._conn.execute(
+            "UPDATE audit_log SET metadata = ? WHERE event_id = ?", (metadata, f"review_ack:{event_id}"),
+        )
+    before = store._conn.total_changes
+    app = create_app(audit_store=store)
+    with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50000)) as client:
+        response = client.post(f"/api/audit/review/{event_id}/ack", json={"operator_id": "staff_01"})
+    assert response.status_code == 409
+    assert store._conn.total_changes == before
+    row, = store.query_recent(category="review_ack")
+    expected = "evt_bbbbbbbbbbbb" if isinstance(metadata, str) and "bbbb" in metadata else None
+    if isinstance(row["metadata"], dict):
+        assert row["metadata"].get("reviewed_event_id") == expected
+
+
+@pytest.mark.parametrize("event_id", ["evt_a13812345678", "evt_bbbbbbbbbbbb"])
+def test_repeat_distinguishes_legacy_ack_from_missing_required_reference(tmp_path, event_id) -> None:
+    path = tmp_path / "audit.db"
+    ack_id = f"review_ack:{event_id}"
+    with SQLiteAuditLogStore(path) as store:
+        assert store.append_event(_entry(event_id, human_review_required=True))
+        # 模拟旧版本的确认记录，正文使用该版本的普通脱敏规则。
+        assert store.append_event(_entry(
+            ack_id, category="review_ack", result="ACKNOWLEDGED", metadata={"reviewed_event_id": event_id},
+        ))
+        with store._conn:
+            store._conn.execute("INSERT INTO review_ack VALUES (?, 'staff_01', 1000)", (event_id,))
+    with SQLiteAuditLogStore(path) as store:
+        assert store.acknowledge_review(event_id, "staff_01", 2000) == "already_acknowledged"
+        with store._conn:
+            store._conn.execute("DELETE FROM review_ack WHERE event_id = ?", (event_id,))
+            store._conn.execute("DELETE FROM audit_log WHERE event_id = ?", (ack_id,))
+        assert store.acknowledge_review(event_id, "staff_01", 3000) == "acknowledged"
+        with store._conn:
+            store._conn.execute("DELETE FROM audit_reference WHERE event_id = ?", (ack_id,))
+    with SQLiteAuditLogStore(path) as store, pytest.raises(AuditConflictError, match="存在冲突"):
+        store.acknowledge_review(event_id, "staff_01", 4000)
+
+
+def test_audit_only_exports_declared_columns_when_sqlite_schema_has_extra_fields(tmp_path, dashboard_api) -> None:
+    create_app, TestClient = dashboard_api
+    sent = []
+    with SQLiteAuditLogStore(tmp_path / "audit.db", syncer=lambda batch: sent.extend(batch) or True) as store:
+        assert store.append_event(_entry("coverage", human_review_required=True))
+        fields = set(store.query_recent()[0])
+        with store._conn:
+            store._conn.execute("ALTER TABLE audit_log ADD COLUMN phone TEXT")
+            store._conn.execute("ALTER TABLE audit_log ADD COLUMN citizen_id TEXT")
+            store._conn.execute("ALTER TABLE audit_log ADD COLUMN plate TEXT")
+            store._conn.execute(
+                "UPDATE audit_log SET phone = ?, citizen_id = ?, plate = ?",
+                ("13812345678", "827719947446099026", "鄂A00000"),
+            )
+        app = create_app(audit_store=store, live_interval_s=0.5, sync_interval_s=0)
+        with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50000)) as client:
+            history, = client.get("/api/audit/recent").json()["items"]
+            assert set(history) == fields | {"review_acknowledged"}
+            with client.websocket_connect("ws://localhost/ws/live") as live:
+                assert live.receive_json()["recent"] == [history]
+        assert set(store.query_recent()[0]) == fields
+        assert set(store.pending_entries()[0]) == fields
+        assert store.sync_pending() == 1
+        assert set(sent[0]) == fields
+
+
+def test_audit_reads_queue_references_only_when_each_field_matches_raw_metadata(store) -> None:
+    original_round = "7b827719947446099026f0b47b4e530c"
+    original_prior = "evt_a13812345678"
+    masked_round, masked_prior = "7b[已脱敏]f0b47b4e530c", "evt_a[已脱敏]"
+    assert store.append_event(_entry("resolved", category="queue_resolution", result="RESOLVED"))
+    with store._conn:
+        store._conn.execute(
+            "UPDATE audit_log SET metadata = ? WHERE event_id = 'resolved'",
+            (json.dumps({"round_id": original_round, "prior_audit_event_id": original_prior}),),
+        )
+        store._conn.execute(
+            "INSERT INTO audit_reference (event_id, round_id, prior_audit_event_id) VALUES ('resolved', ?, ?)",
+            (original_round, original_prior),
+        )
+    assert store.query_recent()[0]["metadata"] == {
+        "round_id": original_round, "prior_audit_event_id": original_prior,
+    }
+
+    with store._conn:
+        store._conn.execute("UPDATE audit_reference SET round_id = ? WHERE event_id = 'resolved'", ("a" * 32,))
+    assert store.query_recent()[0]["metadata"] == {
+        "round_id": masked_round, "prior_audit_event_id": original_prior,
+    }
+    with store._conn:
+        store._conn.execute(
+            "UPDATE audit_reference SET round_id = ?, prior_audit_event_id = ? WHERE event_id = 'resolved'",
+            (original_round, "evt_bbbbbbbbbbbb"),
+        )
+    assert store.pending_entries()[0]["metadata"] == {
+        "round_id": original_round, "prior_audit_event_id": masked_prior,
+    }
+    with store._conn:
+        store._conn.execute(
+            "UPDATE audit_log SET metadata = ? WHERE event_id = 'resolved'", ('{"prior_audit_event_id": null}',),
+        )
+    assert store.query_recent()[0]["metadata"] == {"prior_audit_event_id": None}
+    with store._conn:
+        store._conn.execute(
+            "UPDATE audit_reference SET prior_audit_event_id = ? WHERE event_id = 'resolved'", ("bad-format",),
+        )
+        store._conn.execute(
+            "UPDATE audit_log SET metadata = ? WHERE event_id = 'resolved'",
+            ('{"prior_audit_event_id":"tel13812345678"}',),
+        )
+    assert store.query_recent()[0]["metadata"] == {"prior_audit_event_id": "tel[已脱敏]"}
+
+
+def test_ack_history_does_not_substitute_a_conflicting_reference(store) -> None:
+    original = _entry("evt_a13812345678", human_review_required=True)
+    assert store.append_event(original)
+    assert store.acknowledge_review(original.event_id, "staff_01", 2000) == "acknowledged"
+    # 即使两处声称同一事件，事件号与复核记录主键不匹配时只按普通文本处理。
+    with store._conn:
+        store._conn.execute(
+            "UPDATE audit_reference SET reviewed_event_id = ? WHERE event_id = ?",
+            ("evt_b13812345678", f"review_ack:{original.event_id}"),
+        )
+        store._conn.execute(
+            "UPDATE audit_log SET metadata = ? WHERE event_id = ?",
+            ('{"reviewed_event_id":"evt_b13812345678"}', f"review_ack:{original.event_id}"),
+        )
+    ack, = store.query_recent(category="review_ack")
+    assert ack["metadata"] == {"reviewed_event_id": "evt_b[已脱敏]"}
 
 
 def test_append_is_idempotent_by_event_id(store: SQLiteAuditLogStore) -> None:

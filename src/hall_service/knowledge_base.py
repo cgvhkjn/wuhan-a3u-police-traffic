@@ -18,7 +18,9 @@ import math
 import re
 import unicodedata
 from collections import Counter
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import date
 from pathlib import Path
 from typing import Literal
@@ -67,6 +69,17 @@ _FIELD_WEIGHTS = {"title": 3.0, "question": 2.0, "tags": 1.0}
 _COMBINED_AMBIGUITY_MARGIN = 0.03
 _DEFAULT_SEMANTIC_THRESHOLD = 0.70
 _DEFAULT_SEMANTIC_MARGIN = 0.06
+_request_site: ContextVar[str | None] = ContextVar("hall_knowledge_site", default=None)
+
+
+@contextmanager
+def site_knowledge_scope(site_id: str) -> Iterator[None]:
+    """本次检索使用看板已装配的站点，避免按问句或客户端请求选择站点。"""
+    token = _request_site.set(site_id)
+    try:
+        yield
+    finally:
+        _request_site.reset(token)
 
 
 class _KnowledgeLoader(yaml.SafeLoader):
@@ -91,6 +104,7 @@ class KnowledgeDoc(BaseModel):
     status: Literal["approved", "draft", "retired"] = "draft"
     requires_human_review: bool = False
     offline_audio_file: str = ""
+    site_ids: list[str] = Field(default_factory=list)
 
     @field_validator("doc_id", "title", "answer")
     @classmethod
@@ -301,12 +315,16 @@ class ApprovedKnowledgeBase:
         query_prefix: str = "",
         semantic_threshold: float = _DEFAULT_SEMANTIC_THRESHOLD,
         semantic_margin: float = _DEFAULT_SEMANTIC_MARGIN,
+        site_id: str | None = None,
+        allow_unscoped: bool = False,
     ) -> None:
         approved = [d for d in docs if d.status == "approved"]
         duplicate_ids = sorted(doc_id for doc_id, count in Counter(d.doc_id for d in docs).items() if count > 1)
         if duplicate_ids:
             raise ValueError("知识库条目 ID 重复：" + "、".join(duplicate_ids))
         self._docs = {d.doc_id: d for d in approved}
+        self._site_id = site_id
+        self._allow_unscoped = allow_unscoped
         self._threshold_default = threshold
         self._semantic_threshold = semantic_threshold
         self._semantic_margin = semantic_margin
@@ -334,7 +352,7 @@ class ApprovedKnowledgeBase:
     def from_yaml_file(
         cls, path: str | Path, *, allow_demo: bool = False, **kwargs: object
     ) -> ApprovedKnowledgeBase:
-        return cls(cls._read_yaml(Path(path), allow_demo), **kwargs)  # type: ignore[arg-type]
+        return cls(cls._read_yaml(Path(path), allow_demo), allow_unscoped=allow_demo, **kwargs)  # type: ignore[arg-type]
 
     @classmethod
     def from_yaml_dir(
@@ -346,7 +364,7 @@ class ApprovedKnowledgeBase:
             raise FileNotFoundError(f"未在 {path} 找到知识库 YAML 文件")
         for file in files:
             docs.extend(cls._read_yaml(file, allow_demo))
-        return cls(docs, **kwargs)  # type: ignore[arg-type]
+        return cls(docs, allow_unscoped=allow_demo, **kwargs)  # type: ignore[arg-type]
 
     @staticmethod
     def _read_yaml(path: Path, allow_demo: bool) -> list[KnowledgeDoc]:
@@ -367,7 +385,7 @@ class ApprovedKnowledgeBase:
 
     @property
     def doc_count(self) -> int:
-        return len(self._docs)
+        return len(self._site_docs())
 
     @property
     def skipped_count(self) -> int:
@@ -389,10 +407,11 @@ class ApprovedKnowledgeBase:
             if pattern.search(normalize_text(query).replace(" ", "")):
                 return self._fallback(f"{reason}，超出审核知识库答复范围", confidence=0.0)
 
-        if not self._docs:
-            return self._fallback("当前没有已审核的知识条目", confidence=0.0)
+        docs = self._site_docs()
+        if not docs:
+            return self._fallback("当前站点没有可用的已审核知识条目", confidence=0.0)
 
-        combined, semantic = self._scorer.score_all(query, self._docs)
+        combined, semantic = self._scorer.score_all(query, docs)
         scored = sorted(
             ((self._with_title_bonus(query, doc_id, score), doc_id)
              for doc_id, score in combined.items()),
@@ -407,7 +426,8 @@ class ApprovedKnowledgeBase:
         effective_threshold = max(0.0, min(1.0, caller_threshold))
 
         if best_score < effective_threshold or best_score <= 0.0:
-            semantic_match = self._clear_semantic_match(semantic, effective_threshold)
+            eligible_scores = {doc_id: score for doc_id, score in semantic.items() if doc_id in docs}
+            semantic_match = self._clear_semantic_match(eligible_scores, effective_threshold)
             if semantic_match is not None:
                 best_score, best_id = semantic_match
                 matched = [best_id]
@@ -427,7 +447,7 @@ class ApprovedKnowledgeBase:
                 confidence=confidence,
                 matched=matched,
             )
-        doc = self._docs[best_id]
+        doc = docs[best_id]
         if doc.requires_human_review:
             return self._fallback(
                 "该事项须由工作人员核验后办理",
@@ -447,6 +467,17 @@ class ApprovedKnowledgeBase:
         )
 
     # ---- 内部工具 ---------------------------------------------------------
+
+    def _site_docs(self) -> dict[str, KnowledgeDoc]:
+        site = _request_site.get() or self._site_id
+        if self._site_id is not None and site != self._site_id:
+            return {}
+        return {
+            doc_id: doc for doc_id, doc in self._docs.items()
+            if "*" in doc.site_ids
+            or (site is not None and site in doc.site_ids)
+            or (not doc.site_ids and (site is None or self._allow_unscoped))
+        }
 
     def _clear_semantic_match(
         self, scores: dict[str, float], effective_threshold: float
@@ -516,13 +547,14 @@ def load_default_knowledge_base(
     *,
     allow_demo: bool | None = None,
     model_dir: str | Path | None = None,
+    site_id: str | None = None,
 ) -> ApprovedKnowledgeBase:
     """显式启用演示数据；既有无参装配保留包内演示库行为。"""
     root = Path(data_dir) if data_dir else Path(__file__).parent / "data"
     if allow_demo is None:
         allow_demo = data_dir is None
     if model_dir is None:
-        return ApprovedKnowledgeBase.from_yaml_dir(root, allow_demo=allow_demo)
+        return ApprovedKnowledgeBase.from_yaml_dir(root, allow_demo=allow_demo, site_id=site_id)
     path = Path(model_dir).resolve()
     if not path.is_dir():
         raise FileNotFoundError(f"未找到本地 BGE 模型目录：{path}")
@@ -537,7 +569,7 @@ def load_default_knowledge_base(
         return model.encode(text, normalize_embeddings=True).tolist()
 
     return ApprovedKnowledgeBase.from_yaml_dir(
-        root, allow_demo=allow_demo, embedder=embed, use_faiss=True,
+        root, allow_demo=allow_demo, site_id=site_id, embedder=embed, use_faiss=True,
     )
 
 
