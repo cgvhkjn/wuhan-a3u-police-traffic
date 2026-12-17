@@ -115,9 +115,8 @@ class A3UAudioAdapter:
         """供同步执行器在动作前检查当次文件。每次询问 HDU，绝不触发播放或复用健康状态。"""
         if not valid_media_name(file_name) or not callable(self._media_ready):
             return False
-        if self._hall and file_name.casefold().startswith("hall/"):
-            if not self._hall.permits(file_name):
-                return False
+        if self._hall and not self._hall.purpose(file_name):
+            return False
         try:
             return self._media_ready(file_name) is True
         except Exception as exc:
@@ -139,10 +138,9 @@ class A3UAudioAdapter:
             if trace_id in self._unconfirmed_tts:
                 return False, _UNCONFIRMED
 
-        # 直接指定的问答文件可能不在 hall/ 目录，同样必须在本站清单内。
-        if self._hall and trace_id.startswith("hall_qa_") and not self._hall.permits(cleaned):
-            return False, trace_id
         if not self.media_ready(cleaned):
+            return False, trace_id
+        if self._hall and not self._hall.authorize_play(cleaned, trace_id.strip()):
             return False, trace_id
 
         payload: dict[str, Any] = {

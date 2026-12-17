@@ -2,6 +2,8 @@
 
 import threading
 import wave
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from unittest.mock import Mock, patch
 
 import pytest
@@ -18,6 +20,7 @@ from adapters import (
 )
 from contracts.models import HallQueryRequest, HallQueryResult, QueueCallRecord, QueueSource
 from orchestrator import build_orchestrator_from_files, load_site_config
+from orchestrator.config_loader import load_approved_actions
 from tests.fakes.in_memory_ports import FakeAuditLogPort, FakeHallKnowledgePort
 from tests.scenarios.helpers import (
     APPROVED_ACTIONS_YAML,
@@ -285,3 +288,250 @@ def test_normal_publicity_still_dispatches_once(tmp_path, site):
     assert orch.handle_traffic_publicity_step(10100).executed
     assert calls.count("SendMotionCommand") == calls.count("PlayMediaFile") == 1
     assert audit.order[-1].result == "EXECUTED"
+
+
+@contextmanager
+def _loopback(assets, cfg):
+    """实际经过 HTTP 编解码和 HDU 请求分派，所有素材仅在临时目录。"""
+    host = "127.0.0.1"
+    with create_hdu_server(assets.for_site(cfg), (host, 0), cfg.windows, host) as srv:
+        thread = threading.Thread(target=srv.serve_forever, args=(0.02,), daemon=True)
+        thread.start()
+        try:
+            yield HduSpeechClient(host, srv.server_port), f"http://{host}:{srv.server_port}"
+        finally:
+            srv.shutdown()
+            thread.join(timeout=2)
+
+
+def _prepare_ticket(port, win, ticket="A109"):
+    record = QueueCallRecord(
+        ticket_no=ticket, window_id=win.window_id, source=QueueSource.API, timestamp_ms=10000,
+    )
+    return port.prepare_queue_call_audio(record, win.label, win.direction_hint, "模拟叫号")
+
+
+@pytest.mark.parametrize("site,other", [SITES, SITES[::-1]])
+def test_all_routes_check_site_even_with_identical_windows(tmp_path, site, other):
+    """复制完全相同的窗口和文件配置，两个方向的错站请求都不能通过。"""
+    cfg = _config(site)
+    cfg.hall_doc_audio_map = {"A": "answer.pcm"}
+    wrong = cfg.model_copy(update={"site_id": _config(other).site_id})
+    win = cfg.windows[0]
+    synth = Mock(return_value=bytes(16))
+    assets = OfflineSpeechAdapter(tmp_path, synthesize=synth)
+    for name in (RED, "legacy.pcm", "answer.pcm"):
+        (tmp_path / name).write_bytes(bytes(16))
+    with _loopback(assets, cfg) as (remote, base):
+        for port in (remote, remote.for_site(wrong)):
+            assert not port.health_check()
+            assert not port.media_ready(RED)
+            assert not port.resolve_hall_answer_audio(_answer("A"))
+            assert not _prepare_ticket(port, win)
+        rpc = AimDKRpcClient()
+        requests = {
+            "/health": {},
+            "/ready": {"name": RED},
+            "/hall": {"matched_doc_ids": ["A"], "needs_human_review": False, "docs": ["A"]},
+            "/queue": {
+                "ticket": "A109", "window": win.window_id, "label": win.label,
+                "hint": win.direction_hint, "request_id": "a" * 32,
+            },
+        }
+        for route, payload in requests.items():
+            for missing in ({}, {"site_id": ""}, {"site_id": wrong.site_id}):
+                reply = rpc.post_json(base + route, {**payload, **missing})
+                assert reply.ok and reply.data["site_id"] == cfg.site_id
+                assert not reply.data["ready"] and not reply.data["name"]
+        synth.assert_not_called()
+        for name, allowed in [(RED, True), ("legacy.pcm", False)]:
+            data = {"site_id": cfg.site_id, "name": name}
+            assert rpc.post_json(base + "/ready", data).data["ready"] is allowed
+        current = remote.for_site(cfg)
+        assert current.health_check() and current.media_ready(RED)
+        assert current.resolve_hall_answer_audio(_answer("A")) == "answer.pcm"
+        assert current.media_ready(_prepare_ticket(current, win))
+        synth.assert_called_once()
+
+
+@pytest.mark.parametrize("echo", [None, "", "other-site"])
+def test_missing_or_inconsistent_site_echo_fails_closed(echo):
+    """其他字段完全正确也不能接受漏站或错站回执。"""
+    cfg = _config(SITES[0])
+    cfg.hall_doc_audio_map = {"A": "a.pcm"}
+    seen = []
+
+    def transport(method, url, payload, timeout):
+        op = url.rsplit("/", 1)[-1]
+        seen.append((op, payload["site_id"]))
+        data = {
+            "ready": True, "name": RED, "purpose": "action:traffic_stop_publicity", "docs": [],
+        }
+        if op == "hall":
+            data.update(name="a.pcm", docs=["A"], selected_doc_id="A")
+        if op == "queue":
+            data.update(name="queue/call_" + "1" * 32 + ".wav", request_id=payload["request_id"])
+        if echo is not None:
+            data["site_id"] = echo
+        return RpcResponse(True, 200, data)
+
+    rpc = AimDKRpcClient(transport=transport)
+    port = HduSpeechClient("127.0.0.1", 12345, client=rpc).for_site(cfg)
+    assert not port.health_check()
+    assert not port.media_ready(RED)
+    assert not port.resolve_hall_answer_audio(_answer("A"))
+    assert not _prepare_ticket(port, cfg.windows[0])
+    assert seen == [(op, cfg.site_id) for op in ("health", "ready", "hall", "queue")]
+
+
+@pytest.mark.parametrize("site", SITES)
+def test_hall_full_associations_and_final_source(tmp_path, site):
+    """同文件关联文档不同即拒绝。多候选有明确来源才接受，转人工只返回兜底。"""
+    cfg = _config(site)
+    cfg.hall_doc_audio_map = {"A": "a.pcm", "B": "b.pcm", "C": "a.pcm"}
+    cfg.hall_fallback_audio_file = "human.pcm"
+    for name in ("a.pcm", "b.pcm", "human.pcm"):
+        (tmp_path / name).write_bytes(bytes(16))
+    assets = OfflineSpeechAdapter(tmp_path)
+    with _loopback(assets, cfg) as (remote, base):
+        partial = cfg.model_copy(update={"hall_doc_audio_map": {"A": "a.pcm"}})
+        assert not remote.for_site(partial).resolve_hall_answer_audio(_answer("A"))
+        assert not remote.for_site(partial).media_ready("a.pcm")
+        for port in (remote.for_site(cfg), assets.for_site(cfg)):
+            result = _answer("A")
+            result.matched_doc_ids.append("B")
+            assert not port.resolve_hall_answer_audio(result)
+            selected = result.model_copy(update={"selected_doc_id": "A"})
+            assert port.resolve_hall_answer_audio(selected) == "a.pcm"
+            selected.offline_audio_file = "b.pcm"
+            assert not port.resolve_hall_answer_audio(selected)
+            selected.needs_human_review = True
+            assert port.resolve_hall_answer_audio(selected) == "human.pcm"
+            for ids in ([], ["B"], ["B", "C"]):
+                wrong = result.model_copy(update={"matched_doc_ids": ids, "selected_doc_id": "A"})
+                assert not port.resolve_hall_answer_audio(wrong)
+        data = {
+            "site_id": cfg.site_id, "matched_doc_ids": ["B"], "selected_doc_id": "A",
+            "docs": ["A", "C"], "needs_human_review": False,
+        }
+        assert not AimDKRpcClient().post_json(base + "/hall", data).data["name"]
+
+
+@pytest.mark.parametrize("hardware", [False, True])
+def test_purpose_isolation_and_queue_grants(tmp_path, hardware):
+    """两种装配都拒绝错用途、同票旧轮次、其他票和已消费的文件。"""
+    cfg = _config(SITES[0], hardware)
+    cfg.hall_fallback_audio_file = "human.pcm"
+    cfg.hall_doc_audio_map = {
+        "A": "a.pcm", "B": RED, "C": "clips/a.pcm", "D": "human.pcm",
+    }
+    (tmp_path / "clips").mkdir()
+    actions = load_approved_actions(APPROVED_ACTIONS_YAML)
+    for name in ["a.pcm", "human.pcm", "legacy.pcm", "clips/a.pcm"]:
+        (tmp_path / name).write_bytes(bytes(16))
+    for unit in actions.values():
+        (tmp_path / unit.offline_audio_file).write_bytes(bytes(16))
+    assets = OfflineSpeechAdapter(tmp_path, synthesize=lambda _: bytes(16))
+    calls = []
+    bundle = build_adapters_from_site_config(
+        cfg, offline_speech_port=assets, rpc_client=_rpc(calls),
+    )
+    port, audio = bundle.offline_speech_port, bundle.audio_port
+    assert port.hall.actions == {key: unit.offline_audio_file for key, unit in actions.items()}
+    assert port.hall.docs == {"A": "a.pcm"}
+    for name in ("legacy.pcm", "clips/a.pcm"):
+        assert not audio.media_ready(name)
+    for name in ("a.pcm", "human.pcm", "legacy.pcm", "helmet_reminder.pcm"):
+        assert not audio.play_media_file(name, "traffic_stop_publicity_test")[0]
+    assert not audio.play_media_file(RED, "hall_qa_test")[0]
+    assert not audio.play_media_file(RED, "queue_A109_test")[0]
+    first = _prepare_ticket(port, cfg.windows[0])
+    assert audio.media_ready(first)
+    second = _prepare_ticket(port, cfg.windows[0])
+    assert second and first != second and (tmp_path / first).is_file()
+    assert not audio.media_ready(first)
+    assert not assets.for_site(cfg).media_ready(second)
+    assert not audio.play_media_file(second, "hall_qa_test")[0]
+    assert not audio.play_media_file(second, "queue_B109_test")[0]
+    assert not calls
+    assert audio.play_media_file(second, "queue_A109_test")[0]
+    assert not audio.play_media_file(second, "queue_A109_repeat")[0]
+    for key, unit in actions.items():
+        assert audio.play_media_file(unit.offline_audio_file, f"{key}_test")[0]
+    if hardware:
+        assert calls == ["PlayMediaFile"] * (len(actions) + 1)
+    else:
+        assert len(audio.media_history) == len(actions) + 1
+
+
+def test_hdu_rejects_unbound_server_and_mismatched_action_use(tmp_path):
+    """服务必须独立绑定站点，主控与 HDU 各自登记的用途必须一致。"""
+    cfg = _config(SITES[0])
+    (tmp_path / RED).write_bytes(bytes(16))
+    assets = OfflineSpeechAdapter(tmp_path, action_audio={"helmet_reminder": RED})
+    with pytest.raises(ValueError, match="绑定站点"):
+        create_hdu_server(assets, ("127.0.0.1", 0), cfg.windows, "127.0.0.1")
+    with _loopback(assets, cfg) as (remote, base):
+        assert not remote.for_site(cfg).media_ready(RED)
+        current = HduSpeechClient(
+            "127.0.0.1", int(base.rsplit(":", 1)[1]), action_audio={"helmet_reminder": RED},
+        )
+        assert current.for_site(cfg).media_ready(RED)
+
+
+def test_same_ticket_late_completion_never_replaces_current_call(tmp_path):
+    """人工阻塞第一轮，第二轮先成功，再放行旧轮次，确保旧录音拿不到授权。"""
+    cfg = _config(SITES[0])
+    started = threading.Event()
+    release = threading.Event()
+
+    def synthesize(text):
+        if not started.is_set():
+            started.set()
+            assert release.wait(5)
+        return bytes(16)
+
+    port = OfflineSpeechAdapter(tmp_path, synthesize=synthesize, keep=1).for_site(cfg)
+    win = cfg.windows[0]
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        old = pool.submit(_prepare_ticket, port, win)
+        try:
+            assert started.wait(5)
+            latest = _prepare_ticket(port, win)
+            assert port.media_ready(latest)
+        finally:
+            release.set()
+        assert old.result(timeout=5) == ""
+    assert port.media_ready(latest)
+    assert len(list((tmp_path / "queue").glob("call_*.wav"))) == 1
+
+
+def test_hdu_ready_requires_current_queue_request(tmp_path):
+    """伪造、遗漏、串用请求号以及同票上一轮都不能凭仍在磁盘的文件通过。"""
+    cfg = _config(SITES[1])
+    win = cfg.windows[0]
+    rpc = AimDKRpcClient()
+    assets = OfflineSpeechAdapter(tmp_path, synthesize=lambda _: bytes(16))
+    with _loopback(assets, cfg) as (_, base):
+        def prepare(request_id):
+            data = {
+                "site_id": cfg.site_id, "request_id": request_id, "window": win.window_id,
+                "ticket": "A109", "label": win.label, "hint": win.direction_hint,
+            }
+            reply = rpc.post_json(base + "/queue", data).data
+            assert reply["request_id"] == request_id and reply["site_id"] == cfg.site_id
+            return reply["name"]
+
+        def ready(name, **fields):
+            data = {"site_id": cfg.site_id, "name": name, **fields}
+            return rpc.post_json(base + "/ready", data).data["ready"]
+
+        first = prepare("a" * 32)
+        assert not ready(first)
+        assert not ready(first, request_id="b" * 32)
+        assert ready(first, request_id="a" * 32)
+        second = prepare("b" * 32)
+        assert (tmp_path / first).is_file()
+        assert not ready(first, request_id="a" * 32)
+        assert not ready(second, request_id="a" * 32)
+        assert ready(second, request_id="b" * 32)

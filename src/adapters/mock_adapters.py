@@ -123,9 +123,8 @@ class SimAudioAdapter:
         """模拟动作前预检，注入素材服务时使用实际核验结果。"""
         if not self.healthy or not valid_media_name(file_name):
             return False
-        if self._hall and file_name.casefold().startswith("hall/"):
-            if not self._hall.permits(file_name):
-                return False
+        if self._hall and not self._hall.purpose(file_name):
+            return False
         try:
             return self._media_ready is None or self._media_ready(file_name) is True
         except Exception:
@@ -143,9 +142,9 @@ class SimAudioAdapter:
         if not self.healthy or not cleaned or not actual_trace:
             return False, trace_id
 
-        if self._hall and trace_id.startswith("hall_qa_") and not self._hall.permits(cleaned):
-            return False, trace_id
         if not self.media_ready(cleaned):
+            return False, trace_id
+        if self._hall and not self._hall.authorize_play(cleaned, trace_id.strip()):
             return False, trace_id
         with self._lock:
             self.media_history.append((cleaned, actual_trace, domain))

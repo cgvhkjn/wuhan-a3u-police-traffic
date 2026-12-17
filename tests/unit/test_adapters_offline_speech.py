@@ -225,14 +225,20 @@ def test_hdu_loopback_and_playback_recheck(tmp_path):
             res = HallQueryResult(answer_text="测试", confidence=1, matched_doc_ids=["demo"])
             assert client.resolve_hall_answer_audio(res) == "hall/demo.wav"
             assert not client.prepare_queue_call_audio(CALL, win.label, "错误方向", "测试")
-            name = client.prepare_queue_call_audio(CALL, win.label, win.direction_hint, "测试")
-            assert client.media_ready(name)
             bundle = build_adapters_from_site_config(
                 cfg, rpc_client=AimDKRpcClient(transport=transport), offline_speech_port=client
             )
-            assert bundle.audio_port.play_media_file(name, "req") == (True, "played")
+            bound = bundle.offline_speech_port
+            name = bound.prepare_queue_call_audio(CALL, win.label, win.direction_hint, "测试")
+            assert bound.media_ready(name)
+            assert not client.media_ready(name)
+            trace = "queue_A109_12345678"
+            assert bundle.audio_port.play_media_file(name, trace) == (True, "played")
+            assert not bundle.audio_port.play_media_file(name, trace)[0]
+            name = bound.prepare_queue_call_audio(CALL, win.label, win.direction_hint, "测试")
+            assert bound.media_ready(name)
             (tmp_path / name).unlink()
-            assert not bundle.audio_port.play_media_file(name, "req2")[0]
+            assert not bundle.audio_port.play_media_file(name, "queue_A109_abcdef12")[0]
             assert not bundle.audio_port.play_tts("无离线文件", "req3")[0]
             assert calls == ["PlayMediaFile"]
         finally:
@@ -256,13 +262,18 @@ def test_hardware_rejects_wrong_hdu():
 def test_uncertain_file_check_never_plays(reply):
     """网络超时、错文件、伪布尔值都不能放行播放。"""
     calls = []
+    cfg = load_site_config(SITE_8F_HALL)
+    cfg.hall_doc_audio_map = {"D": "clip.wav"}
 
     def transport(method, url, payload, timeout):
         calls.append(url.split("/")[-1])
-        return reply
+        return RpcResponse(
+            reply.ok, reply.status_code,
+            {**payload, **reply.data}, error=reply.error,
+        )
 
     rpc = AimDKRpcClient(transport=transport)
-    client = HduSpeechClient("127.0.0.1", 12345, client=rpc)
+    client = HduSpeechClient("127.0.0.1", 12345, client=rpc).for_site(cfg)
     audio = A3UAudioAdapter(rpc_client=rpc, media_ready=client.media_ready)
     assert audio.play_media_file("clip.wav", "test") == (False, "test")
     assert calls == ["ready"]
@@ -284,11 +295,13 @@ def test_b1_hdu_and_local_use_same_ticket_text(tmp_path, hint):
     raw = f"请 A109 号办理人前往 12号窗口，{hint}。"
     assert assets.prepare_queue_call_audio(CALL, win.label, hint, raw)
     host = "127.0.0.1"
-    with create_hdu_server(assets, (host, 0), [win], host) as srv:
+    cfg = load_site_config(SITE_8F_HALL)
+    cfg.windows = [win]
+    with create_hdu_server(assets.for_site(cfg), (host, 0), [win], host) as srv:
         thread = threading.Thread(target=srv.serve_forever, args=(0.02,), daemon=True)
         thread.start()
         try:
-            client = HduSpeechClient(host, srv.server_port)
+            client = HduSpeechClient(host, srv.server_port).for_site(cfg)
             assert client.prepare_queue_call_audio(CALL, win.label, hint, raw)
         finally:
             srv.shutdown()
