@@ -242,6 +242,7 @@ class HallQueryResult(BaseModel):
     answer_text: str
     confidence: float = Field(ge=0.0, le=1.0)
     matched_doc_ids: list[str] = Field(default_factory=list)
+    selected_doc_id: str = ""
     checklist_items: list[str] = Field(default_factory=list)
     needs_human_review: bool = False
     fallback_reason: str = ""
@@ -267,6 +268,7 @@ class TrafficFlowSnapshot(BaseModel):
     obstruction_detected: bool = False
     line_pressing_count: int = Field(default=0, ge=0)
     timestamp_ms: int
+    source_site_id: str = ""
 
 
 class TimingPlanOption(BaseModel):

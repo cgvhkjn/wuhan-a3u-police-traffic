@@ -1890,3 +1890,376 @@ def test_hall_audio_muted_display_only_mode():
     assert len(ports["audio"].media_calls) == 0
     assert len(tts_called) == 0
     assert len(asset_called) == 0
+
+
+@pytest.mark.parametrize("channel", ["stop_tts", "stop_hal_audio", "reset_motion"])
+@pytest.mark.parametrize("interleave", ["recover", "estop", "takeover"])
+def test_issue30_publicity_cleanup_all_stop_channels_and_first_success_receipt(
+    channel: str, interleave: str
+):
+    """#30 增量回归：三停机通道阻塞期间均登记在途并拦截恢复/派发；首次成功回执被抢占时不覆盖急停/接管且不误记失败。"""
+    from concurrent.futures import ThreadPoolExecutor
+
+    orch, ports = _make_orch()
+    assert orch.run_self_check(now_ms=9_000, operator_id="op_ryy").passed is True
+    ports["signal"].lamp = SignalLampState(phase=LampPhase.RED, timestamp_ms=10_000)
+    assert orch.handle_traffic_publicity_step(now_ms=10_000).executed is True
+
+    entered = threading.Event()
+    release = threading.Event()
+    target_port = ports["motion"] if channel == "reset_motion" else ports["audio"]
+    orig_fn = getattr(target_port, channel)
+
+    def _blocked_once(*args, **kwargs):
+        if entered.is_set():
+            return orig_fn(*args, **kwargs)
+        entered.set()
+        assert release.wait(5)
+        return orig_fn(*args, **kwargs)
+
+    setattr(target_port, channel, _blocked_once)
+    nav_calls: list[tuple] = []
+    orig_nav = ports["nav"].navigate_to_goal
+    ports["nav"].navigate_to_goal = lambda **kw: (nav_calls.append((kw,)) or orig_nav(**kw))
+
+    recovered = False
+    dispatched = False
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(orch.handle_traffic_publicity_step, 19_000)
+        try:
+            assert entered.wait(3)
+            snap_during = orch.get_runtime_snapshot()
+            assert snap_during["stop_in_flight"] > 0
+            if interleave == "recover":
+                recovered = orch.confirm_recovery("op_ryy", "在途尝试恢复", 19_001)
+                try:
+                    dispatched, _ = orch.dispatch_patrol_waypoint(1, 2, "op_ryy", 19_002)
+                except RuntimeError:
+                    dispatched = False
+            elif interleave == "estop":
+                orch.trigger_estop("阻塞期急停", 19_001, operator_id="op_ryy")
+            else:
+                orch.takeover_manual("op_ryy", "阻塞期接管", 19_001)
+            audit_start = len(ports["audit"].order)
+        finally:
+            release.set()
+        if interleave == "recover":
+            assert future.result(timeout=5).executed is False
+        else:
+            with pytest.raises(RuntimeError):
+                future.result(timeout=5)
+
+    snap_after = orch.get_runtime_snapshot()
+    assert snap_after["stop_in_flight"] == 0
+    assert recovered is False and dispatched is False and nav_calls == []
+    late_results = [e.result for e in ports["audit"].order[audit_start:]]
+    assert "STOP_INCOMPLETE" not in late_results
+    if interleave == "estop":
+        assert orch.scene == SceneMode.ESTOP and orch.control_owner == ControlOwner.HUMAN
+    elif interleave == "takeover":
+        assert orch.scene == SceneMode.MANUAL_OVERRIDE and orch.control_owner == ControlOwner.HUMAN
+    else:
+        assert orch.scene == SceneMode.FAULT
+
+
+@pytest.mark.parametrize("risk_kind", ["A2000003", "H1_FATAL"])
+def test_issue31_recovery_rejection_locks_immediately_and_dedups_repeated_polls(risk_kind: str):
+    """#31 增量回归：IDLE/AUTO 下恢复检出告警立即锁定防新导航；持续告警重复巡检不虚增 estop_count；升级 H1 必补发软件急停。"""
+    orch, ports = _make_orch()
+    assert orch.run_self_check(now_ms=10_000, operator_id="op_ryy").passed is True
+
+    sw_calls = 0
+    orig_sw = ports["safety"].trigger_software_estop
+
+    def _spy_sw() -> bool:
+        nonlocal sw_calls
+        sw_calls += 1
+        return orig_sw()
+
+    ports["safety"].trigger_software_estop = _spy_sw
+
+    if risk_kind == "A2000003":
+        ports["safety"].alerts = [
+            HDSAlert(
+                alert_id="a1",
+                alert_code="A2000003",
+                level=AlertLevel.H5_STATUS,
+                description="物理急停拍下",
+            )
+        ]
+    else:
+        ports["safety"].alerts = [
+            HDSAlert(
+                alert_id="h1",
+                alert_code="A9990001",
+                level=AlertLevel.H1_FATAL,
+                description="底盘致命故障",
+            )
+        ]
+
+    # 1. 第 5 秒恢复被拒 -> 立即锁定 ESTOP/HUMAN，不再停留 IDLE/AUTO
+    assert orch.confirm_recovery("op_ryy", "尝试恢复", now_ms=15_000) is False
+    assert orch.scene == SceneMode.ESTOP
+    assert orch.control_owner == ControlOwner.HUMAN
+    assert orch.metrics.estop_count == 1
+    assert sw_calls == (1 if risk_kind == "H1_FATAL" else 0)
+
+    # 2. 第 5.1 秒紧接着派发导航必须被拒绝，模拟导航端口提交数为 0
+    with pytest.raises(RuntimeError):
+        orch.dispatch_patrol_waypoint(1, 101, "op_ryy", 15_100)
+    assert ports["nav"].active_tasks == {}
+
+    # 3. 持续同一告警多次巡检和重复恢复，estop_count 维持 1 不虚增
+    assert orch.poll_safety_monitors(now_ms=20_500) is True
+    assert orch.confirm_recovery("op_ryy", "重复恢复", now_ms=21_000) is False
+    assert orch.metrics.estop_count == 1
+
+    # 4. 原本为 A2000003（未发软件急停）锁定时，新出现 H1_FATAL 必须补发软件急停，绝不因去重漏发
+    if risk_kind == "A2000003":
+        ports["safety"].alerts.append(
+            HDSAlert(
+                alert_id="h2",
+                alert_code="A9990002",
+                level=AlertLevel.H1_FATAL,
+                description="新增致命故障",
+            )
+        )
+        assert orch.poll_safety_monitors(now_ms=26_000) is True
+        assert sw_calls == 1
+        assert orch.metrics.estop_count == 2
+
+
+def test_issue32_late_nav_cancel_preserves_audio_stop_failure():
+    """#32 增量回归：停音通道失败对照下，迟到导航取消失败不覆盖停音未确认原因。"""
+    from concurrent.futures import ThreadPoolExecutor
+
+    orch, ports = _make_orch()
+    assert orch.run_self_check(now_ms=9_000, operator_id="op_ryy").passed is True
+
+    entered = threading.Event()
+    release = threading.Event()
+    orig_nav = ports["nav"].navigate_to_goal
+    orig_cancel = ports["nav"].cancel_task
+    orig_hal = ports["audio"].stop_hal_audio
+
+    def _delayed_nav(**kwargs):
+        res = orig_nav(**kwargs)
+        entered.set()
+        assert release.wait(5)
+        return res
+
+    ports["nav"].navigate_to_goal = _delayed_nav
+    ports["nav"].cancel_task = lambda task_id: False
+    ports["audio"].stop_hal_audio = lambda: False
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(orch.dispatch_patrol_waypoint, 1, 2, "op_ryy", 10_000)
+        try:
+            assert entered.wait(3)
+            orch.stop_current_execution("op_ryy", 10_100)
+            orig_reason = orch.get_runtime_snapshot()["stop_unconfirmed_reason"]
+            assert "停音或动作复位未确认" in orig_reason
+        finally:
+            release.set()
+        with pytest.raises(RuntimeError):
+            future.result(timeout=5)
+
+    combined = orch.get_runtime_snapshot()["stop_unconfirmed_reason"]
+    assert "停音或动作复位未确认" in combined
+    assert "导航任务未确认取消:" in combined
+
+    ports["nav"].cancel_task = orig_cancel
+    orch.stop_current_execution("op_ryy", 10_200)
+    assert orch.active_nav_task_ids == []
+    assert "停音或动作复位未确认" in orch.get_runtime_snapshot()["stop_unconfirmed_reason"]
+    assert orch.confirm_recovery("op_ryy", "停音未确认", 10_300) is False
+
+    ports["audio"].stop_hal_audio = orig_hal
+    orch.stop_current_execution("op_ryy", 10_400)
+    assert orch.confirm_recovery("op_ryy", "全部核清", 10_500) is True
+
+
+def test_issue33_offline_preflight_blocks_motion_and_unifies_hall_answer_source():
+    """#33 增量回归：离线同步动作前实时预检缺素材/超时/被抢占不发动作（大厅静音不豁免）；大厅问答统一 selected_doc_id 来源且转人工只用本站兜底。"""
+    from contracts.models import HallQueryRequest, HallQueryResult
+
+    orch, ports = _make_orch()
+    orch.config.network_mode = "offline_lan"
+    orch.config.prefer_offline_audio = True
+    orch.config.hall_audio_muted = True  # 大厅静音绝不豁免宣传素材预检
+    assert orch.run_self_check(now_ms=9_000, operator_id="op_ryy").passed is True
+
+    # 1. media_ready 返回 False 或抛超时异常 -> 动作和音频调用均为 0
+    ports["audio"].media_ready = lambda name: False
+    ports["signal"].lamp = SignalLampState(phase=LampPhase.RED, timestamp_ms=10_000)
+    dec1 = orch.handle_traffic_publicity_step(now_ms=10_000)
+    assert dec1.executed is False
+    assert len(ports["motion"].played) == 0
+    assert len(ports["audio"].media_calls) == 0
+    assert ports["audit"].order[-1].result == "REJECTED"
+
+    def _timeout_ready(_name: str) -> bool:
+        raise TimeoutError("hdu ready timeout")
+
+    ports["audio"].media_ready = _timeout_ready
+    dec2 = orch.handle_traffic_publicity_step(now_ms=10_100)
+    assert dec2.executed is False
+    assert len(ports["motion"].played) == 0
+
+    # 2. 预检返回期间被急停抢占 -> 动作和音频调用均为 0
+    def _estop_during_ready(_name: str) -> bool:
+        orch.trigger_estop("预检期间急停", now_ms=10_200, operator_id="op_ryy")
+        return True
+
+    ports["audio"].media_ready = _estop_during_ready
+    with pytest.raises(RuntimeError):
+        orch.handle_traffic_publicity_step(now_ms=10_200)
+    assert len(ports["motion"].played) == 0
+    assert len(ports["audio"].media_calls) == 0
+
+    # 3. 恢复后验证大厅问答多候选 selected_doc_id 与错配拦截、转人工仅用本站兜底
+    ports["safety"].emergency = EmergencyState()
+    assert orch.confirm_recovery("op_ryy", "恢复测试大厅问答", now_ms=10_300) is True
+    orch.config.hall_audio_muted = False
+    orch.config.hall_fallback_audio_file = "hall/fallback_site.wav"
+    orch.config.hall_doc_audio_map = {"DOC_A": "hall/a.wav", "DOC_B": "hall/b.wav"}
+    ports["audio"].media_ready = lambda name: True
+    ports["audio"].play_tts = lambda *a, **kw: (False, "no_tts")
+
+    class _MultiDocKB:
+        def __init__(self) -> None:
+            self.res: HallQueryResult | None = None
+
+        def query_approved_kb(self, req: HallQueryRequest, threshold: float) -> HallQueryResult:
+            assert self.res is not None
+            return self.res
+
+    kb = _MultiDocKB()
+    orch._hall_kb = kb
+
+    # 3a. 多候选带明确 selected_doc_id="DOC_A" -> 精准命中 hall/a.wav
+    kb.res = HallQueryResult(
+        answer_text="A业务答复",
+        confidence=0.95,
+        matched_doc_ids=["DOC_A", "DOC_B"],
+        selected_doc_id="DOC_A",
+    )
+    orch.handle_hall_query(HallQueryRequest(query_text="咨询A", timestamp_ms=11_000))
+    assert ports["audio"].media_calls[-1][0] == "hall/a.wav"
+    assert ports["audit"].order[-1].result == "ANSWERED"
+
+    # 3b. 返回 DOC_A 却携带 DOC_B 显式文件 -> 拒播不误播 B
+    media_before = len(ports["audio"].media_calls)
+    kb.res = HallQueryResult(
+        answer_text="A业务答复",
+        confidence=0.95,
+        matched_doc_ids=["DOC_A", "DOC_B"],
+        selected_doc_id="DOC_A",
+        offline_audio_file="hall/b.wav",
+    )
+    orch.handle_hall_query(HallQueryRequest(query_text="错配测试", timestamp_ms=11_100))
+    assert len(ports["audio"].media_calls) == media_before
+    assert ports["audit"].order[-1].result == "AUDIO_FAIL"
+
+    # 3c. 转人工结果即使携带 hall/b.wav 也绝不误播 B，只播本站兜底
+    kb.res = HallQueryResult(
+        answer_text="请人工复核",
+        confidence=0.95,
+        matched_doc_ids=["DOC_B"],
+        needs_human_review=True,
+        offline_audio_file="hall/b.wav",
+    )
+    res_human = orch.handle_hall_query(HallQueryRequest(query_text="转人工", timestamp_ms=11_200))
+    assert res_human.offline_audio_file == "hall/fallback_site.wav"
+    assert ports["audio"].media_calls[-1][0] == "hall/fallback_site.wav"
+    assert ports["audit"].order[-1].result == "FALLBACK_HUMAN"
+
+
+def test_issue34_timing_rejects_mismatched_perception_source_site():
+    """#34 增量回归：快照或感知实例声明的站点与当前编排不符时，降级 NO_VALID_DATA 并双记录审计。"""
+    from contracts.models import TimingPlanOption, TimingRecommendation, TrafficFlowSnapshot
+
+    orch, ports = _make_orch()
+    orch._timing_plans = [
+        TimingPlanOption(
+            plan_id="PLAN_OFF_PEAK",
+            intersection_id="jiangan_sim_t_junction_01",
+            name="平峰均衡方案",
+            applicable_periods=["08:00-09:00"],
+            cycle_sec=80,
+            main_green_sec=36,
+            branch_green_sec=22,
+            pedestrian_green_sec=16,
+        )
+    ]
+
+    class _StubAdvisor:
+        def recommend_plan(self, snapshot, plans):
+            return TimingRecommendation(
+                intersection_id=snapshot.intersection_id,
+                recommended_plan_id=plans[0].plan_id,
+                recommended_plan_name=plans[0].name,
+                rationale="stub",
+                simulation_only=True,
+                estimated_queue_reduction_pct=12.0,
+            )
+
+    orch._timing_advisor = _StubAdvisor()
+    ports["perception"].snapshot = TrafficFlowSnapshot(
+        intersection_id="jiangan_sim_t_junction_01",
+        period_label="08:00-09:00",
+        main_queue_len=5,
+        branch_queue_len=2,
+        pedestrian_count=3,
+        timestamp_ms=10_000,
+        source_site_id="wuhan_jiangan_8f_hall_sim",
+    )
+    rec = orch.handle_traffic_timing_step("jiangan_sim_t_junction_01", "08:00-09:00", 10_100)
+    assert rec.recommended_plan_id == "NO_VALID_DATA"
+    assert rec.estimated_queue_reduction_pct == 0.0
+    entry = ports["audit"].order[-1]
+    assert entry.result == "SITE_SOURCE_MISMATCH"
+    assert entry.metadata["expected_site_id"] == orch.config.site_id
+    assert entry.metadata["source_site_id"] == "wuhan_jiangan_8f_hall_sim"
+
+
+def test_issue35_reminder_handover_followed_by_phase_switch_does_not_reclean_old_publicity():
+    """#35 增量回归：视觉提醒接替旧宣传后切绿灯且部分受理，不因残留旧相位重复扣减或触发 phase_switch_cleanup。"""
+    sim_now = [10_000]
+    orch, ports = _make_orch()
+    orch._clock_ms_fn = lambda: sim_now[0]
+    assert orch.run_self_check(now_ms=9_000, operator_id="op_ryy").passed is True
+
+    # 10,000ms 启动 6s 红灯宣传
+    ports["signal"].lamp = SignalLampState(phase=LampPhase.RED, timestamp_ms=10_000)
+    assert orch.handle_traffic_publicity_step(now_ms=10_000).executed is True
+
+    # 11,000ms 注入 NO_HELMET 提醒并双受理 -> 旧宣传一次性结算为 1,000ms 且清空旧相位
+    sim_now[0] = 11_000
+    ports["perception"].events.append(
+        VisionEvent(
+            event_type=EventType.NO_HELMET,
+            zone_id="z1",
+            track_id="T_handover_1",
+            confidence=0.95,
+            timestamp_ms=11_000,
+        )
+    )
+    assert len(orch.handle_vision_events(now_ms=11_000)) == 1
+
+    # 12,000ms 切绿灯且动作拒绝、音频受理 -> 不应触发旧相位 phase_switch_cleanup，旧宣传保持 1,000ms
+    sim_now[0] = 12_000
+    ports["signal"].lamp = SignalLampState(phase=LampPhase.GREEN, timestamp_ms=12_000)
+    ports["motion"].healthy = False
+    dec = orch.handle_traffic_publicity_step(now_ms=12_000)
+    assert dec.executed is False
+    entry = ports["audit"].order[-1]
+    assert entry.result == "PARTIAL"
+    assert "phase_switch_cleanup" not in entry.metadata
+
+    ports["motion"].healthy = True
+    sim_now[0] = 14_000
+    orch.stop_current_execution("op_ryy", 14_000)
+    snap = orch.get_runtime_snapshot()["metrics"]
+    assert snap["worken_active_ms"] == 1_000
+    assert snap["unknown_duration_ms"] == 0

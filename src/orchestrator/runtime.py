@@ -202,20 +202,24 @@ class OrchestratorSupervisor:
         try:
             health_fn = getattr(self._orch._safety, "health_check", None)
             if callable(health_fn) and not health_fn():
-                self._orch.trigger_estop(
+                self._orch._lock_on_safety_risk(
+                    risk_kind="safety_unavailable",
                     reason="后台安全监控检测到安全通道/HDS 失联（fail-closed）",
+                    alert_signature=("safety_unavailable",),
+                    need_software_estop=True,
                     now_ms=ts,
                     operator_id=self._operator_id,
-                    trigger_software=True,
                 )
                 return True
-            return self._orch.poll_safety_monitors(now_ms=ts)
+            return self._orch.poll_safety_monitors(now_ms=ts, force_consume=True)
         except Exception as exc:
-            self._orch.trigger_estop(
+            self._orch._lock_on_safety_risk(
+                risk_kind="safety_unavailable",
                 reason=f"后台安全监控轮询异常（fail-closed）：{exc}",
+                alert_signature=("safety_exception", type(exc).__name__),
+                need_software_estop=True,
                 now_ms=ts,
                 operator_id=self._operator_id,
-                trigger_software=True,
             )
             return True
 

@@ -112,6 +112,36 @@ class SyncActionAudioExecutor:
                 start_skew_ms=0.0,
             )
 
+        use_online_tts = (not self._prefer_offline) and network_online
+        if not use_online_tts:
+            # #33：离线同步动作派发前实时预检必需素材，缺素材/异常/超时一律不发动作与播放。
+            media_ready_fn = getattr(self._audio, "media_ready", None)
+            if callable(media_ready_fn):
+                try:
+                    clip_ready = media_ready_fn(unit.offline_audio_file) is True
+                except Exception:
+                    clip_ready = False
+                if not clip_ready:
+                    return SyncExecutionReceipt(
+                        action_id=unit.action_id,
+                        motion_id=unit.motion_id,
+                        trace_id="",
+                        audio_mode="offline_media_unavailable",
+                        motion_accepted=False,
+                        audio_accepted=False,
+                        start_skew_ms=0.0,
+                    )
+                if self._effective_cancel(is_cancelled):
+                    return SyncExecutionReceipt(
+                        action_id=unit.action_id,
+                        motion_id=unit.motion_id,
+                        trace_id="",
+                        audio_mode="cancelled",
+                        motion_accepted=False,
+                        audio_accepted=False,
+                        start_skew_ms=0.0,
+                    )
+
         mono_start = time.monotonic() * 1000.0
         t_motion = self._clock_ms()
         motion_ok = self._motion.play_motion(
@@ -137,7 +167,6 @@ class SyncActionAudioExecutor:
                 start_skew_ms=0.0,
             )
 
-        use_online_tts = (not self._prefer_offline) and network_online
         audio_mode = "offline_media"
         t_audio = self._clock_ms()
         if use_online_tts:
