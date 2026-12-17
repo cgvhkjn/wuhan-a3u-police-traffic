@@ -21,7 +21,8 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from contracts.models import AuditLogEntry
+from contracts.models import AuditLogEntry, QueueCallRecord, QueueSource
+from hall_service.queue_service import PendingQueueRetry, QueueAttempt, QueueValidationError
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS audit_log (
@@ -47,6 +48,16 @@ CREATE TABLE IF NOT EXISTS review_ack (
     operator_id TEXT NOT NULL,
     acknowledged_at_ms INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS queue_recovery (
+    site_id TEXT NOT NULL,
+    ticket_no TEXT NOT NULL,
+    round_id TEXT NOT NULL,
+    record TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('AUDIO_FAIL', 'INTERRUPTED', 'UNCONFIRMED')),
+    audit_event_id TEXT,
+    PRIMARY KEY (site_id, ticket_no)
+);
+CREATE TABLE IF NOT EXISTS queue_recovery_migration (site_id TEXT PRIMARY KEY);
 """
 
 _COLUMNS = (
@@ -96,7 +107,7 @@ class SQLiteAuditLogStore:
         self._batch_size = max(1, int(batch_size))
         self._lock = threading.Lock()
         self._sync_lock = threading.Lock()
-        self._queue_receipts: ContextVar[list[AuditLogEntry] | None] = ContextVar(
+        self._queue_receipts: ContextVar[tuple[list[AuditLogEntry], QueueAttempt | None] | None] = ContextVar(
             "queue_receipts", default=None
         )
         self._conn = sqlite3.connect(
@@ -113,23 +124,34 @@ class SQLiteAuditLogStore:
 
     def append_event(self, entry: AuditLogEntry) -> bool:
         """按 `event_id` 幂等写入，返回是否为新写入记录。"""
+        captured = self._queue_receipts.get() if entry.category == "queue_call" else None
         with self._lock, self._conn:
             inserted = self._insert_event(entry)
-        captures = self._queue_receipts.get()
-        if inserted and captures is not None and entry.category == "queue_call":
-            captures.append(entry)
+            if inserted and captured is not None:
+                receipts, attempt = captured
+                if attempt is not None and attempt.record is not None:
+                    self._conn.execute(
+                        "UPDATE queue_recovery SET audit_event_id = ? "
+                        "WHERE site_id = ? AND ticket_no = ? AND round_id = ?",
+                        (
+                            entry.event_id if not receipts else None, entry.site_id,
+                            attempt.record.ticket_no, attempt.round_id,
+                        ),
+                    )
+        if inserted and captured is not None:
+            captured[0].append(entry)
         return inserted
 
     @contextmanager
-    def capture_queue_receipts(self) -> Iterator[list[AuditLogEntry]]:
+    def capture_queue_receipts(self, attempt: QueueAttempt | None = None) -> Iterator[list[AuditLogEntry]]:
         """捕获本次同步请求内已持久化的叫号审计，嵌套调用共享回执。"""
         current = self._queue_receipts.get()
         if current is not None:
-            yield current
+            yield current[0]
             return
 
         receipts: list[AuditLogEntry] = []
-        token = self._queue_receipts.set(receipts)
+        token = self._queue_receipts.set((receipts, attempt))
         try:
             yield receipts
         finally:
@@ -145,6 +167,115 @@ class SQLiteAuditLogStore:
         )
         cursor = self._conn.execute(sql, tuple(clean[column] for column in columns))
         return cursor.rowcount > 0
+
+    # ---- 叫号轮次恢复 -----------------------------------------------------
+
+    def load_queue_recovery(self, site_id: str) -> list[PendingQueueRetry]:
+        with self._lock, self._conn:
+            started = self._conn.execute(
+                "INSERT OR IGNORE INTO queue_recovery_migration VALUES (?)", (site_id,),
+            )
+            if started.rowcount:
+                self._recover_legacy_unconfirmed(site_id)
+            rows = self._conn.execute(
+                "SELECT record, status, round_id, audit_event_id FROM queue_recovery "
+                "WHERE site_id = ? ORDER BY rowid", (site_id,),
+            ).fetchall()
+        return [
+            PendingQueueRetry(
+                QueueCallRecord.model_validate_json(row["record"]),
+                row["status"], row["round_id"], row["audit_event_id"],
+            )
+            for row in rows
+        ]
+
+    def _recover_legacy_unconfirmed(self, site_id: str) -> None:
+        # 旧版本只写审计，无法找回未写入审计的轮次。可识别的未确认票重新发放核对轮次。
+        events = self._conn.execute(
+            "SELECT * FROM audit_log WHERE site_id = ? AND category IN ('queue_call', 'queue_resolution') "
+            "ORDER BY rowid", (site_id,),
+        )
+        unresolved: dict[str, PendingQueueRetry] = {}
+        for event in events:
+            row = self._row_to_dict(event)
+            metadata = row["metadata"]
+            if not isinstance(metadata, dict):
+                continue
+            ticket = metadata.get("ticket_no")
+            if not isinstance(ticket, str):
+                match = re.match(r"叫号 ([A-Za-z0-9_-]{1,16}) -> ", row["summary"])
+                ticket = match[1] if match else ""
+            if not ticket:
+                continue
+            unresolved.pop(ticket, None)
+            window, source = metadata.get("window_id"), metadata.get("source")
+            if row["result"] != "UNCONFIRMED" or not isinstance(window, str) or source not in ("manual", "api"):
+                continue
+            record = QueueCallRecord(
+                ticket_no=ticket, window_id=window, source=QueueSource(source),
+                timestamp_ms=row["timestamp_ms"], operator_id="unknown_operator" if source == "manual" else "",
+            )
+            round_id = metadata.get("round_id")
+            unresolved[ticket] = PendingQueueRetry(
+                record, "UNCONFIRMED", round_id if isinstance(round_id, str) and round_id else uuid4().hex,
+                event["event_id"],
+            )
+        for pending in unresolved.values():
+            self._write_queue_reservation(site_id, pending, None)
+
+    def reserve_queue_round(
+        self, site_id: str, pending: PendingQueueRetry, previous_round: str | None,
+    ) -> None:
+        with self._lock, self._conn:
+            if not self._write_queue_reservation(site_id, pending, previous_round):
+                raise QueueValidationError("待核对票据已被其他操作处理，请刷新")
+
+    def _write_queue_reservation(
+        self, site_id: str, pending: PendingQueueRetry, previous_round: str | None,
+    ) -> bool:
+        record = pending.record.model_copy(update={"operator_id": _redact_text(pending.record.operator_id)})
+        values = (pending.round_id, record.model_dump_json(), pending.status, pending.audit_event_id)
+        if previous_round is None:
+            cursor = self._conn.execute(
+                "INSERT OR IGNORE INTO queue_recovery VALUES (?, ?, ?, ?, ?, ?)",
+                (site_id, record.ticket_no, *values),
+            )
+        else:
+            cursor = self._conn.execute(
+                "UPDATE queue_recovery SET round_id = ?, record = ?, status = ?, audit_event_id = ? "
+                "WHERE site_id = ? AND ticket_no = ? AND round_id = ?",
+                (*values, site_id, record.ticket_no, previous_round),
+            )
+        return cursor.rowcount == 1
+
+    def settle_queue_round(
+        self, site_id: str, ticket_no: str, round_id: str, pending: PendingQueueRetry | None,
+    ) -> None:
+        with self._lock, self._conn:
+            if pending is None:
+                self._delete_queue_round(site_id, ticket_no, round_id)
+            else:
+                changed = self._conn.execute(
+                    "UPDATE queue_recovery SET status = ?, audit_event_id = ? "
+                    "WHERE site_id = ? AND ticket_no = ? AND round_id = ?",
+                    (pending.status, pending.audit_event_id, site_id, ticket_no, round_id),
+                )
+                if changed.rowcount != 1:
+                    raise QueueValidationError("待核对票据的轮次已变化，请刷新后重新核对")
+
+    def _delete_queue_round(self, site_id: str, ticket_no: str, round_id: str) -> None:
+        changed = self._conn.execute(
+            "DELETE FROM queue_recovery WHERE site_id = ? AND ticket_no = ? AND round_id = ?",
+            (site_id, ticket_no, round_id),
+        )
+        if changed.rowcount != 1:
+            raise QueueValidationError("待核对票据的轮次已变化，请刷新后重新核对")
+
+    def resolve_queue_round(self, entry: AuditLogEntry, pending: PendingQueueRetry) -> None:
+        with self._lock, self._conn:
+            self._delete_queue_round(entry.site_id, pending.record.ticket_no, pending.round_id)
+            if not self._insert_event(entry):
+                raise sqlite3.OperationalError("结案审计写入未确认")
 
     def acknowledge_review(self, event_id: str, operator_id: str, now_ms: int) -> str:
         """确认工作人员已查看，保留原始事件和可补传的确认记录。"""

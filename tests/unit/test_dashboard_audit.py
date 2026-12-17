@@ -59,6 +59,45 @@ def test_store_satisfies_port_contract(store: SQLiteAuditLogStore) -> None:
     assert store.health_check() is True
 
 
+def test_recovery_keeps_the_claim_and_receipt_before_settlement(tmp_path: Path) -> None:
+    database = tmp_path / "audit.db"
+    queue = DualSourceQueueService(allowed_windows=["W01"])
+    with SQLiteAuditLogStore(database) as store:
+        entry = _entry("evt-uncertain", category="queue_call", result="UNCONFIRMED")
+        queue.bind_recovery_store(entry.site_id, store)
+        record = queue.submit_manual_call("H001", "W01", "staff_01", 1000)
+        with queue.track_attempt(require_receipt=True) as attempt, store.capture_queue_receipts(attempt):
+            assert queue.fetch_next_call() is record
+            with SQLiteAuditLogStore(database) as reopened:
+                before, = reopened.load_queue_recovery(entry.site_id)
+                assert before.record == record and before.status == "UNCONFIRMED"
+                assert before.round_id == attempt.round_id and before.audit_event_id is None
+                assert store.append_event(entry)
+                after, = reopened.load_queue_recovery(entry.site_id)
+                assert after.round_id == before.round_id
+                assert after.audit_event_id == entry.event_id
+
+
+def test_recovery_imports_identifiable_legacy_tickets_once(tmp_path: Path) -> None:
+    path = tmp_path / "legacy.db"
+    fields = {"category": "queue_call", "result": "UNCONFIRMED",
+              "metadata": {"source": "manual", "window_id": "W01"}}
+    with SQLiteAuditLogStore(path) as store:
+        opening = _entry("evt-old", summary="叫号 H001 -> 一号窗口", **fields)
+        store.append_event(opening)
+        store.append_event(_entry("evt-resolved", summary="叫号 H002 -> 一号窗口", **fields))
+        store.append_event(_entry(
+            "evt-closed", category="queue_resolution", result="RESOLVED", metadata={"ticket_no": "H002"},
+        ))
+        pending, = store.load_queue_recovery(opening.site_id)
+        assert pending.record.ticket_no == "H001" and pending.audit_event_id == opening.event_id
+        assert pending.round_id and store.load_queue_recovery("other-site") == []
+        store.settle_queue_round(opening.site_id, "H001", pending.round_id, None)
+
+    with SQLiteAuditLogStore(path) as store:
+        assert store.load_queue_recovery(opening.site_id) == []
+
+
 def test_append_is_idempotent_by_event_id(store: SQLiteAuditLogStore) -> None:
     assert store.append_event(_entry("evt-1")) is True
     assert store.append_event(_entry("evt-1")) is False, "同一 event_id 不得产生重复记录"

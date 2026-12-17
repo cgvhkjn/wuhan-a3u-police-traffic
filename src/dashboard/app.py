@@ -26,7 +26,14 @@ from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocket
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
-from contracts.models import AuditLogEntry, HallQueryRequest, QueueCallRecord, TimingPlanOption
+from contracts.models import (
+    AuditLogEntry,
+    HallQueryRequest,
+    QueueCallRecord,
+    SiteConfig,
+    TimingPlanOption,
+)
+from hall_service.knowledge_base import site_knowledge_scope
 from hall_service.queue_service import (
     DualSourceQueueService,
     PendingQueueRetry,
@@ -117,6 +124,13 @@ def create_app(
                 raise ValueError(f"{port_name} 必须与看板使用同一实例")
             options[port_name] = shared
         orchestrator = MissionOrchestrator(**options)
+
+    if (
+        orchestrator is not None
+        and isinstance(queue_service, DualSourceQueueService)
+        and isinstance(audit_store, SQLiteAuditLogStore)
+    ):
+        queue_service.bind_recovery_store(orchestrator.config.site_id, audit_store)
 
     # 急停使用独立容量，叫号、检索或普通请求占满工作线程后仍可受理。
     emergency_capacity = CapacityLimiter(1)
@@ -323,7 +337,8 @@ def create_app(
         req = HallQueryRequest(
             query_text=body.query_text, session_id=body.session_id, timestamp_ms=_now_ms()
         )
-        result = _invoke(orch.handle_hall_query, req)
+        with site_knowledge_scope(orch.config.site_id):
+            result = _invoke(orch.handle_hall_query, req)
         return {
             "answer_text": result.answer_text,
             "confidence": result.confidence,
@@ -376,9 +391,9 @@ def create_app(
         event_id = f"evt_{uuid4().hex[:12]}"
         when, site_id, scene = _now_ms(), orch.config.site_id, orch.scene
 
-        def persist_resolution(pending: PendingQueueRetry) -> None:
+        def make_resolution(pending: PendingQueueRetry) -> AuditLogEntry:
             record = pending.record
-            entry = AuditLogEntry(
+            return AuditLogEntry(
                 event_id=event_id, timestamp_ms=when, site_id=site_id, scene=scene,
                 category="queue_resolution", summary=f"人工确认票号 {record.ticket_no} 已播报并结案",
                 result="RESOLVED", human_annotation=f"操作员 {operator_id} 现场确认已播报",
@@ -388,11 +403,8 @@ def create_app(
                     "round_id": pending.round_id, "prior_audit_event_id": pending.audit_event_id,
                 },
             )
-            if not store.append_event(entry):
-                raise sqlite3.OperationalError("结案审计写入未确认")
-
         try:
-            record = queue.resolve_retry_round(ticket_no, body.round_id, persist_resolution)
+            record = queue.resolve_retry_round(ticket_no, body.round_id, make_resolution)
         except QueueValidationError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except sqlite3.Error as exc:
@@ -405,6 +417,17 @@ def create_app(
     def _dispatch_queue_call(
         retry_ticket: str | None = None, retry_round_id: str | None = None,
     ) -> JSONResponse:
+        try:
+            return _dispatch_tracked_queue_call(retry_ticket, retry_round_id)
+        except QueueValidationError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except sqlite3.Error as exc:
+            _LOGGER.exception("叫号核对轮次写入失败")
+            raise HTTPException(status_code=503, detail="叫号存储暂不可用，请刷新并核对票据") from exc
+
+    def _dispatch_tracked_queue_call(
+        retry_ticket: str | None, retry_round_id: str | None,
+    ) -> JSONResponse:
         orch = _require_orchestrator()
         _check_command_admission()
         queue = app.state.queue_service
@@ -416,12 +439,10 @@ def create_app(
             queue.track_attempt(
                 retry_ticket, require_receipt=True, retry_round_id=retry_round_id,
             ) as attempt,
-            store.capture_queue_receipts() as receipts,
+            store.capture_queue_receipts(attempt) as receipts,
         ):
             try:
                 record = _invoke(orch.handle_queue_call, when)
-            except QueueValidationError as exc:
-                raise HTTPException(status_code=409, detail=str(exc)) from exc
             except HTTPException as exc:
                 record = attempt.record
                 if exc.status_code != 409 or record is None:
@@ -715,17 +736,19 @@ def build_default_app() -> FastAPI:
                 **build_demo_dashboard(config_dir, store, model_dir),
                 operator_credentials=credentials, owns_audit_store=True,
             )
+        site = _load_dashboard_site(os.environ.get("SITE_CONFIG", "configs/scene_template.yaml"))
         kb = load_default_knowledge_base(
             os.environ.get("HALL_KB_DIR"),
             allow_demo=os.environ.get("HALL_DEMO_KB") == "1",
             model_dir=model_dir,
+            site_id=site.site_id if site is not None else None,
         )
         queue = DualSourceQueueService(
             api_url=os.environ.get("QUEUE_API_URL"),
-            allowed_windows=_site_window_ids(
-                os.environ.get("SITE_CONFIG", "configs/scene_template.yaml")
-            ),
+            allowed_windows=[window.window_id for window in site.windows] if site and site.windows else None,
         )
+        if site is not None:
+            queue.bind_recovery_store(site.site_id, store)
         return create_app(
             audit_store=store, knowledge_base=kb, queue_service=queue,
             frame_path=os.environ.get("DASHBOARD_FRAME_PATH"),
@@ -737,11 +760,11 @@ def build_default_app() -> FastAPI:
         raise
 
 
-def _site_window_ids(config_path: str) -> list[str] | None:
-    """从声明式站点配置读取窗口号，保证叫号录入的窗口号与现场一致；缺省时不做限制。"""
+def _load_dashboard_site(config_path: str) -> SiteConfig | None:
+    """只读看板可在站点配置缺失时启动。"""
     try:
         from orchestrator import load_site_config
 
-        return [w.window_id for w in load_site_config(config_path).windows] or None
+        return load_site_config(config_path)
     except Exception:  # noqa: BLE001 - 缺配置时降级为不限制窗口，不影响看板启动
         return None

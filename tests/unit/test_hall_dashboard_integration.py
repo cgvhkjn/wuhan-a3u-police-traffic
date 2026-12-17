@@ -738,7 +738,7 @@ def test_dashboard_reports_muted_queue_and_hall_without_sending_audio(
     orch, store, queue, audio = m1_queue_runtime
     orch._hall_kb = ApprovedKnowledgeBase([KnowledgeDoc(
         doc_id="renew", title="驾驶证期满换证", question="驾驶证期满换证", answer="请到咨询台。",
-        status="approved", offline_audio_file="hall/renew.wav",
+        status="approved", offline_audio_file="hall/renew.wav", site_ids=[orch.config.site_id],
     )])
     orch.config.hall_fallback_audio_file = "hall/fallback.wav"
     queue.submit_manual_call("A123", orch.config.windows[0].window_id, "staff_01", 1000)
@@ -760,6 +760,107 @@ def test_dashboard_reports_muted_queue_and_hall_without_sending_audio(
         assert len(audio.media_calls) == 2 and audio.tts_calls == []
         recent = client.get("/api/audit/recent").json()["items"]
         assert sum(row["metadata"].get("audio_mode") == "muted_display_only" for row in recent) == 2
+
+
+def test_dashboard_restores_unconfirmed_round_only_at_its_original_site(
+    tmp_path, dashboard_api, monkeypatch,
+) -> None:
+    create_app, TestClient = dashboard_api
+    database = tmp_path / "switch-sites.db"
+    options = {"base_url": "http://localhost", "client": ("127.0.0.1", 50000)}
+    manual = {"ticket_no": "H001", "window_id": "W01", "operator_id": "staff_01"}
+    resolve_path = "/api/queue/resolve/H001"
+
+    def build(site, store, audio):
+        config = load_site_config(site)
+        queue = DualSourceQueueService(allowed_windows=[window.window_id for window in config.windows])
+        orch, _ = build_scenario_orchestrator(
+            site, port_overrides={"queue": queue, "audit": store, "audio": audio},
+        )
+        return create_app(orchestrator=orch, audit_store=store, queue_service=queue), queue
+
+    with SQLiteAuditLogStore(database) as store:
+        audio = FakeAudioPort()
+        def timeout(*_args):
+            raise TimeoutError
+
+        monkeypatch.setattr(audio, "play_tts", timeout)
+        app, _queue = build(SITE_8F_HALL, store, audio)
+        with TestClient(app, **options) as original:
+            assert original.post("/api/queue/manual", json=manual).status_code == 200
+            response = original.post("/api/queue/next").json()
+            assert response["status"] == "UNCONFIRMED"
+            pending, = original.get("/api/queue/status").json()["pending_retries"]
+            assert pending["audit_event_id"] == response["audit_event_id"]
+        confirmed = {"confirmed": True, "round_id": pending["round_id"], "operator_id": "staff_02"}
+
+    with SQLiteAuditLogStore(database) as store:
+        audio = FakeAudioPort()
+        app, _queue = build(SITE_1F_RAMP, store, audio)
+        with TestClient(app, **options) as wrong_site:
+            assert wrong_site.get("/api/queue/status").json()["pending_retries"] == []
+            assert wrong_site.post(resolve_path, json=confirmed).status_code == 404
+            assert wrong_site.post("/api/queue/manual", json=manual).status_code == 200
+
+    with SQLiteAuditLogStore(database) as store:
+        audio = FakeAudioPort()
+        app, queue = build(SITE_8F_HALL, store, audio)
+        with TestClient(app, **options) as restored:
+            assert restored.get("/api/queue/status").json()["pending_retries"] == [pending]
+            assert restored.post("/api/queue/manual", json=manual).status_code == 400
+            recovered_record, _status = queue.pending_retries()[0]
+            monkeypatch.setattr(queue, "_fetch_from_api", lambda: recovered_record)
+            assert restored.post("/api/queue/next").json()["status"] == "EMPTY"
+            assert restored.post(resolve_path, json=confirmed).json()["status"] == "RESOLVED"
+            resolution, = store.query_recent(category="queue_resolution")
+            assert resolution["metadata"]["prior_audit_event_id"] == pending["audit_event_id"]
+            assert restored.get("/api/queue/status").json()["pending_retries"] == []
+            assert audio.tts_calls == []
+
+    with SQLiteAuditLogStore(database) as store:
+        app, _queue = build(SITE_8F_HALL, store, FakeAudioPort())
+        with TestClient(app, **options) as restarted:
+            assert restarted.get("/api/queue/status").json()["pending_retries"] == []
+
+
+def test_dashboard_filters_site_specific_knowledge_before_selecting_audio(
+    m1_queue_runtime, dashboard_api,
+) -> None:
+    create_app, TestClient = dashboard_api
+    orch, store, queue, audio = m1_queue_runtime
+    hall = load_site_config(SITE_8F_HALL)
+    query = "第三号人工复核专窗在哪"
+    orch._hall_kb = ApprovedKnowledgeBase([
+        KnowledgeDoc(
+            doc_id="KB_GUIDE_W03", title=query, question=query, answer="请到三号窗口。",
+            status="approved", site_ids=[hall.site_id], offline_audio_file="hall/KB_GUIDE_W03.wav",
+        ),
+        KnowledgeDoc(
+            doc_id="unscoped-guide", title="窗口指引", question="大厅导览", answer="请到六号窗口。",
+            status="approved", offline_audio_file="hall/unscoped.wav",
+        ),
+        KnowledgeDoc(
+            doc_id="renew", title="期满换证材料", question="期满换证材料", answer="请查阅材料清单。",
+            status="approved", site_ids=["*"], offline_audio_file="hall/materials.wav",
+        ),
+    ])
+    orch.config.hall_fallback_audio_file = "hall/fallback.wav"
+    app = create_app(orchestrator=orch, audit_store=store, queue_service=queue)
+    with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50000)) as client:
+        answer = client.post("/api/hall/query", json={"query_text": query}).json()
+        if orch.config.site_id == hall.site_id:
+            assert not answer["needs_human_review"] and "三号窗口" in answer["answer_text"]
+            assert audio.media_calls[-1][0] == "hall/KB_GUIDE_W03.wav"
+        else:
+            assert answer["needs_human_review"]
+            assert "三号窗口" not in answer["answer_text"]
+            assert audio.media_calls[-1][0] == "hall/fallback.wav"
+        hidden = client.post("/api/hall/query", json={"query_text": "大厅导览"}).json()
+        assert hidden["needs_human_review"]
+        assert audio.media_calls[-1][0] == "hall/fallback.wav"
+        common = client.post("/api/hall/query", json={"query_text": "期满换证材料"}).json()
+        assert not common["needs_human_review"]
+        assert audio.media_calls[-1][0] == "hall/materials.wav"
 
 
 def test_concurrent_calls_at_same_timestamp_keep_their_own_receipts(
