@@ -27,7 +27,7 @@ from .a3u_motion import A3UMotionAdapter
 from .a3u_nav import A3UNavAdapter
 from .a3u_safety import A3USafetyAdapter, Ros2EmergencySubscriber
 from .hdu_speech import HduSpeechClient, create_hdu_server
-from .offline_speech import OfflineSpeechAdapter
+from .offline_speech import HallAudioManifest, OfflineSpeechAdapter, check_hall_inventory
 from .mock_adapters import (
     SimAudioAdapter,
     SimMotionAdapter,
@@ -81,7 +81,7 @@ def build_adapters_from_site_config(
         test_signal_url: 可选局域网隔离测试信号灯 GET 地址；未传时使用本地 Mock 信号源。
         initial_mock_phase: 本地 Mock 信号源的初始相位。
         offline_speech_port: 跨机注入 HduSpeechClient，同机或仿真可传 OfflineSpeechAdapter。
-            未注入时硬件端无法核验文件，拒绝离线播放。仿真保留原有纯模拟行为。
+            离线或首选离线的硬件缺少核验能力时自检失败。纯仿真可不注入。
         require_motion_mode_for_health: 硬件装配默认要求自检确认 MOTION 模式。
     """
     signal_port: SignalSourcePort
@@ -93,7 +93,13 @@ def build_adapters_from_site_config(
     else:
         signal_port = MockSignalSourceAdapter(initial_phase=initial_mock_phase)
 
-    check = offline_speech_port.media_ready if offline_speech_port is not None else None
+    # 主控与 HDU 分别按本站清单核验，不修改外部传入的可复用端口。
+    if isinstance(offline_speech_port, (OfflineSpeechAdapter, HduSpeechClient)):
+        offline_speech_port = offline_speech_port.for_site(site_config)
+        hall = offline_speech_port.hall
+    else:
+        hall = HallAudioManifest.from_site(site_config)
+    check = getattr(offline_speech_port, "media_ready", None)
     if site_config.mode == "hardware":
         if (
             isinstance(offline_speech_port, HduSpeechClient)
@@ -110,6 +116,8 @@ def build_adapters_from_site_config(
             offline_speech_port=offline_speech_port,
             audio_port=A3UAudioAdapter(
                 media_ready=check,
+                hall=hall,
+                require_offline_media=site_config.prefer_offline_audio,
                 tts_online=site_config.network_mode == "online_lan",
                 endpoints=site_config.aimdk,
                 polling_guard=site_config.polling_guard,
@@ -133,7 +141,7 @@ def build_adapters_from_site_config(
         return AdapterBundle(
             motion_port=SimMotionAdapter(),
             offline_speech_port=offline_speech_port,
-            audio_port=SimAudioAdapter(tts_online=tts_online, media_ready=check),
+            audio_port=SimAudioAdapter(tts_online=tts_online, media_ready=check, hall=hall),
             nav_port=SimNavAdapter(),
             safety_port=SimSafetyAdapter(),
             signal_port=signal_port,
@@ -152,6 +160,7 @@ __all__ = [
     "HduSpeechClient",
     "HttpTestSignalSourceAdapter",
     "OfflineSpeechAdapter",
+    "check_hall_inventory",
     "create_hdu_server",
     "MinIntervalGate",
     "MockSignalSourceAdapter",

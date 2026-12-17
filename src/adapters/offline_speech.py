@@ -1,7 +1,7 @@
 """HDU 本地离线语音。主控跨机部署时使用 hdu_speech 中的客户端。
 
 音频根目录默认 /agibot/data/var/interaction/audio，需预先部署并允许写入 queue/。
-A1 使用 hall/<doc_id>.wav 或显式映射。B2 在 clips/ 下按原文存放「请」「号办理人前往」、
+A1 仅使用本站明确登记的文档录音。B2 在 clips/ 下按原文存放「请」「号办理人前往」、
 大写字母、数字、票号分隔符、完整窗口名称和完整方向提示的 WAV，各片段自带所需停顿。
 可用 clips 映射指定其他文件名。B1 可注入接收整句、返回裸 16 kHz 单声道 PCM16 的函数。
 """
@@ -16,10 +16,11 @@ import tempfile
 import threading
 import uuid
 import wave
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
+from copy import copy
 from pathlib import Path
 
-from contracts.models import HallQueryResult, QueueCallRecord
+from contracts.models import HallQueryResult, QueueCallRecord, SiteConfig
 
 logger = logging.getLogger(__name__)
 HDU_AUDIO_ROOT = Path("/agibot/data/var/interaction/audio")
@@ -63,6 +64,85 @@ def format_queue_speech(ticket: str, label: str, hint: str) -> str:
     return text if text.endswith(("。", "！", "？")) else text + "。"
 
 
+class HallAudioManifest:
+    """本站问答录音清单。站点映射为空时不从旧文件名推断可播答案。"""
+
+    def __init__(
+        self, docs: Mapping[str, str], fallback: str, site_id: str = ""
+    ) -> None:
+        self.site_id = site_id
+        self.fallback = fallback if valid_media_name(fallback) else ""
+        self.docs = {
+            doc: name for doc, name in docs.items()
+            if doc and valid_media_name(name) and name != self.fallback
+        }
+        self.names = frozenset(self.docs.values())
+
+    @classmethod
+    def from_site(cls, cfg: SiteConfig) -> HallAudioManifest:
+        """按窗口表排除已知的跨站窗口导览，同时保留正式库的显式文件映射。"""
+        if not cfg.site_id.strip():
+            raise ValueError("离线音频清单缺少站点编号")
+        windows = {w.window_id for w in cfg.windows}
+        docs = {}
+        for doc, name in cfg.hall_doc_audio_map.items():
+            # 测试库导览可能以文档号或文件名出现，任一指向缺席窗口都不能播放。
+            identifiers = (doc, Path(name).stem)
+            guides = [re.fullmatch(r"KB_GUIDE_(W[0-9]+)", key) for key in identifiers]
+            if any(match and match[1] not in windows for match in guides):
+                continue
+            docs[doc] = name
+        fallback = cfg.hall_fallback_audio_file or "hall/hall_fallback_human.wav"
+        return cls(docs, fallback, cfg.site_id)
+
+    def permits(self, name: str) -> bool:
+        """核对问答文件或统一转人工提示是否属于本站清单。"""
+        return bool(name) and (name in self.names or name == self.fallback)
+
+    def document_ids(self, name: str) -> list[str]:
+        """同一文件允许复用，跨机核对时按确定顺序比较全部关联文档。"""
+        return sorted(doc for doc, path in self.docs.items() if path == name)
+
+    def select(self, result: HallQueryResult) -> str:
+        """拒绝歧义、未知编号以及与已登记文档不一致的显式文件。"""
+        if result.needs_human_review:
+            return self.fallback
+        if len(result.matched_doc_ids) != 1:
+            return ""
+        expected = self.docs.get(result.matched_doc_ids[0], "")
+        explicit = result.offline_audio_file.strip()
+        return expected if not explicit or explicit == expected else ""
+
+
+def check_hall_inventory(
+    cfg: SiteConfig, doc_ids: Iterable[str], media_ready: Callable[[str], bool]
+) -> dict[str, list[str]]:
+    """交付前对比本站审核库编号、配置映射与 HDU 文件，分项列出差异，不猜测编号别名。
+
+    doc_ids 由审核库负责人按本站提供，media_ready 使用已装配的音频端口。
+    文件可读取仅证明技术条件，录音内容和版本需另外试听签收。
+    """
+    manifest = HallAudioManifest.from_site(cfg)
+    expected = set(doc_ids)
+    configured = set(cfg.hall_doc_audio_map)
+    invalid = configured - manifest.docs.keys()
+    missing = []
+    for doc in sorted(expected & manifest.docs.keys()):
+        name = manifest.docs[doc]
+        if media_ready(name) is not True:
+            missing.append(f"{doc} -> {name}")
+    return {
+        "unmapped": sorted(expected - configured),
+        "unknown_docs": sorted(configured - expected),
+        "invalid_mappings": sorted(invalid),
+        "unavailable": missing,
+        "fallback_unavailable": (
+            [] if manifest.fallback and media_ready(manifest.fallback) is True
+            else [cfg.hall_fallback_audio_file or manifest.fallback]
+        ),
+    }
+
+
 class OfflineSpeechAdapter:
     """HDU 上的 A1 问答解析与 B2 单文件制备，不负责发起播放。"""
 
@@ -79,12 +159,34 @@ class OfflineSpeechAdapter:
         if type(keep) is not int or keep < 1:
             raise ValueError("至少保留一条叫号音频")
         self.root = Path(root).resolve()
-        self._docs = dict(doc_audio or {})
-        self._fallback = fallback
+        self.hall = HallAudioManifest(doc_audio or {}, fallback)
+        self._has_inventory = doc_audio is not None
+        self.windows: dict[str, tuple[str, str]] | None = None
         self._clips = dict(clips or {})
         self._synthesize = synthesize
         self._keep = keep
         self._lock = threading.Lock()
+
+    def for_site(self, cfg: SiteConfig) -> OfflineSpeechAdapter:
+        """按站点生成独立视图，不改写仍在使用的旧站配置和共享写锁。"""
+        manifest = HallAudioManifest.from_site(cfg)
+        if self.hall.site_id and self.hall.site_id != cfg.site_id:
+            raise ValueError("HDU 资产与主控站点不一致")
+        if self._has_inventory:
+            # HDU 另有素材索引时两端必须同时认可文档与文件的对应关系。
+            docs = {
+                doc: name for doc, name in manifest.docs.items()
+                if self.hall.docs.get(doc) == name
+            }
+            fallback = manifest.fallback if manifest.fallback == self.hall.fallback else ""
+            manifest = HallAudioManifest(docs, fallback, cfg.site_id)
+        bound = copy(self)
+        bound.hall = manifest
+        bound.windows = {w.window_id: (w.label, w.direction_hint) for w in cfg.windows}
+        if len(bound.windows) != len(cfg.windows):
+            raise ValueError("站点窗口编号重复")
+        bound._has_inventory = True
+        return bound
 
     def _path(self, name: str) -> Path:
         if not valid_media_name(name):
@@ -96,6 +198,10 @@ class OfflineSpeechAdapter:
 
     def media_ready(self, name: str) -> bool:
         """播放前重新检查本机文件，不缓存此前检查结果。"""
+        if not valid_media_name(name):
+            return False
+        if name.casefold().startswith("hall/") and not self.hall.permits(name):
+            return False
         try:
             path = self._path(name)
             with path.open("rb") as stream:
@@ -110,18 +216,8 @@ class OfflineSpeechAdapter:
             return False
 
     def resolve_hall_answer_audio(self, result: HallQueryResult) -> str:
-        """转人工只选兜底录音，普通命中只推断单个文档的录音。"""
-        if result.needs_human_review:
-            name = self._fallback
-        elif result.offline_audio_file.strip():
-            name = result.offline_audio_file.strip()
-        elif len(result.matched_doc_ids) == 1:
-            doc = result.matched_doc_ids[0]
-            if not doc or "/" in doc:
-                return ""
-            name = self._docs.get(doc, f"hall/{doc}.wav")
-        else:
-            return ""
+        """仅返回本站已登记且当前仍可读取的问答素材。"""
+        name = self.hall.select(result)
         return name if self.media_ready(name) else ""
 
     def _clip(self, token: str) -> str:
@@ -198,6 +294,9 @@ class OfflineSpeechAdapter:
         speech_text: str,
     ) -> str:
         """每次仅生成一条完整音频。任何片段不可用时都不提供部分叫号。"""
+        if self.windows is not None:
+            if self.windows.get(record.window_id) != (window_label, direction_hint):
+                return ""
         ticket = record.ticket_no
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,16}", ticket) or not window_label.strip():
             return ""

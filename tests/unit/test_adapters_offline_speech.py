@@ -108,6 +108,8 @@ def test_a1_single_doc_and_human_only(tmp_path):
     res.matched_doc_ids.append("E")
     assert not assets.resolve_hall_answer_audio(res)
     res.offline_audio_file = "hall/renew.wav"
+    assert not assets.resolve_hall_answer_audio(res)
+    res.matched_doc_ids = ["D"]
     assert assets.resolve_hall_answer_audio(res) == "hall/renew.wav"
     res.needs_human_review = True
     assert assets.resolve_hall_answer_audio(res) == "hall/manual.wav"
@@ -171,6 +173,7 @@ def test_both_sites_orchestrator(tmp_path, site):
     win = cfg.windows[0]
     _clips(tmp_path, win.label, win.direction_hint)
     _wav(tmp_path / "hall/demo.wav", 4)
+    cfg.hall_doc_audio_map = {"demo": "hall/demo.wav"}
     assets = OfflineSpeechAdapter(tmp_path)
     bundle = build_adapters_from_site_config(cfg, offline_speech_port=assets)
     ports = bundle.as_orchestrator_kwargs()
@@ -211,11 +214,13 @@ def test_hdu_loopback_and_playback_recheck(tmp_path):
 
     host = "127.0.0.1"
     cfg.aimdk.hdu_ip = host
-    with create_hdu_server(OfflineSpeechAdapter(tmp_path), (host, 0), cfg.windows, host) as srv:
+    cfg.hall_doc_audio_map = {"demo": "hall/demo.wav"}
+    hdu = OfflineSpeechAdapter(tmp_path).for_site(cfg)
+    with create_hdu_server(hdu, (host, 0), cfg.windows, host) as srv:
         thread = threading.Thread(target=srv.serve_forever, daemon=True)
         thread.start()
         try:
-            client = HduSpeechClient(host, srv.server_port)
+            client = HduSpeechClient(host, srv.server_port).for_site(cfg)
             assert client.health_check()
             res = HallQueryResult(answer_text="测试", confidence=1, matched_doc_ids=["demo"])
             assert client.resolve_hall_answer_audio(res) == "hall/demo.wav"
