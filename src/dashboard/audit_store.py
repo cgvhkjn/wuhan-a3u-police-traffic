@@ -58,6 +58,13 @@ CREATE TABLE IF NOT EXISTS queue_recovery (
     PRIMARY KEY (site_id, ticket_no)
 );
 CREATE TABLE IF NOT EXISTS queue_recovery_migration (site_id TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS audit_reference (
+    event_id TEXT PRIMARY KEY,
+    round_id TEXT,
+    ticket_no TEXT,
+    prior_audit_event_id TEXT,
+    reviewed_event_id TEXT
+);
 """
 
 _COLUMNS = (
@@ -77,6 +84,13 @@ _COLUMNS = (
 )
 
 _REDACTED = "[已脱敏]"
+_SYSTEM_EVENT_ID = re.compile(r"evt_[0-9a-f]{12}")
+_QUEUE_ROUND_ID = re.compile(r"[0-9a-f]{32}")
+_REFERENCE_COLUMNS = (
+    "r.round_id AS verified_round, r.prior_audit_event_id AS verified_prior_event, "
+    "r.reviewed_event_id AS verified_reviewed_event"
+)
+_AUDIT_FROM = " FROM audit_log AS a LEFT JOIN audit_reference AS r ON r.event_id = a.event_id"
 _ASCII_EQUIVALENTS = {
     ord(char) + 0xFEE0: char for char in string.ascii_letters + string.digits + "-+"
 }
@@ -88,6 +102,10 @@ _IDENTITY_PATTERN = re.compile(
     r"[ -]?[A-Z][ ·.-]?[A-Z0-9]{5,6}",
     re.IGNORECASE | re.ASCII,
 )
+
+
+class AuditConflictError(ValueError):
+    """同一审计编号已被不匹配的记录占用。"""
 
 
 class SQLiteAuditLogStore:
@@ -130,7 +148,7 @@ class SQLiteAuditLogStore:
             if inserted and captured is not None:
                 receipts, attempt = captured
                 if attempt is not None and attempt.record is not None:
-                    self._conn.execute(
+                    linked = self._conn.execute(
                         "UPDATE queue_recovery SET audit_event_id = ? "
                         "WHERE site_id = ? AND ticket_no = ? AND round_id = ?",
                         (
@@ -138,6 +156,15 @@ class SQLiteAuditLogStore:
                             attempt.record.ticket_no, attempt.round_id,
                         ),
                     )
+                    if (
+                        linked.rowcount and not receipts and _SYSTEM_EVENT_ID.fullmatch(entry.event_id)
+                        and _QUEUE_ROUND_ID.fullmatch(attempt.round_id)
+                        and self._is_queue_receipt(entry, attempt.record)
+                    ):
+                        self._conn.execute(
+                            "INSERT INTO audit_reference (event_id, round_id, ticket_no) VALUES (?, ?, ?)",
+                            (entry.event_id, attempt.round_id, attempt.record.ticket_no),
+                        )
         if inserted and captured is not None:
             captured[0].append(entry)
         return inserted
@@ -157,8 +184,25 @@ class SQLiteAuditLogStore:
         finally:
             self._queue_receipts.reset(token)
 
-    def _insert_event(self, entry: AuditLogEntry) -> bool:
+    @staticmethod
+    def _is_queue_receipt(entry: AuditLogEntry, record: QueueCallRecord) -> bool:
+        ticket = entry.metadata.get("ticket_no")
+        if ticket is None:
+            match = re.match(r"叫号 ([A-Za-z0-9_-]{1,16}) -> ", entry.summary)
+            ticket = match[1] if match else None
+        return (
+            ticket == record.ticket_no
+            and entry.metadata.get("window_id") == record.window_id
+            and entry.metadata.get("source") == record.source.value
+            and entry.result in ("CALLED", "AUDIO_FAIL", "INTERRUPTED", "UNCONFIRMED")
+        )
+
+    def _insert_event(
+        self, entry: AuditLogEntry, *, verified: dict[str, str | None] | None = None,
+    ) -> bool:
         clean = _event_payload(entry)
+        if verified is not None:
+            clean["metadata"].update(verified)
         clean["metadata"] = json.dumps(clean["metadata"], ensure_ascii=False, sort_keys=True)
         columns = (*_COLUMNS, "created_at_ms")
         placeholders = ", ".join("?" for _ in columns)
@@ -217,7 +261,8 @@ class SQLiteAuditLogStore:
             )
             round_id = metadata.get("round_id")
             unresolved[ticket] = PendingQueueRetry(
-                record, "UNCONFIRMED", round_id if isinstance(round_id, str) and round_id else uuid4().hex,
+                record, "UNCONFIRMED",
+                round_id if isinstance(round_id, str) and _QUEUE_ROUND_ID.fullmatch(round_id) else uuid4().hex,
                 event["event_id"],
             )
         for pending in unresolved.values():
@@ -272,10 +317,40 @@ class SQLiteAuditLogStore:
             raise QueueValidationError("待核对票据的轮次已变化，请刷新后重新核对")
 
     def resolve_queue_round(self, entry: AuditLogEntry, pending: PendingQueueRetry) -> None:
+        if (
+            entry.category != "queue_resolution" or entry.result != "RESOLVED"
+            or not _QUEUE_ROUND_ID.fullmatch(pending.round_id)
+        ):
+            raise QueueValidationError("无效的叫号结案记录或轮次")
         with self._lock, self._conn:
-            self._delete_queue_round(entry.site_id, pending.record.ticket_no, pending.round_id)
-            if not self._insert_event(entry):
+            removed = self._conn.execute(
+                "DELETE FROM queue_recovery WHERE site_id = ? AND ticket_no = ? "
+                "AND round_id = ? AND status = 'UNCONFIRMED' AND audit_event_id IS ?",
+                (entry.site_id, pending.record.ticket_no, pending.round_id, pending.audit_event_id),
+            )
+            if removed.rowcount != 1:
+                raise QueueValidationError("待核对票据的轮次已变化，请刷新后重新核对")
+            prior = self._verified_queue_receipt(entry.site_id, pending)
+            if not self._insert_event(
+                entry, verified={"round_id": pending.round_id, "prior_audit_event_id": prior},
+            ):
                 raise sqlite3.OperationalError("结案审计写入未确认")
+            self._conn.execute(
+                "INSERT INTO audit_reference (event_id, round_id, prior_audit_event_id) VALUES (?, ?, ?)",
+                (entry.event_id, pending.round_id, prior),
+            )
+
+    def _verified_queue_receipt(self, site_id: str, pending: PendingQueueRetry) -> str | None:
+        prior = pending.audit_event_id
+        if prior is None or not _SYSTEM_EVENT_ID.fullmatch(prior):
+            return None
+        linked = self._conn.execute(
+            "SELECT 1 FROM audit_reference AS r JOIN audit_log AS a ON a.event_id = r.event_id "
+            "WHERE r.event_id = ? AND r.round_id = ? AND r.ticket_no = ? "
+            "AND a.site_id = ? AND a.category = 'queue_call'",
+            (prior, pending.round_id, pending.record.ticket_no, site_id),
+        ).fetchone()
+        return prior if linked is not None else None
 
     def acknowledge_review(self, event_id: str, operator_id: str, now_ms: int) -> str:
         """确认工作人员已查看，保留原始事件和可补传的确认记录。"""
@@ -292,13 +367,30 @@ class SQLiteAuditLogStore:
                 (event_id, operator_id, now_ms),
             )
             if not change.rowcount:
-                return "already_acknowledged"
-            self._insert_event(AuditLogEntry(
+                existing = self._conn.execute(
+                    "SELECT a.*, " + _REFERENCE_COLUMNS + _AUDIT_FROM
+                    + " WHERE a.event_id = ? AND a.site_id = ? "
+                    "AND a.category = 'review_ack' AND a.result = 'ACKNOWLEDGED'",
+                    (f"review_ack:{event_id}", event["site_id"]),
+                ).fetchone()
+                metadata = self._row_to_dict(existing)["metadata"] if existing is not None else None
+                if isinstance(metadata, dict) and metadata.get("reviewed_event_id") == event_id:
+                    return "already_acknowledged"
+                raise AuditConflictError("原事项的复核审计编号存在冲突")
+            ack = AuditLogEntry(
                 event_id=f"review_ack:{event_id}", timestamp_ms=now_ms, site_id=event["site_id"],
                 scene=event["scene"], category="review_ack", summary="工作人员确认已查看待复核事项",
                 result="ACKNOWLEDGED", human_annotation=operator_id,
                 metadata={"reviewed_event_id": event_id},
-            ))
+            )
+            verified = {"reviewed_event_id": event_id} if _SYSTEM_EVENT_ID.fullmatch(event_id) else None
+            if not self._insert_event(ack, verified=verified):
+                raise AuditConflictError("原事项的复核审计编号存在冲突")
+            if verified is not None:
+                self._conn.execute(
+                    "INSERT INTO audit_reference (event_id, reviewed_event_id) VALUES (?, ?)",
+                    (ack.event_id, event_id),
+                )
             return "acknowledged"
 
     def pending_count(self) -> int:
@@ -328,7 +420,8 @@ class SQLiteAuditLogStore:
     def _send_pending(self, syncer: Callable[[list[dict[str, Any]]], bool]) -> int:
         with self._lock:
             rows = self._conn.execute(
-                "SELECT * FROM audit_log WHERE synced = 0 ORDER BY timestamp_ms, rowid LIMIT ?",
+                "SELECT a.*, " + _REFERENCE_COLUMNS + _AUDIT_FROM
+                + " WHERE a.synced = 0 ORDER BY a.timestamp_ms, a.rowid LIMIT ?",
                 (self._batch_size,),
             ).fetchall()
         if not rows:
@@ -372,26 +465,26 @@ class SQLiteAuditLogStore:
         self, limit: int = 50, *, only_pending: bool = False, category: str | None = None,
         only_review: bool = False, include_review_status: bool = False,
     ) -> list[dict[str, Any]]:
-        sql = "SELECT audit_log.*"
+        sql = "SELECT a.*, " + _REFERENCE_COLUMNS
         if include_review_status:
             sql += (
-                ", EXISTS (SELECT 1 FROM review_ack WHERE review_ack.event_id = audit_log.event_id) "
+                ", EXISTS (SELECT 1 FROM review_ack WHERE review_ack.event_id = a.event_id) "
                 "AS review_acknowledged"
             )
-        sql += " FROM audit_log"
+        sql += _AUDIT_FROM
         clauses: list[str] = []
         params: list[Any] = []
         if only_pending:
-            clauses.append("synced = 0")
+            clauses.append("a.synced = 0")
         if only_review:
-            clauses.append("human_review_required = 1")
-            clauses.append("event_id NOT IN (SELECT event_id FROM review_ack)")
+            clauses.append("a.human_review_required = 1")
+            clauses.append("a.event_id NOT IN (SELECT event_id FROM review_ack)")
         if category:
-            clauses.append("category = ?")
+            clauses.append("a.category = ?")
             params.append(category)
         if clauses:
             sql += " WHERE " + " AND ".join(clauses)
-        sql += " ORDER BY timestamp_ms DESC, rowid DESC LIMIT ?"
+        sql += " ORDER BY a.timestamp_ms DESC, a.rowid DESC LIMIT ?"
         params.append(max(1, int(limit)))
         with self._lock:
             rows = self._conn.execute(sql, params).fetchall()
@@ -427,6 +520,9 @@ class SQLiteAuditLogStore:
     @staticmethod
     def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
         data = dict(row)
+        verified_round = data.pop("verified_round", None)
+        verified_prior = data.pop("verified_prior_event", None)
+        verified_reviewed = data.pop("verified_reviewed_event", None)
         try:
             data["metadata"] = json.loads(data.get("metadata") or "{}")
         except json.JSONDecodeError:
@@ -435,7 +531,21 @@ class SQLiteAuditLogStore:
         data["synced"] = bool(data.get("synced"))
         if "review_acknowledged" in data:
             data["review_acknowledged"] = bool(data["review_acknowledged"])
-        return _redact_event(data)
+        redacted = _redact_event(data)
+        if not isinstance(redacted["metadata"], dict):
+            return redacted
+        if (
+            data["category"] == "queue_resolution" and data["result"] == "RESOLVED"
+            and verified_round and _QUEUE_ROUND_ID.fullmatch(verified_round)
+        ):
+            prior = verified_prior if verified_prior and _SYSTEM_EVENT_ID.fullmatch(verified_prior) else None
+            redacted["metadata"].update(round_id=verified_round, prior_audit_event_id=prior)
+        if (
+            data["category"] == "review_ack" and data["result"] == "ACKNOWLEDGED"
+            and verified_reviewed and _SYSTEM_EVENT_ID.fullmatch(verified_reviewed)
+        ):
+            redacted["metadata"]["reviewed_event_id"] = verified_reviewed
+        return redacted
 
 
 def replay_entries(entries: Iterable[AuditLogEntry]) -> list[dict[str, Any]]:

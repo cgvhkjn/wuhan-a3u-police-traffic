@@ -648,6 +648,8 @@ def test_queue_call_reports_unknown_when_receipt_write_fails_after_playback(
             "confirmed": True, "operator_id": "staff_02", "round_id": _pending_round(client, "A113"),
         })
         assert resolved.status_code == 200 and resolved.json()["status"] == "RESOLVED"
+        resolution, = store.query_recent(category="queue_resolution")
+        assert resolution["metadata"]["prior_audit_event_id"] is None
         assert queue.pending_retries() == [] and len(audio.tts_calls) == 1
 
 

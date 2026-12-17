@@ -5,8 +5,12 @@ from __future__ import annotations
 import base64
 import json
 import sqlite3
+from os import environ
 from pathlib import Path
+from subprocess import run
+from sys import executable
 from threading import Event, Thread
+from uuid import UUID
 
 import pytest
 
@@ -96,6 +100,110 @@ def test_recovery_imports_identifiable_legacy_tickets_once(tmp_path: Path) -> No
 
     with SQLiteAuditLogStore(path) as store:
         assert store.load_queue_recovery(opening.site_id) == []
+
+
+@pytest.mark.parametrize("site_id", ["1f", "8f"])
+def test_verified_references_survive_a_new_process_without_trusting_forged_fields(
+    tmp_path, monkeypatch, site_id,
+) -> None:
+    database = tmp_path / "audit.db"
+    round_id = "7b827719947446099026f0b47b4e530c"
+    event_id = "evt_a13812345678"
+    monkeypatch.setattr("hall_service.queue_service.uuid4", lambda: UUID(round_id))
+    queue = DualSourceQueueService(allowed_windows=["W01"])
+    call = _entry(
+        event_id, site_id=site_id, category="queue_call", result="UNCONFIRMED",
+        summary="叫号 H001 -> 一号窗口", human_review_required=True,
+        metadata={"source": "manual", "window_id": "W01"},
+    )
+    with SQLiteAuditLogStore(database) as store:
+        queue.bind_recovery_store(site_id, store)
+        queue.submit_manual_call("H001", "W01", "staff_01", 1000)
+        with queue.track_attempt(require_receipt=True) as attempt, store.capture_queue_receipts(attempt):
+            record = queue.fetch_next_call()
+            assert store.append_event(call)
+            queue.finish_attempt(
+                attempt, retry_reason="UNCONFIRMED", receipt_confirmed=True, audit_event_id=event_id,
+            )
+        def make_resolution(_pending):
+            return _entry(
+                "resolution", 1100, site_id=site_id, category="queue_resolution", result="RESOLVED",
+                metadata={"ticket_no": "H001", "note": "tel13812345678"},
+            )
+
+        assert queue.resolve_retry_round("H001", round_id, make_resolution) == record
+        assert store.acknowledge_review(event_id, "staff_02", 1200) == "acknowledged"
+        assert store.append_event(_entry(
+            "forged", 1300, site_id=site_id, category="queue_resolution", result="RESOLVED",
+            metadata={"round_id": round_id, "prior_audit_event_id": event_id},
+        ))
+        # 模拟旧库行，回读仍须校验来源，即使库内保留了未脱敏的伪造字段。
+        store._conn.execute(
+            "UPDATE audit_log SET metadata = ? WHERE event_id = 'forged'",
+            (json.dumps({"round_id": round_id, "prior_audit_event_id": event_id}),),
+        )
+        store._conn.commit()
+
+    script = """
+import json
+import sys
+from dashboard.audit_store import SQLiteAuditLogStore
+
+sent = []
+with SQLiteAuditLogStore(sys.argv[1], syncer=lambda batch: sent.extend(batch) or True) as db:
+    history = db.query_recent(include_review_status=True)
+    pending = db.pending_entries()
+    assert db.sync_pending() == len(pending)
+    assert db.sync_pending() == 0
+    print(json.dumps([history, pending, sent], ensure_ascii=False))
+"""
+    child = run(
+        [executable, "-c", script, str(database)], cwd=REPO_ROOT,
+        env={**environ, "PYTHONPATH": str(REPO_ROOT / "src"), "PYTHONUTF8": "1"},
+        capture_output=True, encoding="utf-8", check=True, timeout=15,
+    )
+    for rows in json.loads(child.stdout):
+        by_id = {item["event_id"]: item for item in rows}
+        meta = by_id["resolution"]["metadata"]
+        assert meta["round_id"] == round_id and meta["prior_audit_event_id"] == event_id
+        assert meta["note"] == "tel[已脱敏]"
+        assert by_id[f"review_ack:{event_id}"]["metadata"]["reviewed_event_id"] == event_id
+        assert by_id["forged"]["metadata"] == {
+            "round_id": "7b[已脱敏]f0b47b4e530c", "prior_audit_event_id": "evt_a[已脱敏]",
+        }
+        assert all("created_at_ms" in row and not any(k.startswith("verified_") for k in row) for row in rows)
+
+
+def test_dashboard_review_ack_rolls_back_conflicts_and_storage_failures(store, dashboard_api) -> None:
+    create_app, TestClient = dashboard_api
+    original = _entry("evt_a13812345678", human_review_required=True)
+    ack_event = f"review_ack:{original.event_id}"
+    assert store.append_event(original)
+    assert store.append_event(_entry(ack_event, site_id="other-site", category="review_ack", result="FAILED"))
+    app = create_app(audit_store=store)
+    path = f"/api/audit/review/{original.event_id}/ack"
+    operator = {"operator_id": "staff_01"}
+    with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50000)) as client:
+        assert client.post(path, json=operator).status_code == 409
+        assert store.stats()["human_review"] == 1
+        assert store.query_recent(category="review_ack")[0]["result"] == "FAILED"
+
+        with store._conn:
+            store._conn.execute("DELETE FROM audit_log WHERE event_id = ?", (ack_event,))
+            store._conn.execute(
+                "CREATE TEMP TRIGGER reject_ack BEFORE INSERT ON audit_log "
+                "WHEN NEW.category = 'review_ack' BEGIN SELECT RAISE(ABORT, 'test'); END"
+            )
+        assert client.post(path, json=operator).status_code == 503
+        assert store.stats()["human_review"] == 1
+        with store._conn:
+            store._conn.execute("DROP TRIGGER reject_ack")
+
+        assert client.post(path, json=operator).json()["status"] == "acknowledged"
+        assert client.post(path, json=operator).json()["status"] == "already_acknowledged"
+        assert store.stats()["human_review"] == 0
+        ack, = store.query_recent(category="review_ack")
+        assert ack["metadata"]["reviewed_event_id"] == original.event_id
 
 
 def test_append_is_idempotent_by_event_id(store: SQLiteAuditLogStore) -> None:

@@ -42,7 +42,7 @@ from hall_service.queue_service import (
 )
 
 from .access import OperatorAccess
-from .audit_store import SQLiteAuditLogStore
+from .audit_store import AuditConflictError, SQLiteAuditLogStore
 
 _TEMPLATE_DIR = Path(__file__).parent / "templates"
 _LOGGER = logging.getLogger(__name__)
@@ -400,7 +400,6 @@ def create_app(
                 metadata={
                     "ticket_no": record.ticket_no, "window_id": record.window_id,
                     "source": record.source.value, "prior_status": pending.status,
-                    "round_id": pending.round_id, "prior_audit_event_id": pending.audit_event_id,
                 },
             )
         try:
@@ -530,7 +529,13 @@ def create_app(
         store = app.state.audit_store
         if store is None:
             raise HTTPException(status_code=503, detail="日志库未装配")
-        status = store.acknowledge_review(event_id, _operator(request, body.operator_id), _now_ms())
+        try:
+            status = store.acknowledge_review(event_id, _operator(request, body.operator_id), _now_ms())
+        except AuditConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except sqlite3.Error as exc:
+            _LOGGER.exception("复核确认审计写入失败")
+            raise HTTPException(status_code=503, detail="复核确认写入失败，请稍后重试") from exc
         if status == "not_found":
             raise HTTPException(status_code=404, detail="没有找到需要人工复核的记录")
         return {"status": status}
