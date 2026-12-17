@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import sqlite3
 import string
@@ -65,6 +66,14 @@ CREATE TABLE IF NOT EXISTS audit_reference (
     prior_audit_event_id TEXT,
     reviewed_event_id TEXT
 );
+-- 区分旧版确认记录和缺失可信关联的新记录。
+CREATE TABLE IF NOT EXISTS review_ack_verified (event_id TEXT PRIMARY KEY);
+INSERT OR IGNORE INTO review_ack_verified (event_id)
+SELECT ack.event_id FROM audit_reference AS r
+JOIN review_ack AS ack ON ack.event_id = r.reviewed_event_id
+JOIN audit_log AS a ON a.event_id = r.event_id
+WHERE r.event_id = 'review_ack:' || ack.event_id
+    AND a.category = 'review_ack' AND a.result = 'ACKNOWLEDGED';
 """
 
 _COLUMNS = (
@@ -82,6 +91,9 @@ _COLUMNS = (
     "synced",
     "metadata",
 )
+_PUBLIC_COLUMNS = (*_COLUMNS, "created_at_ms")
+_AUDIT_COLUMNS = ", ".join(f"a.{name}" for name in _PUBLIC_COLUMNS)
+_LOGGER = logging.getLogger(__name__)
 
 _REDACTED = "[已脱敏]"
 _SYSTEM_EVENT_ID = re.compile(r"evt_[0-9a-f]{12}")
@@ -204,12 +216,11 @@ class SQLiteAuditLogStore:
         if verified is not None:
             clean["metadata"].update(verified)
         clean["metadata"] = json.dumps(clean["metadata"], ensure_ascii=False, sort_keys=True)
-        columns = (*_COLUMNS, "created_at_ms")
-        placeholders = ", ".join("?" for _ in columns)
+        placeholders = ", ".join("?" for _ in _PUBLIC_COLUMNS)
         sql = (
-            f"INSERT OR IGNORE INTO audit_log ({', '.join(columns)}) VALUES ({placeholders})"
+            f"INSERT OR IGNORE INTO audit_log ({', '.join(_PUBLIC_COLUMNS)}) VALUES ({placeholders})"
         )
-        cursor = self._conn.execute(sql, tuple(clean[column] for column in columns))
+        cursor = self._conn.execute(sql, tuple(clean[column] for column in _PUBLIC_COLUMNS))
         return cursor.rowcount > 0
 
     # ---- 叫号轮次恢复 -----------------------------------------------------
@@ -236,8 +247,9 @@ class SQLiteAuditLogStore:
     def _recover_legacy_unconfirmed(self, site_id: str) -> None:
         # 旧版本只写审计，无法找回未写入审计的轮次。可识别的未确认票重新发放核对轮次。
         events = self._conn.execute(
-            "SELECT * FROM audit_log WHERE site_id = ? AND category IN ('queue_call', 'queue_resolution') "
-            "ORDER BY rowid", (site_id,),
+            f"SELECT {_AUDIT_COLUMNS} FROM audit_log AS a "
+            "WHERE a.site_id = ? AND a.category IN ('queue_call', 'queue_resolution') "
+            "ORDER BY a.rowid", (site_id,),
         )
         unresolved: dict[str, PendingQueueRetry] = {}
         for event in events:
@@ -367,14 +379,7 @@ class SQLiteAuditLogStore:
                 (event_id, operator_id, now_ms),
             )
             if not change.rowcount:
-                existing = self._conn.execute(
-                    "SELECT a.*, " + _REFERENCE_COLUMNS + _AUDIT_FROM
-                    + " WHERE a.event_id = ? AND a.site_id = ? "
-                    "AND a.category = 'review_ack' AND a.result = 'ACKNOWLEDGED'",
-                    (f"review_ack:{event_id}", event["site_id"]),
-                ).fetchone()
-                metadata = self._row_to_dict(existing)["metadata"] if existing is not None else None
-                if isinstance(metadata, dict) and metadata.get("reviewed_event_id") == event_id:
+                if self._matches_review_ack(event_id, event["site_id"]):
                     return "already_acknowledged"
                 raise AuditConflictError("原事项的复核审计编号存在冲突")
             ack = AuditLogEntry(
@@ -391,7 +396,28 @@ class SQLiteAuditLogStore:
                     "INSERT INTO audit_reference (event_id, reviewed_event_id) VALUES (?, ?)",
                     (ack.event_id, event_id),
                 )
+                self._conn.execute("INSERT INTO review_ack_verified (event_id) VALUES (?)", (event_id,))
             return "acknowledged"
+
+    def _matches_review_ack(self, event_id: str, site_id: str) -> bool:
+        existing = self._conn.execute(
+            "SELECT a.metadata, r.reviewed_event_id, "
+            "EXISTS (SELECT 1 FROM review_ack_verified WHERE event_id = :original) AS requires_reference"
+            + _AUDIT_FROM
+            + " WHERE a.event_id = :ack AND a.site_id = :site "
+            "AND a.category = 'review_ack' AND a.result = 'ACKNOWLEDGED'",
+            {"original": event_id, "ack": f"review_ack:{event_id}", "site": site_id},
+        ).fetchone()
+        if existing is None:
+            return False
+        metadata = _decode_metadata(existing["metadata"])
+        if not isinstance(metadata, dict):
+            return False
+        raw_id = metadata.get("reviewed_event_id")
+        reference = existing["reviewed_event_id"]
+        if existing["requires_reference"] or reference is not None:
+            return bool(_SYSTEM_EVENT_ID.fullmatch(event_id)) and reference == raw_id == event_id
+        return raw_id == _redact_text(event_id)
 
     def pending_count(self) -> int:
         with self._lock:
@@ -420,7 +446,7 @@ class SQLiteAuditLogStore:
     def _send_pending(self, syncer: Callable[[list[dict[str, Any]]], bool]) -> int:
         with self._lock:
             rows = self._conn.execute(
-                "SELECT a.*, " + _REFERENCE_COLUMNS + _AUDIT_FROM
+                f"SELECT {_AUDIT_COLUMNS}, " + _REFERENCE_COLUMNS + _AUDIT_FROM
                 + " WHERE a.synced = 0 ORDER BY a.timestamp_ms, a.rowid LIMIT ?",
                 (self._batch_size,),
             ).fetchall()
@@ -465,7 +491,7 @@ class SQLiteAuditLogStore:
         self, limit: int = 50, *, only_pending: bool = False, category: str | None = None,
         only_review: bool = False, include_review_status: bool = False,
     ) -> list[dict[str, Any]]:
-        sql = "SELECT a.*, " + _REFERENCE_COLUMNS
+        sql = f"SELECT {_AUDIT_COLUMNS}, " + _REFERENCE_COLUMNS
         if include_review_status:
             sql += (
                 ", EXISTS (SELECT 1 FROM review_ack WHERE review_ack.event_id = a.event_id) "
@@ -519,33 +545,49 @@ class SQLiteAuditLogStore:
 
     @staticmethod
     def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
-        data = dict(row)
-        verified_round = data.pop("verified_round", None)
-        verified_prior = data.pop("verified_prior_event", None)
-        verified_reviewed = data.pop("verified_reviewed_event", None)
-        try:
-            data["metadata"] = json.loads(data.get("metadata") or "{}")
-        except json.JSONDecodeError:
-            data["metadata"] = {}
-        data["human_review_required"] = bool(data.get("human_review_required"))
-        data["synced"] = bool(data.get("synced"))
-        if "review_acknowledged" in data:
-            data["review_acknowledged"] = bool(data["review_acknowledged"])
+        fields = dict(row)
+        data = {name: fields[name] for name in _PUBLIC_COLUMNS}
+        raw_metadata = _decode_metadata(data["metadata"])
+        data["metadata"] = raw_metadata
+        data["human_review_required"] = bool(data["human_review_required"])
+        data["synced"] = bool(data["synced"])
+        if "review_acknowledged" in fields:
+            data["review_acknowledged"] = bool(fields["review_acknowledged"])
         redacted = _redact_event(data)
-        if not isinstance(redacted["metadata"], dict):
+        if not isinstance(raw_metadata, dict):
             return redacted
-        if (
-            data["category"] == "queue_resolution" and data["result"] == "RESOLVED"
-            and verified_round and _QUEUE_ROUND_ID.fullmatch(verified_round)
-        ):
-            prior = verified_prior if verified_prior and _SYSTEM_EVENT_ID.fullmatch(verified_prior) else None
-            redacted["metadata"].update(round_id=verified_round, prior_audit_event_id=prior)
-        if (
-            data["category"] == "review_ack" and data["result"] == "ACKNOWLEDGED"
-            and verified_reviewed and _SYSTEM_EVENT_ID.fullmatch(verified_reviewed)
-        ):
-            redacted["metadata"]["reviewed_event_id"] = verified_reviewed
+        target = redacted["metadata"]
+        if data["category"] == "queue_resolution" and data["result"] == "RESOLVED":
+            _preserve_reference(target, raw_metadata, "round_id", fields.get("verified_round"), _QUEUE_ROUND_ID)
+            _preserve_reference(
+                target, raw_metadata, "prior_audit_event_id", fields.get("verified_prior_event"), _SYSTEM_EVENT_ID,
+            )
+        if data["category"] == "review_ack" and data["result"] == "ACKNOWLEDGED":
+            reviewed = fields.get("verified_reviewed_event")
+            if reviewed is not None:
+                if data["event_id"] == f"review_ack:{reviewed}":
+                    _preserve_reference(target, raw_metadata, "reviewed_event_id", reviewed, _SYSTEM_EVENT_ID)
+                else:
+                    _LOGGER.debug("审计关联与复核主键不一致")
         return redacted
+
+
+def _decode_metadata(value: str | bytes | None) -> Any:
+    try:
+        return json.loads(value or "{}")
+    except (ValueError, TypeError):
+        return {}
+
+
+def _preserve_reference(
+    target: dict[str, Any], raw: dict[str, Any], field: str, verified: object, pattern: re.Pattern[str],
+) -> None:
+    if verified is None:
+        return
+    if isinstance(verified, str) and pattern.fullmatch(verified) and raw.get(field) == verified:
+        target[field] = verified
+    else:
+        _LOGGER.debug("审计关联字段校验失败 %s", field)
 
 
 def replay_entries(entries: Iterable[AuditLogEntry]) -> list[dict[str, Any]]:
