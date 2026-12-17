@@ -17,7 +17,7 @@ from collections import OrderedDict
 from typing import Any, Callable
 
 from contracts.models import AimDKEndpointsConfig, PollingGuardConfig, TTSStatus
-from .offline_speech import valid_media_name
+from .offline_speech import HallAudioManifest, valid_media_name
 from .rpc_client import AimDKRpcClient, MinIntervalGate, RpcResponse
 
 logger = logging.getLogger(__name__)
@@ -48,6 +48,8 @@ class A3UAudioAdapter:
         *,
         media_ready: Callable[[str], bool] | None = None,
         tts_online: bool = True,
+        require_offline_media: bool = False,
+        hall: HallAudioManifest | None = None,
     ) -> None:
         self._endpoints = endpoints or AimDKEndpointsConfig()
         self._guard = polling_guard or PollingGuardConfig()
@@ -55,6 +57,8 @@ class A3UAudioAdapter:
         self._priority_level = priority_level
         self._media_ready = media_ready
         self._tts_online = tts_online
+        self._require_offline_media = require_offline_media or not tts_online
+        self._hall = hall
 
         tts_base = f"http://{self._endpoints.hdu_ip}:{self._endpoints.tts_rpc_port}"
         hal_base = f"http://{self._endpoints.hdu_ip}:{self._endpoints.hal_audio_rpc_port}"
@@ -107,6 +111,18 @@ class A3UAudioAdapter:
         resp = self._client.post_json(self._play_tts_url, payload)
         return self._parse_tts_submit_response(resp.ok, resp.data, trace_id, online=True)
 
+    def media_ready(self, file_name: str) -> bool:
+        """供同步执行器在动作前检查当次文件。每次询问 HDU，绝不触发播放或复用健康状态。"""
+        if not valid_media_name(file_name) or not callable(self._media_ready):
+            return False
+        if self._hall and not self._hall.purpose(file_name):
+            return False
+        try:
+            return self._media_ready(file_name) is True
+        except Exception as exc:
+            logger.warning("HDU 音频核验失败 (%s)", type(exc).__name__)
+            return False
+
     def play_media_file(
         self,
         file_name: str,
@@ -122,14 +138,9 @@ class A3UAudioAdapter:
             if trace_id in self._unconfirmed_tts:
                 return False, _UNCONFIRMED
 
-        # 直接配置的音频会绕过资产解析，必须在播放前核验 HDU 上的实际文件。
-        if not valid_media_name(cleaned) or self._media_ready is None:
+        if not self.media_ready(cleaned):
             return False, trace_id
-        try:
-            if self._media_ready(cleaned) is not True:
-                return False, trace_id
-        except Exception as exc:
-            logger.warning("HDU 音频核验失败 (%s)", type(exc).__name__)
+        if self._hall and not self._hall.authorize_play(cleaned, trace_id.strip()):
             return False, trace_id
 
         payload: dict[str, Any] = {
@@ -275,7 +286,9 @@ class A3UAudioAdapter:
         return state in (None, "CommonState_SUCCESS")
 
     def health_check(self) -> bool:
-        """无副作用校验 HDU 59301 播报端口可用性（受 < 1 Hz 门控保护，不穿透裸 TCP）。"""
+        """检查离线核验能力和 HDU 播报服务。具体素材由 media_ready 逐次检查。"""
+        if self._require_offline_media and not callable(self._media_ready):
+            return False
         with self._lock:
             if not self._status_gate.try_acquire():
                 return self._audio_healthy is True

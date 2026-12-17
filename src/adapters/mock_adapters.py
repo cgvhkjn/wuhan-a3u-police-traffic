@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from contracts.models import AlertLevel, EmergencyState, HDSAlert, NavTaskState, TTSStatus
 
 from .a3u_safety import is_blocking_alert
+from .offline_speech import HallAudioManifest, valid_media_name
 
 MAX_TTS_UTF8_BYTES = 1024
 
@@ -87,8 +88,10 @@ class SimAudioAdapter:
         tts_online: bool = False,
         *,
         media_ready: Callable[[str], bool] | None = None,
+        hall: HallAudioManifest | None = None,
     ) -> None:
         self._media_ready = media_ready
+        self._hall = hall
         self.healthy = healthy
         self.tts_online = tts_online
         self._lock = threading.Lock()
@@ -116,6 +119,17 @@ class SimAudioAdapter:
             self._statuses[actual_trace] = TTSStatus.PLAYING
         return True, actual_trace
 
+    def media_ready(self, file_name: str) -> bool:
+        """模拟动作前预检，注入素材服务时使用实际核验结果。"""
+        if not self.healthy or not valid_media_name(file_name):
+            return False
+        if self._hall and not self._hall.purpose(file_name):
+            return False
+        try:
+            return self._media_ready is None or self._media_ready(file_name) is True
+        except Exception:
+            return False
+
     def play_media_file(
         self,
         file_name: str,
@@ -128,7 +142,9 @@ class SimAudioAdapter:
         if not self.healthy or not cleaned or not actual_trace:
             return False, trace_id
 
-        if self._media_ready is not None and self._media_ready(cleaned) is not True:
+        if not self.media_ready(cleaned):
+            return False, trace_id
+        if self._hall and not self._hall.authorize_play(cleaned, trace_id.strip()):
             return False, trace_id
         with self._lock:
             self.media_history.append((cleaned, actual_trace, domain))

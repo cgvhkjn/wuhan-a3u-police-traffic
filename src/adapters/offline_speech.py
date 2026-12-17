@@ -1,7 +1,7 @@
 """HDU 本地离线语音。主控跨机部署时使用 hdu_speech 中的客户端。
 
 音频根目录默认 /agibot/data/var/interaction/audio，需预先部署并允许写入 queue/。
-A1 使用 hall/<doc_id>.wav 或显式映射。B2 在 clips/ 下按原文存放「请」「号办理人前往」、
+A1 仅使用本站明确登记的文档录音。B2 在 clips/ 下按原文存放「请」「号办理人前往」、
 大写字母、数字、票号分隔符、完整窗口名称和完整方向提示的 WAV，各片段自带所需停顿。
 可用 clips 映射指定其他文件名。B1 可注入接收整句、返回裸 16 kHz 单声道 PCM16 的函数。
 """
@@ -16,10 +16,11 @@ import tempfile
 import threading
 import uuid
 import wave
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
+from copy import copy
 from pathlib import Path
 
-from contracts.models import HallQueryResult, QueueCallRecord
+from contracts.models import HallQueryResult, QueueCallRecord, SiteConfig
 
 logger = logging.getLogger(__name__)
 HDU_AUDIO_ROOT = Path("/agibot/data/var/interaction/audio")
@@ -63,6 +64,182 @@ def format_queue_speech(ticket: str, label: str, hint: str) -> str:
     return text if text.endswith(("。", "！", "？")) else text + "。"
 
 
+# 与 configs/approved_actions.yaml 模板同步。正式换包时两端显式注入相同的审核表。
+_DEFAULT_ACTION_AUDIO = {
+    "traffic_stop_publicity": "traffic_red_publicity.pcm",
+    "traffic_go_publicity": "traffic_green_publicity.pcm",
+    "helmet_reminder": "helmet_reminder.pcm",
+}
+
+
+class HallAudioManifest:
+    """本站素材授权表。区分宣传、提醒、问答、转人工和本次叫号。"""
+
+    def __init__(
+        self, docs: Mapping[str, str], fallback: str, site_id: str = "",
+        action_audio: Mapping[str, str] | None = None,
+    ) -> None:
+        self.site_id = site_id
+        actions = _DEFAULT_ACTION_AUDIO if action_audio is None else action_audio
+        self.actions = dict(actions)
+        for key, name in self.actions.items():
+            if (
+                not key or key.startswith(("queue_", "hall_qa"))
+                or not valid_media_name(name)
+                or name.casefold().startswith(("hall/", "queue/", "clips/"))
+            ):
+                raise ValueError("宣传或提醒素材配置无效")
+        shared = {name.casefold() for name in self.actions.values()}
+        if len(shared) != len(self.actions):
+            raise ValueError("动作素材用途重复")
+
+        def hall_name(name: str) -> bool:
+            return (
+                valid_media_name(name) and name.casefold() not in shared
+                and not name.casefold().startswith(("queue/", "clips/"))
+            )
+
+        self.fallback = fallback if hall_name(fallback) else ""
+        self.docs = {
+            doc: name for doc, name in docs.items()
+            if doc and hall_name(name) and name.casefold() != self.fallback.casefold()
+        }
+        self.names = frozenset(self.docs.values())
+        self._calls: dict[str, tuple[str, str]] = {}
+        self._call_lock = threading.Lock()
+
+    @classmethod
+    def from_site(
+        cls, cfg: SiteConfig, action_audio: Mapping[str, str] | None = None,
+    ) -> HallAudioManifest:
+        """按窗口表排除已知的跨站窗口导览，同时保留正式库的显式文件映射。"""
+        if not cfg.site_id or cfg.site_id.strip() != cfg.site_id:
+            raise ValueError("离线音频清单缺少有效站点编号")
+        windows = {w.window_id for w in cfg.windows}
+        docs = {}
+        for doc, name in cfg.hall_doc_audio_map.items():
+            # 测试库导览可能以文档号或文件名出现，任一指向缺席窗口都不能播放。
+            identifiers = (doc, Path(name).stem)
+            guides = [re.fullmatch(r"KB_GUIDE_(W[0-9]+)", key) for key in identifiers]
+            if any(match and match[1] not in windows for match in guides):
+                continue
+            docs[doc] = name
+        fallback = cfg.hall_fallback_audio_file or "hall/hall_fallback_human.wav"
+        return cls(docs, fallback, cfg.site_id, action_audio)
+
+    def permits(self, name: str) -> bool:
+        """核对问答文件或统一转人工提示是否属于本站清单。"""
+        return bool(name) and (name in self.names or name == self.fallback)
+
+    def document_ids(self, name: str) -> list[str]:
+        """同一文件允许复用，跨机核对时按确定顺序比较全部关联文档。"""
+        return sorted(doc for doc, path in self.docs.items() if path == name)
+
+    def purpose(self, name: str) -> str:
+        """从授权记录确定用途，磁盘上的遗留文件不能自行取得播放权限。"""
+        if not valid_media_name(name):
+            return ""
+        if name == self.fallback:
+            return "fallback"
+        if name in self.names:
+            return "answer"
+        for action, path in self.actions.items():
+            if name == path:
+                return f"action:{action}"
+        return "queue" if self.call_id(name) else ""
+
+    def call_id(self, name: str) -> str:
+        """只认可本次制备登记的文件，磁盘留存和文件名格式均不代表授权。"""
+        with self._call_lock:
+            for request_id, path in self._calls.values():
+                if name and path == name:
+                    return request_id
+        return ""
+
+    def begin_call(self, ticket: str, request_id: str) -> None:
+        """撤销同票旧轮次并限制待处理记录数量。"""
+        with self._call_lock:
+            self._calls.pop(ticket, None)
+            if len(self._calls) >= 256:
+                self._calls.pop(next(iter(self._calls)))
+            self._calls[ticket] = (request_id, "")
+
+    def is_pending(self, ticket: str, request_id: str) -> bool:
+        """在滚动清理前拦截已过期的制备请求，防止旧轮次挤掉新文件。"""
+        with self._call_lock:
+            return self._calls.get(ticket) == (request_id, "")
+
+    def finish_call(self, ticket: str, request_id: str, name: str) -> str:
+        """迟到的制备结果不能覆盖后来发起的同票请求。"""
+        with self._call_lock:
+            if not name or self._calls.get(ticket) != (request_id, ""):
+                return ""
+            self._calls[ticket] = (request_id, name)
+            return name
+
+    def authorize_play(self, name: str, trace: str) -> bool:
+        """在最终核验后按业务追踪号限制用途，叫号产物只能由对应票号领取一次。"""
+        if trace.startswith("hall_qa_"):
+            return self.permits(name)
+        if trace.startswith("queue_"):
+            ticket, _, suffix = trace[6:].rpartition("_")
+            with self._call_lock:
+                if not suffix or not name or self._calls.get(ticket, ("", ""))[1] != name:
+                    return False
+                del self._calls[ticket]
+                return True
+        action = trace.rpartition("_")[0]
+        if action in self.actions:
+            return self.actions[action] == name
+        return name in self.actions.values()
+
+    @staticmethod
+    def answer_source(result: HallQueryResult) -> str:
+        """只接受候选中的明确来源。旧契约仅在单候选时兼容。"""
+        ids = result.matched_doc_ids
+        selected = getattr(result, "selected_doc_id", "")
+        if selected not in ("", None):
+            return selected if isinstance(selected, str) and selected in ids else ""
+        return ids[0] if len(ids) == 1 else ""
+
+    def select(self, result: HallQueryResult) -> str:
+        """转人工只用本站兜底，正常问答核对来源和显式录音。"""
+        if result.needs_human_review:
+            return self.fallback
+        expected = self.docs.get(self.answer_source(result), "")
+        explicit = result.offline_audio_file.strip()
+        return expected if not explicit or explicit == expected else ""
+
+
+def check_hall_inventory(
+    cfg: SiteConfig, doc_ids: Iterable[str], media_ready: Callable[[str], bool]
+) -> dict[str, list[str]]:
+    """交付前对比本站审核库编号、配置映射与 HDU 文件，分项列出差异，不猜测编号别名。
+
+    doc_ids 由审核库负责人按本站提供，media_ready 使用已装配的音频端口。
+    文件可读取仅证明技术条件，录音内容和版本需另外试听签收。
+    """
+    manifest = HallAudioManifest.from_site(cfg)
+    expected = set(doc_ids)
+    configured = set(cfg.hall_doc_audio_map)
+    invalid = configured - manifest.docs.keys()
+    missing = []
+    for doc in sorted(expected & manifest.docs.keys()):
+        name = manifest.docs[doc]
+        if media_ready(name) is not True:
+            missing.append(f"{doc} -> {name}")
+    return {
+        "unmapped": sorted(expected - configured),
+        "unknown_docs": sorted(configured - expected),
+        "invalid_mappings": sorted(invalid),
+        "unavailable": missing,
+        "fallback_unavailable": (
+            [] if manifest.fallback and media_ready(manifest.fallback) is True
+            else [cfg.hall_fallback_audio_file or manifest.fallback]
+        ),
+    }
+
+
 class OfflineSpeechAdapter:
     """HDU 上的 A1 问答解析与 B2 单文件制备，不负责发起播放。"""
 
@@ -75,16 +252,40 @@ class OfflineSpeechAdapter:
         clips: Mapping[str, str] | None = None,
         synthesize: Callable[[str], bytes] | None = None,
         keep: int = 50,
+        action_audio: Mapping[str, str] | None = None,
     ) -> None:
         if type(keep) is not int or keep < 1:
             raise ValueError("至少保留一条叫号音频")
         self.root = Path(root).resolve()
-        self._docs = dict(doc_audio or {})
-        self._fallback = fallback
+        self.hall = HallAudioManifest(doc_audio or {}, fallback, action_audio=action_audio)
+        self._has_inventory = doc_audio is not None
+        self.windows: dict[str, tuple[str, str]] | None = None
         self._clips = dict(clips or {})
         self._synthesize = synthesize
         self._keep = keep
         self._lock = threading.Lock()
+
+    def for_site(self, cfg: SiteConfig) -> OfflineSpeechAdapter:
+        """按站点生成独立视图，不改写仍在使用的旧站配置和共享写锁。"""
+        manifest = HallAudioManifest.from_site(cfg, self.hall.actions)
+        if self.hall.site_id and self.hall.site_id != cfg.site_id:
+            raise ValueError("HDU 资产与主控站点不一致")
+        if self._has_inventory:
+            # HDU 另有素材索引时两端必须同时认可文档与文件的对应关系。
+            docs = {
+                doc: name for doc, name in manifest.docs.items()
+                if self.hall.docs.get(doc) == name
+                and self.hall.document_ids(name) == manifest.document_ids(name)
+            }
+            fallback = manifest.fallback if manifest.fallback == self.hall.fallback else ""
+            manifest = HallAudioManifest(docs, fallback, cfg.site_id, self.hall.actions)
+        bound = copy(self)
+        bound.hall = manifest
+        bound.windows = {w.window_id: (w.label, w.direction_hint) for w in cfg.windows}
+        if len(bound.windows) != len(cfg.windows):
+            raise ValueError("站点窗口编号重复")
+        bound._has_inventory = True
+        return bound
 
     def _path(self, name: str) -> Path:
         if not valid_media_name(name):
@@ -95,7 +296,18 @@ class OfflineSpeechAdapter:
         return path
 
     def media_ready(self, name: str) -> bool:
-        """播放前重新检查本机文件，不缓存此前检查结果。"""
+        """绑定后仅复查本次装配有权使用的素材。未绑定实例仅供本地制备和验盘。"""
+        if not valid_media_name(name):
+            return False
+        if self.hall.site_id:
+            if not self.hall.purpose(name):
+                return False
+        elif name.casefold().startswith("hall/") and not self.hall.permits(name):
+            return False
+        return self._file_ready(name)
+
+    def _file_ready(self, name: str) -> bool:
+        """内部校验也用于词干和发布前的暂存文件，不授予对外播放权限。"""
         try:
             path = self._path(name)
             with path.open("rb") as stream:
@@ -110,18 +322,8 @@ class OfflineSpeechAdapter:
             return False
 
     def resolve_hall_answer_audio(self, result: HallQueryResult) -> str:
-        """转人工只选兜底录音，普通命中只推断单个文档的录音。"""
-        if result.needs_human_review:
-            name = self._fallback
-        elif result.offline_audio_file.strip():
-            name = result.offline_audio_file.strip()
-        elif len(result.matched_doc_ids) == 1:
-            doc = result.matched_doc_ids[0]
-            if not doc or "/" in doc:
-                return ""
-            name = self._docs.get(doc, f"hall/{doc}.wav")
-        else:
-            return ""
+        """仅返回本站已登记且当前仍可读取的问答素材。"""
+        name = self.hall.select(result)
         return name if self.media_ready(name) else ""
 
     def _clip(self, token: str) -> str:
@@ -155,7 +357,7 @@ class OfflineSpeechAdapter:
         try:
             return os.access(self._queue_dir(), os.W_OK) and (
                 self._synthesize is not None
-                or all(self.media_ready(self._clip(t)) for t in ("请", "号办理人前往"))
+                or all(self._file_ready(self._clip(t)) for t in ("请", "号办理人前往"))
             )
         except _AUDIO_ERRORS:
             return False
@@ -171,14 +373,14 @@ class OfflineSpeechAdapter:
             with wave.open(str(staging), "wb") as output:
                 output.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
                 output.writeframes(pcm)
-            if not self.media_ready(f"queue/{staging.name}"):
+            if not self._file_ready(f"queue/{staging.name}"):
                 raise ValueError("无法确认叫号音频落盘")
             # 清理失败时停止发布，避免每次失败仍多留一条无人使用的音频。
             self._prune(folder)
             staging.replace(final)
         finally:
             staging.unlink(missing_ok=True)
-        return name if self.media_ready(name) else ""
+        return name if self._file_ready(name) else ""
 
     def _prune(self, folder: Path) -> None:
         history = [
@@ -198,6 +400,20 @@ class OfflineSpeechAdapter:
         speech_text: str,
     ) -> str:
         """每次仅生成一条完整音频。任何片段不可用时都不提供部分叫号。"""
+        return self.prepare_call(
+            record, window_label, direction_hint, speech_text, uuid.uuid4().hex,
+        )
+
+    def prepare_call(
+        self, record: QueueCallRecord, window_label: str, direction_hint: str,
+        speech_text: str, request_id: str,
+    ) -> str:
+        """本机或回环使用同一制备流程。请求号仅绑定授权，不参与生成磁盘路径。"""
+        if self.hall.site_id:
+            self.hall.begin_call(record.ticket_no, request_id)
+        if self.windows is not None:
+            if self.windows.get(record.window_id) != (window_label, direction_hint):
+                return ""
         ticket = record.ticket_no
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,16}", ticket) or not window_label.strip():
             return ""
@@ -219,7 +435,12 @@ class OfflineSpeechAdapter:
             if not isinstance(pcm, bytes) or not 0 < len(pcm) <= _MAX_PCM or len(pcm) % 2:
                 return ""
             with self._lock:
-                return self._publish(pcm)
+                if self.hall.site_id and not self.hall.is_pending(ticket, request_id):
+                    return ""
+                name = self._publish(pcm)
+                if self.hall.site_id:
+                    return self.hall.finish_call(ticket, request_id, name)
+                return name
         except Exception as exc:
             # 外接 B1 后端也可能抛出异常，不记录票号、文本或路径。
             logger.warning("离线叫号制备失败 (%s)", type(exc).__name__)
