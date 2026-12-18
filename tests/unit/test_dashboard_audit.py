@@ -180,7 +180,7 @@ def test_dashboard_review_ack_rolls_back_conflicts_and_storage_failures(store, d
     ack_event = f"review_ack:{original.event_id}"
     assert store.append_event(original)
     assert store.append_event(_entry(ack_event, site_id="other-site", category="review_ack", result="FAILED"))
-    app = create_app(audit_store=store)
+    app = create_app(audit_store=store, audit_site_id=original.site_id)
     path = f"/api/audit/review/{original.event_id}/ack"
     operator = {"operator_id": "staff_01"}
     with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50000)) as client:
@@ -210,7 +210,7 @@ def test_repeat_acknowledges_a_regular_event_with_a_redacted_identifier(store, d
     create_app, TestClient = dashboard_api
     original = _entry("manual_13812345678", human_review_required=True)
     assert store.append_event(original)
-    app = create_app(audit_store=store)
+    app = create_app(audit_store=store, audit_site_id=original.site_id)
     with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50000)) as client:
         path = f"/api/audit/review/{original.event_id}/ack"
         body = {"operator_id": "staff_01"}
@@ -234,7 +234,7 @@ def test_repeat_rejects_damaged_raw_review_metadata_without_writing(store, dashb
             "UPDATE audit_log SET metadata = ? WHERE event_id = ?", (metadata, f"review_ack:{event_id}"),
         )
     before = store._conn.total_changes
-    app = create_app(audit_store=store)
+    app = create_app(audit_store=store, audit_site_id="wuhan_jiangan_template")
     with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50000)) as client:
         response = client.post(f"/api/audit/review/{event_id}/ack", json={"operator_id": "staff_01"})
     assert response.status_code == 409
@@ -283,7 +283,10 @@ def test_audit_only_exports_declared_columns_when_sqlite_schema_has_extra_fields
                 "UPDATE audit_log SET phone = ?, citizen_id = ?, plate = ?",
                 ("13812345678", "827719947446099026", "鄂A00000"),
             )
-        app = create_app(audit_store=store, live_interval_s=0.5, sync_interval_s=0)
+        app = create_app(
+            audit_store=store, audit_site_id="wuhan_jiangan_template",
+            live_interval_s=0.5, sync_interval_s=0,
+        )
         with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50000)) as client:
             history, = client.get("/api/audit/recent").json()["items"]
             assert set(history) == fields | {"review_acknowledged"}
@@ -561,6 +564,7 @@ def client(tmp_path: Path, dashboard_api):
     with SQLiteAuditLogStore(tmp_path / "audit.db") as db:
         app = create_app(
             audit_store=db,
+            audit_site_id="wuhan_jiangan_template",
             knowledge_base=load_default_knowledge_base(),
             queue_service=DualSourceQueueService(allowed_windows={"1", "3"}),
         )
@@ -644,12 +648,15 @@ def test_audit_ack_persists_once_and_omits_query_original(tmp_path) -> None:
         assert "内部测试自由输入" not in str(deliveries)
 
 
-def test_remote_operator_requires_https_credentials_and_same_origin(dashboard_api) -> None:
+def test_remote_operator_requires_https_credentials_and_same_origin(dashboard_api, store) -> None:
     from starlette.websockets import WebSocketDisconnect
 
     create_app, TestClient = dashboard_api
     queue = DualSourceQueueService(allowed_windows={"W01"})
-    app = create_app(queue_service=queue, operator_credentials=("staff_01", "demo-test-key"))
+    app = create_app(
+        audit_store=store, audit_site_id="wuhan_jiangan_template",
+        queue_service=queue, operator_credentials=("staff_01", "demo-test-key"),
+    )
     with TestClient(app, base_url="https://dashboard.local") as client:
         assert client.get("/").status_code == 401
         assert client.get("/", auth=("staff_01", "invalid")).status_code == 401

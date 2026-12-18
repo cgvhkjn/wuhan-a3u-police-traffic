@@ -25,6 +25,9 @@ from .audit_store import SQLiteAuditLogStore
 class SyntheticTraffic:
     """演示依赖替身。只输出匿名固定数据和示例方案。"""
 
+    def __init__(self, site_id: str = "") -> None:
+        self.bound_site_id = site_id
+
     def poll_events(self) -> list[VisionEvent]:
         return []
 
@@ -35,7 +38,7 @@ class SyntheticTraffic:
         return TrafficFlowSnapshot(
             intersection_id=intersection_id, period_label=period_label,
             main_queue_len=8, branch_queue_len=4, pedestrian_count=5,
-            timestamp_ms=int(time.time() * 1000),
+            timestamp_ms=int(time.time() * 1000), source_site_id=self.bound_site_id,
         )
 
     def recommend_plan(
@@ -69,7 +72,7 @@ def build_demo_dashboard(
     safety = SimSafetyAdapter()
     kb = load_default_knowledge_base(allow_demo=True, model_dir=model_dir)
     queue = DualSourceQueueService(allowed_windows=[window.window_id for window in config.windows])
-    traffic = SyntheticTraffic()
+    traffic = SyntheticTraffic(config.site_id)
     return {
         "orchestrator_options": {
             "config": config,

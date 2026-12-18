@@ -74,8 +74,9 @@ _request_site: ContextVar[str | None] = ContextVar("hall_knowledge_site", defaul
 
 @contextmanager
 def site_knowledge_scope(site_id: str) -> Iterator[None]:
-    """本次检索使用看板已装配的站点，避免按问句或客户端请求选择站点。"""
-    token = _request_site.set(site_id)
+    """本次检索使用可信调用方已装配的站点，冲突的嵌套作用域不授权任何站点。"""
+    current = _request_site.get()
+    token = _request_site.set(site_id if site_id.strip() and (current is None or current == site_id) else "")
     try:
         yield
     finally:
@@ -395,6 +396,18 @@ class ApprovedKnowledgeBase:
     def health_check(self) -> bool:
         return self.doc_count > 0
 
+    def supports_site(self, site_id: str) -> bool:
+        """供可信装配方检查本站是否存在可用的审核条目。"""
+        with site_knowledge_scope(site_id):
+            return self.health_check()
+
+    def query_approved_kb_for_site(
+        self, req: HallQueryRequest, threshold: float | None, *, site_id: str,
+    ) -> HallQueryResult:
+        """供编排器直接调用，由编排器配置提供站点，禁止使用问句推断站点。"""
+        with site_knowledge_scope(site_id):
+            return self.query_approved_kb(req, threshold)
+
     # ---- 检索 -------------------------------------------------------------
 
     def query_approved_kb(self, req: HallQueryRequest, threshold: float | None) -> HallQueryResult:
@@ -460,6 +473,7 @@ class ApprovedKnowledgeBase:
             answer_text=self._compose_answer(doc),
             confidence=confidence,
             matched_doc_ids=matched or [doc.doc_id],
+            selected_doc_id=best_id,
             checklist_items=list(doc.checklist),
             needs_human_review=False,
             fallback_reason="",
@@ -469,7 +483,10 @@ class ApprovedKnowledgeBase:
     # ---- 内部工具 ---------------------------------------------------------
 
     def _site_docs(self) -> dict[str, KnowledgeDoc]:
-        site = _request_site.get() or self._site_id
+        requested_site = _request_site.get()
+        if requested_site == "":
+            return {}
+        site = self._site_id if requested_site is None else requested_site
         if self._site_id is not None and site != self._site_id:
             return {}
         return {

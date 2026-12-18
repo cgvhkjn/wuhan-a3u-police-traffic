@@ -190,6 +190,7 @@ let timingKey = "";
 let cycleStart = 0;
 let hasFrame = false;
 let canOperate = false;
+let canResolve = false;
 let queueRetriesKey = "";
 
 function fmtDuration(ms) {
@@ -230,9 +231,12 @@ function renderSnapshot(snap) {
   $("kPending").textContent = snap.pending_audit_logs ?? 0;
   const stats = snap.audit_stats || {};
   $("kReview").textContent = stats.human_review ?? 0;
-  $("siteInfo").textContent = [snap.mode_label, snap.site_id, "本地运行"].filter(Boolean).join("｜");
-  setControls(Boolean(snap.orchestrator_bound));
-  $("safetyHint").textContent = "当前状态：" + (snap.scene || "-") + " / 控制权 " + (snap.control_owner || "-");
+  $("siteInfo").textContent = [snap.mode_label, snap.site_id,
+    snap.business_ready ? (snap.mode === "simulation" ? "业务就绪（模拟）" : "业务就绪") : "服务可访问 · 业务未就绪"].filter(Boolean).join("｜");
+  setControls(Boolean(snap.orchestrator_bound), snap.business_ready === true);
+  const readinessReasons = Object.values(snap.readiness_issues || {}).filter(Boolean);
+  $("safetyHint").textContent = ["当前状态：" + (snap.scene || "-") + " / 控制权 " + (snap.control_owner || "-"),
+    ...readinessReasons].join("｜");
   const metrics = snap.metrics || {};
   $("motionSync").textContent = (snap.active_trace_id ? "活动播报追踪 " + snap.active_trace_id : "无活动播报追踪")
     + "｜语音动作同步时差 P95：" + (metrics.sync_skew_samples ? metrics.sync_skew_p95_ms + " ms" : "暂无样本");
@@ -259,11 +263,15 @@ function renderSnapshot(snap) {
   if (snap.timing) renderTiming(snap.timing);
 }
 
-function setControls(enabled) {
-  canOperate = enabled;
-  for (const id of ["qBtn", "nextBtn", "estopBtn", "recoveryBtn"]) $(id).disabled = !enabled;
-  for (const button of $("queueRetryList").querySelectorAll("button")) button.disabled = !enabled;
-  $("timingForm").querySelector("button").disabled = !enabled;
+function setControls(bound, ready = false) {
+  canOperate = bound && ready;
+  canResolve = bound;
+  for (const id of ["qBtn", "nextBtn"]) $(id).disabled = !canOperate;
+  for (const id of ["estopBtn", "recoveryBtn"]) $(id).disabled = !bound;
+  for (const button of $("queueRetryList").querySelectorAll("button")) {
+    button.disabled = button.dataset.requiresReady === "true" ? !canOperate : !canResolve;
+  }
+  $("timingForm").querySelector("button").disabled = !canOperate;
 }
 
 function drawDemoFrame() {
@@ -330,6 +338,7 @@ function renderPhase() {
 
 async function requestTiming(event) {
   event.preventDefault();
+  if (!canOperate) return;
   try {
     const value = await api("/api/monitor/timing", {
       method: "POST",
@@ -403,6 +412,7 @@ function renderQueueRetries(tickets) {
     const button = document.createElement("button");
     button.type = "button";
     button.textContent = "核对后重试 " + item.ticket_no;
+    button.dataset.requiresReady = "true";
     button.disabled = !canOperate;
     button.addEventListener("click", () => retryQueueCall(item.ticket_no, item.round_id));
     row.append(button);
@@ -411,7 +421,7 @@ function renderQueueRetries(tickets) {
       resolve.type = "button";
       resolve.textContent = "确认已播报，结束处理";
       resolve.setAttribute("aria-label", "确认 " + item.ticket_no + " 已播报，结束处理");
-      resolve.disabled = !canOperate;
+      resolve.disabled = !canResolve;
       resolve.addEventListener("click", () => resolveQueueCall(item.ticket_no, item.round_id));
       row.append(" ", resolve);
     }
@@ -458,8 +468,10 @@ async function hallQuery() {
     const list = (res.checklist_items || []).length
       ? '<ul class="checklist">' + res.checklist_items.map((i) => "<li>" + escapeHtml(i) + "</li>").join("") + "</ul>"
       : "";
-    const muted = res.audio_mode === "muted_display_only" ? ' <span class="tag">静音，仅屏显</span>' : '';
-    box.innerHTML = tag + muted + '<span class="tag">置信度 ' + Number(res.confidence || 0).toFixed(2) + '</span>' +
+    const audioText = res.audio_mode === "muted_display_only" ? "静音，仅屏显"
+      : res.audio_accepted === true ? "播报已受理"
+      : res.audio_accepted === false ? "播报未受理" : "播报结果未确认";
+    box.innerHTML = tag + ' <span class="tag">' + audioText + '</span><span class="tag">置信度 ' + Number(res.confidence || 0).toFixed(2) + '</span>' +
       '<div style="margin-top:8px">' + escapeHtml(res.answer_text) + "</div>" + list;
   } catch (e) {
     box.innerHTML = '<span class="tag human">失败</span> ' + escapeHtml(e.message);
@@ -509,6 +521,7 @@ async function resolveQueueCall(ticket, roundId) {
 }
 
 async function dispatchQueueCall(path, payload) {
+  if (!canOperate) return;
   try {
     const res = await api(path, { method: "POST", body: payload ? JSON.stringify(payload) : undefined });
     const where = res.taken ? res.ticket_no + " → " + res.window_id + " 号窗口" : "";

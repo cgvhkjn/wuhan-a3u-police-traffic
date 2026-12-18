@@ -14,7 +14,7 @@ import os
 import sqlite3
 import time
 from collections.abc import Callable, Mapping
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from functools import partial
 from pathlib import Path
 from threading import Lock
@@ -28,8 +28,10 @@ from pydantic import BaseModel, Field
 
 from contracts.models import (
     AuditLogEntry,
+    ControlOwner,
     HallQueryRequest,
     QueueCallRecord,
+    SceneMode,
     SiteConfig,
     TimingPlanOption,
 )
@@ -96,6 +98,7 @@ def create_app(
     orchestrator: Any = None,
     orchestrator_options: Mapping[str, Any] | None = None,
     audit_store: Any = None,
+    audit_site_id: str | None = None,
     knowledge_base: Any = None,
     queue_service: Any = None,
     live_interval_s: float = 2.0,
@@ -109,6 +112,11 @@ def create_app(
     owns_audit_store: bool = False,
 ) -> FastAPI:
     """构建看板，可从构造参数装配共用队列和审计实例的编排器。"""
+    if audit_site_id is not None and (
+        not isinstance(audit_site_id, str) or audit_site_id != audit_site_id.strip()
+    ):
+        raise ValueError("看板审计站点 ID 无效")
+
     if orchestrator_options is not None:
         from orchestrator import MissionOrchestrator
 
@@ -119,18 +127,37 @@ def create_app(
         ):
             raise ValueError("集成看板需要 SQLiteAuditLogStore 和 DualSourceQueueService 实例")
         options = dict(orchestrator_options)
+        configured_site = options["config"].site_id
+        if not configured_site or configured_site != configured_site.strip():
+            raise ValueError("编排器站点 ID 无效")
+        if audit_site_id is not None and audit_site_id != configured_site:
+            raise ValueError("看板审计站点与编排器站点不一致")
         for port_name, shared in (("audit_port", audit_store), ("queue_port", queue_service)):
             if port_name in options and options[port_name] is not shared:
                 raise ValueError(f"{port_name} 必须与看板使用同一实例")
             options[port_name] = shared
         orchestrator = MissionOrchestrator(**options)
 
+    if orchestrator is not None:
+        bound_site = orchestrator.config.site_id
+        if not bound_site or bound_site != bound_site.strip():
+            raise ValueError("编排器站点 ID 无效")
+        if audit_site_id is not None and audit_site_id != bound_site:
+            raise ValueError("看板审计站点与编排器站点不一致")
+        audit_site_id = bound_site
+
+    # 看板无可信站点时只能读取空范围。None 在审计存储层表示授权的全站查询。
+    audit_site_id = audit_site_id or ""
     if (
-        orchestrator is not None
+        audit_site_id
         and isinstance(queue_service, DualSourceQueueService)
         and isinstance(audit_store, SQLiteAuditLogStore)
     ):
-        queue_service.bind_recovery_store(orchestrator.config.site_id, audit_store)
+        # 同样约束无编排器的预览模式，拒绝绑定到另一个站点或另一审计实例的队列。
+        queue_service.bind_recovery_store(audit_site_id, audit_store)
+    else:
+        # 不暴露未绑定本站持久化存储的队列，防止错站读写或无审计的内存票。
+        queue_service = None
 
     # 急停使用独立容量，叫号、检索或普通请求占满工作线程后仍可受理。
     emergency_capacity = CapacityLimiter(1)
@@ -259,34 +286,105 @@ def create_app(
 
     # ---- 健康与状态 -------------------------------------------------------
 
+    def _knowledge_count() -> int:
+        if not audit_site_id:
+            return 0
+        kb = app.state.knowledge_base
+        try:
+            with site_knowledge_scope(audit_site_id):
+                count = getattr(kb, "doc_count", 0)
+        except Exception:  # noqa: BLE001 - 知识库异常时按本站无可用条目处理。
+            return 0
+        return count if isinstance(count, int) and not isinstance(count, bool) else 0
+
+    def _business_ready(
+        audit_writable: bool, kb_docs: int, *, runtime_snapshot: Mapping[str, Any] | None = None,
+        runtime_available: bool = True,
+    ) -> tuple[bool, dict[str, str]]:
+        """合并编排就绪结论和看板本地依赖，硬件模式缺少可信结论时保持未就绪。"""
+        orch = app.state.orchestrator
+        queue = app.state.queue_service
+        issues: dict[str, str] = {}
+        if orch is None:
+            issues["dashboard_orchestrator"] = "编排器未装配"
+        if not audit_site_id or (orch is not None and orch.config.site_id != audit_site_id):
+            issues["dashboard_site"] = "看板缺少本站配置或站点与编排器不一致"
+        if not audit_writable:
+            issues["dashboard_audit"] = "本地审计不可写或未装配"
+        if kb_docs <= 0:
+            issues["dashboard_knowledge"] = "本站看板无可用审核知识条目"
+        try:
+            queue_ready = queue is not None and queue.health_check() is True
+        except Exception:  # noqa: BLE001 - 队列依赖异常不得标为业务就绪。
+            queue_ready = False
+        if not queue_ready:
+            issues["dashboard_queue"] = "叫号服务不可用或未装配"
+
+        if orch is None:
+            return False, issues
+        if not runtime_available:
+            issues["orchestrator_readiness"] = "编排器运行快照不可用"
+            return False, issues
+
+        try:
+            readiness = getattr(orch, "get_business_readiness", None)
+            if runtime_snapshot is not None and {"business_ready", "readiness_issues"} <= runtime_snapshot.keys():
+                ready = runtime_snapshot["business_ready"]
+                reported = runtime_snapshot["readiness_issues"]
+            elif callable(readiness):
+                ready, reported = readiness()
+            elif orch.config.mode == "simulation":
+                # 旧版编排器仍可用于离线演示；不能据此确认硬件准入。
+                ready = (
+                    orch.scene not in (SceneMode.ESTOP, SceneMode.FAULT, SceneMode.MANUAL_OVERRIDE, SceneMode.SELF_CHECK)
+                    and orch.control_owner == ControlOwner.AUTO
+                )
+                reported = {}
+            else:
+                ready = False
+                reported = {"orchestrator_readiness": "硬件模式缺少编排器可信业务就绪接口"}
+            if type(ready) is not bool or not isinstance(reported, dict) or any(
+                not isinstance(key, str) or not isinstance(value, str) for key, value in reported.items()
+            ):
+                raise ValueError("编排器就绪接口返回格式无效")
+            issues.update(reported)
+            if not ready and not reported:
+                issues["orchestrator_readiness"] = "编排器当前未达到业务就绪条件"
+        except Exception:  # noqa: BLE001 - 就绪接口异常或格式错误均不可视作硬件准入。
+            issues["orchestrator_readiness"] = "编排器业务就绪状态不可用"
+        return not issues, issues
+
     @app.get("/api/health")
     def health() -> dict[str, Any]:
         store = app.state.audit_store
-        kb = app.state.knowledge_base
         audit_writable = store is not None and store.health_check()
+        kb_docs = _knowledge_count()
+        queue_pending = 0
         try:
-            audit_stats = store.stats() if store is not None else {}
+            audit_stats = store.stats(site_id=audit_site_id) if store is not None else {}
+            if app.state.queue_service is not None:
+                queue_pending = app.state.queue_service.pending_manual_count()
         except sqlite3.Error:
             audit_writable = False
             audit_stats = {}
+        business_ready, readiness_issues = _business_ready(audit_writable, kb_docs)
         return {
             "status": "degraded" if store is not None and not audit_writable else "ok",
+            "service_alive": True,
+            "business_ready": business_ready,
+            "readiness_issues": readiness_issues,
             "orchestrator_bound": app.state.orchestrator is not None,
             "audit_store": audit_writable,
             "audit_stats": audit_stats,
-            "kb_docs": getattr(kb, "doc_count", 0),
-            "queue_pending": (
-                app.state.queue_service.pending_manual_count()
-                if app.state.queue_service
-                else 0
-            ),
+            "kb_docs": kb_docs,
+            "queue_pending": queue_pending,
         }
 
     @app.get("/api/site")
     def site_info() -> dict[str, Any]:
         orch = app.state.orchestrator
         if orch is None:
-            return {"site_id": "", "windows": []}
+            return {"site_id": audit_site_id, "windows": []}
         cfg = orch.config
         return {
             "site_id": cfg.site_id,
@@ -303,25 +401,44 @@ def create_app(
     @app.get("/api/snapshot")
     def snapshot() -> dict[str, Any]:
         store = app.state.audit_store
+        orch = app.state.orchestrator
+        runtime_snapshot: Mapping[str, Any] | None = None
+        runtime_available = True
         base: dict[str, Any] = {
             "scene": "UNBOUND",
             "control_owner": "UNKNOWN",
-            "pending_audit_logs": store.pending_count() if store else 0,
+            "site_id": audit_site_id,
+            "pending_audit_logs": 0,
             "metrics": {},
         }
-        if app.state.orchestrator is not None:
-            base.update(app.state.orchestrator.get_runtime_snapshot())
+        if orch is not None:
+            try:
+                runtime_snapshot = orch.get_runtime_snapshot()
+                base.update(runtime_snapshot)
+                base["pending_audit_logs"] = 0
+            except Exception:  # noqa: BLE001 - 无法读取运行快照时保持业务未就绪。
+                runtime_available = False
+                base["scene"] = "UNKNOWN"
         if store:
-            audit_stats = store.stats()
+            audit_stats = store.stats(site_id=audit_site_id)
+            base["pending_audit_logs"] = audit_stats["pending"]
             base["audit_stats"] = audit_stats
             base["metrics"] = {
                 **base["metrics"],
                 "human_review_pending_count": audit_stats["human_review"],
             }
-            base["review_items"] = store.query_recent(limit=8, only_review=True)
+            base["review_items"] = store.query_recent(limit=8, only_review=True, site_id=audit_site_id)
         base["timing"] = app.state.timing
         base["mode_label"] = mode_label
-        base["orchestrator_bound"] = app.state.orchestrator is not None
+        base["mode"] = orch.config.mode if orch is not None else ""
+        base["orchestrator_bound"] = orch is not None
+        base["service_alive"] = True
+        business_ready, readiness_issues = _business_ready(
+            store is not None and store.health_check(), _knowledge_count(),
+            runtime_snapshot=runtime_snapshot, runtime_available=runtime_available,
+        )
+        base["business_ready"] = business_ready
+        base["readiness_issues"] = readiness_issues
         base["synthetic_frame"] = reset_simulated_estop is not None
         base["frame_configured"] = bool(
             source_frame and source_frame.suffix.lower() in image_types
@@ -337,16 +454,38 @@ def create_app(
         req = HallQueryRequest(
             query_text=body.query_text, session_id=body.session_id, timestamp_ms=_now_ms()
         )
-        with site_knowledge_scope(orch.config.site_id):
+        store = app.state.audit_store
+        capture = store.capture_hall_receipts() if isinstance(store, SQLiteAuditLogStore) else nullcontext([])
+        with site_knowledge_scope(orch.config.site_id), capture as receipts:
             result = _invoke(orch.handle_hall_query, req)
+        receipt = receipts[0] if len(receipts) == 1 else None
+        if receipt is not None and (receipt.site_id != orch.config.site_id or receipt.timestamp_ms != req.timestamp_ms):
+            receipt = None
+        audio_mode = "muted_display_only" if orch.config.hall_audio_muted else (
+            receipt.metadata.get("audio_mode") if receipt is not None else None
+        )
+        audio_accepted = None
+        if receipt is not None and not orch.config.hall_audio_muted:
+            reported = receipt.metadata.get("audio_accepted")
+            if isinstance(reported, bool):
+                audio_accepted = reported
+            elif receipt.result == "ANSWERED":
+                audio_accepted = True
+            elif receipt.result in ("AUDIO_FAIL", "AUDIO_TOO_LONG"):
+                audio_accepted = False
         return {
             "answer_text": result.answer_text,
             "confidence": result.confidence,
             "matched_doc_ids": result.matched_doc_ids,
+            "selected_doc_id": result.selected_doc_id,
             "checklist_items": result.checklist_items,
             "needs_human_review": result.needs_human_review,
             "fallback_reason": result.fallback_reason,
-            "audio_mode": "muted_display_only" if orch.config.hall_audio_muted else None,
+            "audio_mode": audio_mode,
+            "audio_accepted": audio_accepted,
+            "human_review_required": result.needs_human_review or bool(receipt and receipt.human_review_required),
+            "audit_result": receipt.result if receipt is not None else None,
+            "audit_event_id": receipt.event_id if receipt is not None else None,
         }
 
     # ---- WH-B2 双源叫号 ---------------------------------------------------
@@ -355,7 +494,7 @@ def create_app(
     def queue_manual(body: ManualCallBody, request: Request) -> dict[str, Any]:
         queue = app.state.queue_service
         if queue is None:
-            raise HTTPException(status_code=503, detail="叫号服务未装配")
+            raise HTTPException(status_code=503, detail="叫号服务缺少可信站点或本地持久化存储")
         try:
             record = queue.submit_manual_call(
                 ticket_no=body.ticket_no,
@@ -365,6 +504,8 @@ def create_app(
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except sqlite3.Error as exc:
+            raise HTTPException(status_code=503, detail="人工票写入失败，请稍后重试") from exc
         return _record_payload(record, pending=queue.pending_manual_count())
 
     @app.post("/api/queue/next")
@@ -485,7 +626,7 @@ def create_app(
     def queue_status() -> dict[str, Any]:
         queue = app.state.queue_service
         if queue is None:
-            raise HTTPException(status_code=503, detail="叫号服务未装配")
+            raise HTTPException(status_code=503, detail="叫号服务缺少可信站点或本地持久化存储")
         return {
             "api_enabled": queue.api_enabled,
             "pending_manual": queue.pending_manual_count(),
@@ -510,8 +651,10 @@ def create_app(
         if store is None:
             raise HTTPException(status_code=503, detail="日志库未装配")
         return {
-            "stats": store.stats(),
-            "items": store.query_recent(limit=limit, only_pending=only_pending, include_review_status=True),
+            "stats": store.stats(site_id=audit_site_id),
+            "items": store.query_recent(
+                limit=limit, only_pending=only_pending, include_review_status=True, site_id=audit_site_id,
+            ),
         }
 
     @app.post("/api/audit/sync")
@@ -519,9 +662,10 @@ def create_app(
         store = app.state.audit_store
         if store is None:
             raise HTTPException(status_code=503, detail="日志库未装配")
-        synced = store.sync_pending()
+        synced = store.sync_pending(site_id=audit_site_id)
         return {
-            "synced": synced, "pending": store.pending_count(), "configured": store.sync_enabled,
+            "synced": synced, "pending": store.pending_count(site_id=audit_site_id),
+            "configured": store.sync_enabled,
         }
 
     @app.post("/api/audit/review/{event_id}/ack")
@@ -530,7 +674,9 @@ def create_app(
         if store is None:
             raise HTTPException(status_code=503, detail="日志库未装配")
         try:
-            status = store.acknowledge_review(event_id, _operator(request, body.operator_id), _now_ms())
+            status = store.acknowledge_review(
+                event_id, _operator(request, body.operator_id), _now_ms(), site_id=audit_site_id,
+            )
         except AuditConflictError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except sqlite3.Error as exc:
@@ -563,7 +709,9 @@ def create_app(
         try:
             _invoke(orch.trigger_estop, reason=reason, now_ms=when, operator_id=operator_id)
             store = app.state.audit_store
-            events = store.query_recent(limit=1, category="estop") if store is not None else []
+            events = store.query_recent(
+                limit=1, category="estop", site_id=orch.config.site_id,
+            ) if store is not None else []
             if events and events[0]["timestamp_ms"] == when:
                 accepted = events[0]["metadata"].get("software_estop_ok")
         except sqlite3.Error:
@@ -604,7 +752,9 @@ def create_app(
             if status is not None:
                 payload["queue_status"] = status
             if store:
-                payload["recent"] = store.query_recent(limit=8, include_review_status=True)
+                payload["recent"] = store.query_recent(
+                    limit=8, include_review_status=True, site_id=audit_site_id,
+                )
             return payload
 
         await ws.accept()
@@ -630,7 +780,7 @@ def _complete_queue_call(
     receipts: list[AuditLogEntry],
 ) -> JSONResponse:
     retained = attempt.record == record
-    receipt = receipts[0] if len(receipts) == 1 and retained else None
+    receipt = attempt.receipt if len(receipts) == 1 and retained else None
     event_id = receipt.event_id if receipt is not None else None
     if receipt is not None and receipt.result == "CALLED":
         queue.finish_attempt(attempt, retry_reason=None, receipt_confirmed=True)
@@ -748,14 +898,16 @@ def build_default_app() -> FastAPI:
             model_dir=model_dir,
             site_id=site.site_id if site is not None else None,
         )
-        queue = DualSourceQueueService(
-            api_url=os.environ.get("QUEUE_API_URL"),
-            allowed_windows=[window.window_id for window in site.windows] if site and site.windows else None,
+        queue = (
+            DualSourceQueueService(
+                api_url=os.environ.get("QUEUE_API_URL"),
+                allowed_windows=[window.window_id for window in site.windows] if site.windows else None,
+            )
+            if site is not None else None
         )
-        if site is not None:
-            queue.bind_recovery_store(site.site_id, store)
         return create_app(
             audit_store=store, knowledge_base=kb, queue_service=queue,
+            audit_site_id=site.site_id if site is not None else "",
             frame_path=os.environ.get("DASHBOARD_FRAME_PATH"),
             operator_credentials=credentials, mode_label="只读预览 · 编排器未装配",
             owns_audit_store=True,
@@ -770,6 +922,7 @@ def _load_dashboard_site(config_path: str) -> SiteConfig | None:
     try:
         from orchestrator import load_site_config
 
-        return load_site_config(config_path)
-    except Exception:  # noqa: BLE001 - 缺配置时降级为不限制窗口，不影响看板启动
+        site = load_site_config(config_path)
+        return site if site.site_id and site.site_id == site.site_id.strip() else None
+    except Exception:  # noqa: BLE001 - 缺配置时保持空站点访问范围，不影响看板启动
         return None
