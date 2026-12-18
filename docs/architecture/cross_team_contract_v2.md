@@ -98,24 +98,21 @@
 > 以下摘要可直接转发至对应成员，作为跨组对接与回归验收依据：
 
 ### 发给吴鑫（`src/adapters/`）
-1. **安全快照与未消费告警（P0-01 / P1-02）**：建议在 `A3USafetyAdapter` 实现 `contracts.ports.SafetySnapshotPort`：
-   - `get_safety_snapshot() -> SafetySnapshot`（返回 `healthy`、`emergency_state`、`active_alerts`、`pending_critical_alerts`、`snapshot_seq`、`hds_rate_limited=True`）；
-   - `acknowledge_critical_alerts(snapshot_seq: int) -> None`（仅在编排确认锁定后释放已读瞬时关键告警，避免 `health_check()` 先读后被下一轮正常回包覆盖）；
-   - 同步提供公开属性 `has_internal_rate_limit = True`。
-2. **音频与三态回执（P0-05 / P1-05 / P2-05）**：保持 `A3UAudioAdapter.media_ready(file_name)` 无副作用实时核验；明确区分拒绝 `(False, trace)` 与未知 `(False, "UNCONFIRMED")` / `(True, "")`；适配侧单测中 `mode="hardware"` 的用例需使用真实非占位审批表、非演示知识库与有效监控器，或显式走 `mode="simulation"` 测纯适配逻辑。
+1. **安全告警跨周期锁存与事件级急停确认（PR #41 已合入 `main`｜P0-01 / P1-02）**：
+   - 编排层已直接对接 PR #41 新增的 `pending_software_estop_id`、`pending_hardware_estop_id` 与 `acknowledge_hardware_estop(event_id)`（同时兼容 `SafetySnapshotPort`）：同码风险在正常快照后换号重现必触发新一轮处置；仅在编排确认锁定且本地停机通道无未确认残留后调用 `acknowledge_hardware_estop(event_id)`。
+2. **剩余待补项（P0-05 / P1-05 / P1-17 / P2-06 / P2-07）**：保持 `A3UAudioAdapter.media_ready(file_name)` 无副作用实时核验，确保急停/接管返回后在最终提交前拦截旧音频请求，补齐跨实例共享频控、音频完整性校验与站点/用途/请求编号隔离；适配侧单测中 `mode="hardware"` 用例请对齐新硬门禁或显式走 `mode="simulation"`。
 
 ### 发给尹文卓（`src/perception/`）
-1. **帧级来源绑定（P1-09 / P2-04）**：
-   - `PerceptionService` 增加公开只读属性 `bound_site_id`（返回标定绑定的 `scene.scene_id`）；
-   - `get_flow_snapshot()` 产出的 `TrafficFlowSnapshot` 必须填充 `source_site_id = self.bound_site_id`（来源缺失或无效时置空或令快照无效）。编排层现已**拒绝 `source_site_id` 为空的快照**，不再靠宽松默认值放行。
-2. **#36 文案收口**：将 `wrong_way_min_distance_px <= 0` 的报错文案补充 `> 0` / `大于 0` 字样与验收正则对齐。
+1. **帧级来源绑定（PR #40 Draft 已核对｜P1-09 / P2-04）**：
+   - 编排层已兼容读取 `scene.source_site_id`（优先于 `scene.scene_id`）及 `bound_site_id`，与 PR #40 的 `SceneConfig.source_site_id` 和 `TrafficFlowSnapshot.source_site_id` 无缝对接。
+2. **剩余待补项**：请补齐 P1-09 旧感知实例复用/隐藏来源拦截、P1-16 相机并发互斥与重复关闭、P2-01 全入口布尔/非有限数校验、P2-02 窄车道越线、P2-03 长时间停线后取消 Draft。
 
 ### 发给汪佩琦（`src/hall_service/`、`src/dashboard/`）
-1. **知识库来源与正式库标记（P0-07 / P1-06）**：
-   - `ApprovedKnowledgeBase.query_approved_kb()` 正常命中时填充 `HallQueryResult.selected_doc_id = best_id` 与 `site_id = current_site`（转人工/低分/歧义置空）；
-   - 暴露公开只读属性 `is_demo_only: bool` 与 `site_id: str | None`（供编排层在 `hardware` 启动门禁与直接调用路径校验，不依赖 Web 路由）。
-2. **叫号统一结算（P1-10 / P1-13）**：
-   - `DualSourceQueueService` 已基本对齐 `QueueAttemptSettlementPort`，编排层现已在 `handle_queue_call` 统一向 `finish_attempt` 透传 `receipt_confirmed` 与 `audit_event_id`；看板路由保持复用同一 `track_attempt` 上下文，不再绕过编排层重复结算。
+1. **PR #42 全部 4 项跨组请求已在编排侧对接完成（P1-06 / P1-10 / P1-13 / P2-08）**：
+   - **P1-10**：编排硬件准入检查与 `handle_hall_query()` 直调路径均已接入 `kb.supports_site(config.site_id)` 及 `kb.query_approved_kb_for_site(req, threshold, site_id=config.site_id)`；
+   - **P1-06**：大厅问答审计 `metadata` 已同步写入 `selected_doc_id` 与 `audio_accepted`（静音或 `unconfirmed` 为 `None`，来源未核验拒播为 `False`，其余为实际布尔回执）；
+   - **P1-13**：编排构造器在传入真实队列与 SQLite 审计存储且尚未绑定时，自动调用 `queue.bind_recovery_store(config.site_id, audit_port)`；
+   - **P2-08**：编排已公开 `get_business_readiness() -> tuple[bool, dict[str, str]]` 并在 `get_runtime_snapshot()` 输出 `business_ready` 与 `readiness_issues`，看板 `app.py:_business_ready()` 可直接消费。
 
 ### 发给简浩（`tests/scenarios/`、`tests/soak/`、`configs/sites/`）
 1. **五条宣传清理分支与并发验收口径**：`command_rejected`、`signal_stale`、`command_conflict`、`action_missing`、`phase_switch_cleanup` 均在清理开始原子递增 `_state_epoch` 并登记 `stop_in_flight`，具体阻塞点、计数与审计期望详见任务 01 回报清单。

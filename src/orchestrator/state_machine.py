@@ -166,12 +166,23 @@ class MissionOrchestrator:
         self._last_safety_poll_ms: int | None = None
         self._latched_safety_signature: tuple[str, tuple[str, ...]] | None = None
         self._latched_sw_estop_sent: bool = False
+        self._latched_sw_event_id: str | None = None
+        self._latched_hw_event_id: str | None = None
         self._safety_lock_in_progress: int = 0
         self._recent_vision_keys: dict[tuple[str, str, str], int] = {}
         self._max_vision_dedup_keys: int = 2048
         self._dispatched_queue_attempts: dict[int, weakref.ref] = {}
         self._windows = {w.window_id: w for w in config.windows}
         self.metrics = WorkenMetricsTracker()
+
+        # 协作 P1-13（对接汪佩琦 PR #42）：直接装配真实队列与 SQLite 审计时自动绑定本站恢复存储，确保直调与 HTTP 共享同实例
+        if (
+            self._queue is not None
+            and callable(getattr(self._queue, "bind_recovery_store", None))
+            and callable(getattr(self._audit, "load_queue_recovery", None))
+            and getattr(self._queue, "_recovery_store", None) is None
+        ):
+            self._queue.bind_recovery_store(self.config.site_id, self._audit)
 
     def attach_supervisor(self, supervisor: Any) -> None:
         """绑定后台安全监控器引用（P0-07 硬件模式用于核验监控就绪）。"""
@@ -220,6 +231,13 @@ class MissionOrchestrator:
                 or ""
             )
             kb_site = str(kb_site).strip()
+            kb_supports_fn = getattr(self._hall_kb, "supports_site", None)
+            kb_supports_site: bool | None = None
+            if callable(kb_supports_fn):
+                try:
+                    kb_supports_site = bool(kb_supports_fn(self.config.site_id))
+                except Exception:
+                    kb_supports_site = False
             kb_health_fn = getattr(self._hall_kb, "health_check", None)
             kb_healthy = True
             if callable(kb_health_fn):
@@ -229,6 +247,10 @@ class MissionOrchestrator:
                     kb_healthy = False
             if is_demo:
                 issues["formal_hall_kb"] = "hardware 模式禁止使用 demo_only 演示知识库"
+            elif kb_supports_site is False:
+                issues["formal_hall_kb"] = (
+                    f"hardware 模式知识库不支持当前站点（{self.config.site_id}）或缺少本站已审核条目"
+                )
             elif kb_site and kb_site != "*" and kb_site != self.config.site_id:
                 issues["formal_hall_kb"] = (
                     f"hardware 模式知识库绑定站点（{kb_site}）与当前站点（{self.config.site_id}）不一致"
@@ -271,8 +293,33 @@ class MissionOrchestrator:
             or self._unconfirmed_motion_reset
         )
 
+    def get_business_readiness(self) -> tuple[bool, dict[str, str]]:
+        """协作 P2-08（对接汪佩琦 PR #42）：向看板与健康接口提供可信业务就绪状态与未就绪明细。"""
+        with self._lock:
+            issues: dict[str, str] = {}
+            if self._scene in (SceneMode.ESTOP, SceneMode.FAULT, SceneMode.MANUAL_OVERRIDE, SceneMode.SELF_CHECK):
+                issues["scene_state"] = f"当前处于非自动就绪态（{self._scene.value}）"
+            if self._owner == ControlOwner.HUMAN:
+                issues["control_owner"] = "当前控制权已由人工接管"
+            if self._stop_in_flight > 0:
+                issues["stop_in_flight"] = "停机操作仍在执行中"
+            if self._self_check_in_flight > 0:
+                issues["self_check_in_flight"] = "启动自检仍在执行中"
+            if self._recovery_in_flight > 0:
+                issues["recovery_in_flight"] = "恢复核查仍在执行中"
+            if self._has_stale_nav_dispatch_locked():
+                issues["stale_nav_dispatch"] = "存在归属未定的旧在途导航"
+            if self._stop_unconfirmed_reason:
+                issues["stop_unconfirmed"] = self._stop_unconfirmed_reason
+            if self.config.mode == "hardware":
+                issues.update(self._evaluate_hardware_readiness(allow_attached_prestart=False))
+                if not self._self_check_passed:
+                    issues["self_check"] = "hardware 模式尚未完成有效启动自检"
+            return (len(issues) == 0), issues
+
     def get_runtime_snapshot(self) -> dict:
         """向看板（src/dashboard/）与 8 小时压测脚本提供统一运行态与 worken 指标快照。"""
+        business_ready, readiness_issues = self.get_business_readiness()
         with self._lock:
             scene_val = self._scene.value
             owner_val = self._owner.value
@@ -287,6 +334,8 @@ class MissionOrchestrator:
             "robot_model": self.config.robot_model,
             "scene": scene_val,
             "control_owner": owner_val,
+            "business_ready": business_ready,
+            "readiness_issues": readiness_issues,
             "active_trace_id": self.executor.active_trace_id,
             "active_nav_task_id": nav_task_id,
             "active_nav_task_ids": nav_tasks,
@@ -684,13 +733,21 @@ class MissionOrchestrator:
         if not ok:
             raise RuntimeError("本地审计存储不可写，禁止执行须留痕业务操作")
 
+    def _read_pending_safety_event_ids(self) -> tuple[str | None, str | None]:
+        """读取吴鑫 PR #41 A3USafetyAdapter 暴露的事件级未处置急停编号（无副作用、兼容旧端口）。"""
+        raw_sw = getattr(self._safety, "pending_software_estop_id", None)
+        raw_hw = getattr(self._safety, "pending_hardware_estop_id", None)
+        sw_id = raw_sw.strip() if isinstance(raw_sw, str) and raw_sw.strip() else None
+        hw_id = raw_hw.strip() if isinstance(raw_hw, str) and raw_hw.strip() else None
+        return sw_id, hw_id
+
     def _inspect_safety_state(
         self,
-    ) -> tuple[bool, bool, str, str, tuple[str, ...], bool, int | None]:
-        """统一核验安全通道健康、底层急停与 HDS 致命告警（P0-01 / P0-02 / P1-02 / #31）。
+    ) -> tuple[bool, bool, str, str, tuple[str, ...], bool, int | None, str | None, str | None]:
+        """统一核验安全通道健康、底层急停与 HDS 致命告警（P0-01 / P0-02 / P1-02 / #31 / PR #41）。
 
-        优先消费吴鑫 SafetySnapshotPort.get_safety_snapshot()，兼容旧 RobotSafetyPort。
-        返回 (estop_clear, alerts_clear, reason, risk_kind, alert_signature, need_software_estop, snapshot_seq)。
+        优先消费 SafetySnapshotPort，同时原生对接吴鑫 PR #41 的 pending_software_estop_id / pending_hardware_estop_id。
+        返回 (estop_clear, alerts_clear, reason, risk_kind, alert_signature, need_software_estop, snapshot_seq, sw_event_id, hw_event_id)。
         """
         snapshot_seq: int | None = None
         snap_fn = getattr(self._safety, "get_safety_snapshot", None)
@@ -700,6 +757,7 @@ class MissionOrchestrator:
                 if not isinstance(snap, SafetySnapshot):
                     raise TypeError(f"无效的 SafetySnapshot 类型：{type(snap).__name__}")
             except Exception as exc:
+                sw_id, hw_id = self._read_pending_safety_event_ids()
                 return (
                     False,
                     False,
@@ -708,9 +766,12 @@ class MissionOrchestrator:
                     ("safety_snapshot_error",),
                     True,
                     None,
+                    sw_id,
+                    hw_id,
                 )
             snapshot_seq = int(snap.snapshot_seq)
             if not snap.healthy:
+                sw_id, hw_id = self._read_pending_safety_event_ids()
                 return (
                     False,
                     False,
@@ -719,6 +780,8 @@ class MissionOrchestrator:
                     ("safety_unavailable",),
                     True,
                     snapshot_seq,
+                    sw_id,
+                    hw_id,
                 )
             estop_state = snap.emergency_state
             alerts: list[HDSAlert] = list(snap.active_alerts) + list(snap.pending_critical_alerts)
@@ -728,6 +791,7 @@ class MissionOrchestrator:
                 try:
                     safety_healthy = bool(health_fn())
                 except Exception as exc:
+                    sw_id, hw_id = self._read_pending_safety_event_ids()
                     return (
                         False,
                         False,
@@ -736,8 +800,11 @@ class MissionOrchestrator:
                         ("safety_health_error",),
                         True,
                         None,
+                        sw_id,
+                        hw_id,
                     )
                 if not safety_healthy:
+                    sw_id, hw_id = self._read_pending_safety_event_ids()
                     return (
                         False,
                         False,
@@ -746,11 +813,14 @@ class MissionOrchestrator:
                         ("safety_unavailable",),
                         True,
                         None,
+                        sw_id,
+                        hw_id,
                     )
 
             try:
                 estop_state = self._safety.get_emergency_state()
             except Exception as exc:
+                sw_id, hw_id = self._read_pending_safety_event_ids()
                 return (
                     False,
                     False,
@@ -759,11 +829,14 @@ class MissionOrchestrator:
                     ("emergency_state_error",),
                     True,
                     None,
+                    sw_id,
+                    hw_id,
                 )
 
             try:
                 alerts = list(self._safety.get_active_alerts())
             except Exception as exc:
+                sw_id, hw_id = self._read_pending_safety_event_ids()
                 return (
                     not estop_state.is_triggered,
                     False,
@@ -772,8 +845,11 @@ class MissionOrchestrator:
                     ("alerts_error",),
                     True,
                     None,
+                    sw_id,
+                    hw_id,
                 )
 
+        sw_id, hw_id = self._read_pending_safety_event_ids()
         h1_alerts = [a for a in alerts if a.level == AlertLevel.H1_FATAL]
         estop_alerts = [a for a in alerts if a.alert_code == "A2000003"]
         monitor_unavailable = estop_state.reason == "Reason_SAFETY_MONITOR_UNAVAILABLE"
@@ -787,6 +863,8 @@ class MissionOrchestrator:
                 ("Reason_SAFETY_MONITOR_UNAVAILABLE",),
                 True,
                 snapshot_seq,
+                sw_id,
+                hw_id,
             )
 
         if h1_alerts:
@@ -800,13 +878,19 @@ class MissionOrchestrator:
                 codes,
                 True,
                 snapshot_seq,
+                sw_id,
+                hw_id,
             )
 
-        if estop_state.is_triggered or estop_alerts:
+        if estop_state.is_triggered or estop_alerts or hw_id is not None:
             if estop_alerts:
                 codes = tuple(sorted({a.alert_code for a in estop_alerts}))
                 first = estop_alerts[0]
                 reason = f"存在活跃急停告警：{first.alert_code} - {first.description}"
+                risk_kind = "hardware_estop"
+            elif hw_id is not None:
+                codes = ("A2000003",)
+                reason = "存在待确认处置的底层急停告警事件（A2000003）"
                 risk_kind = "hardware_estop"
             elif (
                 estop_state.software_emergency_stop
@@ -822,30 +906,61 @@ class MissionOrchestrator:
                 risk_kind = "hardware_estop"
             return (
                 False,
-                not estop_alerts,
+                not estop_alerts and hw_id is None,
                 reason,
                 risk_kind,
                 codes,
                 False,
                 snapshot_seq,
+                sw_id,
+                hw_id,
             )
 
-        return True, True, "", "clear", (), False, snapshot_seq
+        if sw_id is not None:
+            return (
+                False,
+                False,
+                "存在待确认处置的软件急停安全事件",
+                "h1_fatal",
+                ("pending_software_estop",),
+                True,
+                snapshot_seq,
+                sw_id,
+                hw_id,
+            )
 
-    def _acknowledge_safety_snapshot_if_supported(self, snapshot_seq: int | None) -> None:
-        """P0-01 / P1-02：仅在编排完成风险锁定并登记处置责任后通知适配层确认消费关键告警。"""
-        if snapshot_seq is None:
-            return
-        ack_fn = getattr(self._safety, "acknowledge_critical_alerts", None)
-        if callable(ack_fn):
-            try:
-                ack_fn(snapshot_seq)
-            except Exception:
-                pass
+        return True, True, "", "clear", (), False, snapshot_seq, None, None
+
+    def _acknowledge_safety_snapshot_if_supported(
+        self, snapshot_seq: int | None, hw_event_id: str | None = None
+    ) -> None:
+        """P0-01 / P1-02 / PR #41：仅在编排完成风险锁定并核清停机处置责任后确认消费快照与底层急停事件。"""
+        if snapshot_seq is not None:
+            ack_fn = getattr(self._safety, "acknowledge_critical_alerts", None)
+            if callable(ack_fn):
+                try:
+                    ack_fn(snapshot_seq)
+                except Exception:
+                    pass
+        if hw_event_id:
+            with self._lock:
+                can_ack_hw = (
+                    self._scene == SceneMode.ESTOP
+                    and self._owner == ControlOwner.HUMAN
+                    and not self._stop_unconfirmed_reason
+                    and not self._active_nav_tasks
+                )
+            if can_ack_hw:
+                ack_hw_fn = getattr(self._safety, "acknowledge_hardware_estop", None)
+                if callable(ack_hw_fn):
+                    try:
+                        ack_hw_fn(hw_event_id)
+                    except Exception:
+                        pass
 
     def _evaluate_safety_clear(self) -> tuple[bool, bool, str]:
         """兼容既有 3 元组签名：返回 (estop_clear, alerts_clear, reason)。"""
-        estop_clear, alerts_clear, reason, _, _, _, _ = self._inspect_safety_state()
+        estop_clear, alerts_clear, reason, _, _, _, _, _, _ = self._inspect_safety_state()
         return estop_clear, alerts_clear, reason
 
     def _lock_on_safety_risk(
@@ -858,17 +973,26 @@ class MissionOrchestrator:
         now_ms: int,
         operator_id: str = "",
         snapshot_seq: int | None = None,
+        sw_event_id: str | None = None,
+        hw_event_id: str | None = None,
     ) -> bool:
-        """P1-02 / #31：确认阻断风险后立即锁定 ESTOP/HUMAN；并发同风险只占用一次处置机会，新风险/未确认/升级继续处置。"""
+        """P1-02 / #31 / PR #41：确认阻断风险后立即锁定 ESTOP/HUMAN；持续告警去重，新事件号/升级/未确认必继续处置。"""
         full_sig = (risk_kind, alert_signature)
         with self._lock:
             already_estop = self._scene == SceneMode.ESTOP and self._owner == ControlOwner.HUMAN
-            same_risk = already_estop and (
-                self._latched_safety_signature == full_sig
-                or (risk_kind == "software_estop" and self._latched_sw_estop_sent)
+            new_sw_event = bool(sw_event_id) and (sw_event_id != self._latched_sw_event_id)
+            new_hw_event = bool(hw_event_id) and (hw_event_id != self._latched_hw_event_id)
+            same_risk = (
+                already_estop
+                and (not new_sw_event)
+                and (not new_hw_event)
+                and (
+                    self._latched_safety_signature == full_sig
+                    or (risk_kind == "software_estop" and self._latched_sw_estop_sent)
+                )
             )
             need_retry_sw = need_software_estop and (
-                (not self._latched_sw_estop_sent) or self._unconfirmed_sw_estop
+                (not self._latched_sw_estop_sent) or self._unconfirmed_sw_estop or new_sw_event
             )
             has_residual = (
                 bool(self._active_nav_tasks)
@@ -878,7 +1002,7 @@ class MissionOrchestrator:
                 or (self._active_worken_start_ms is not None)
             )
             if same_risk and not need_retry_sw and not has_residual:
-                self._acknowledge_safety_snapshot_if_supported(snapshot_seq)
+                self._acknowledge_safety_snapshot_if_supported(snapshot_seq, hw_event_id)
                 return True
             if self._safety_lock_in_progress > 0 and same_risk and not need_retry_sw:
                 return True
@@ -887,6 +1011,10 @@ class MissionOrchestrator:
             self._scene = SceneMode.ESTOP
             self._owner = ControlOwner.HUMAN
             self._latched_safety_signature = full_sig
+            if sw_event_id:
+                self._latched_sw_event_id = sw_event_id
+            if hw_event_id:
+                self._latched_hw_event_id = hw_event_id
             if need_software_estop:
                 self._latched_sw_estop_sent = True
             self._state_epoch += 1
@@ -901,8 +1029,8 @@ class MissionOrchestrator:
                 safety_signature=full_sig,
                 count_metric=should_count,
             )
-            # 风险已锁定并完成处置登记（未确认通道已在 _unconfirmed_* 留痕待重试），此时才确认消费告警快照
-            self._acknowledge_safety_snapshot_if_supported(snapshot_seq)
+            # 风险已锁定并完成处置登记（未确认通道已在 _unconfirmed_* 留痕待重试），此时才确认消费告警与事件号
+            self._acknowledge_safety_snapshot_if_supported(snapshot_seq, hw_event_id)
         finally:
             with self._lock:
                 self._safety_lock_in_progress = max(0, self._safety_lock_in_progress - 1)
@@ -997,7 +1125,7 @@ class MissionOrchestrator:
 
         try:
             # 第一时间核验安全状态：一旦发现危险（H1_FATAL / 急停 / 失联），不等 motion/audio 等慢 I/O，立即锁定并取消旧任务
-            estop_clear, alerts_clear, safety_reason, risk_kind, alert_sig, need_sw, snap_seq = (
+            estop_clear, alerts_clear, safety_reason, risk_kind, alert_sig, need_sw, snap_seq, sw_evt, hw_evt = (
                 self._inspect_safety_state()
             )
             if not (estop_clear and alerts_clear):
@@ -1009,6 +1137,8 @@ class MissionOrchestrator:
                     now_ms=now_ms,
                     operator_id=operator_id,
                     snapshot_seq=snap_seq,
+                    sw_event_id=sw_evt,
+                    hw_event_id=hw_evt,
                 )
                 checks = {
                     "compliance": True,
@@ -1851,8 +1981,17 @@ class MissionOrchestrator:
         fallback_audio = self.config.hall_fallback_audio_file.strip()
         source_verified = True
 
-        # 编排侧直接调用即检查知识库站点归属，不只依赖 Web 路由注入上下文
-        if kb_site_id and kb_site_id != "*" and kb_site_id != self.config.site_id:
+        # 编排侧直接调用即检查知识库站点归属（协作 P1-10 对接汪佩琦 PR #42：优先 supports_site + query_approved_kb_for_site）
+        supports_site_fn = getattr(hall_kb, "supports_site", None)
+        site_supported = True
+        if callable(supports_site_fn):
+            try:
+                site_supported = bool(supports_site_fn(self.config.site_id))
+            except Exception:
+                site_supported = False
+        site_conflict = bool(kb_site_id and kb_site_id != "*" and kb_site_id != self.config.site_id)
+
+        if site_conflict or not site_supported:
             source_verified = False
             res = HallQueryResult(
                 answer_text=fallback_text,
@@ -1861,13 +2000,23 @@ class MissionOrchestrator:
                 selected_doc_id="",
                 checklist_items=[],
                 needs_human_review=True,
-                fallback_reason=f"知识库绑定站点（{kb_site_id}）与当前站点（{self.config.site_id}）不一致，拒播转人工",
+                fallback_reason=(
+                    f"知识库绑定站点（{kb_site_id}）与当前站点（{self.config.site_id}）不一致，拒播转人工"
+                    if site_conflict
+                    else f"知识库不支持当前站点（{self.config.site_id}）或本站无已审核条目，拒播转人工"
+                ),
                 offline_audio_file="",
                 site_id=self.config.site_id,
             )
         else:
-            # 慢检索/BGE 推理放在锁外，确保急停零阻塞
-            res = hall_kb.query_approved_kb(req, threshold=self.config.fallback_threshold)
+            # 慢检索/BGE 推理放在锁外，确保急停零阻塞；优先使用带可信站点的受控检索入口
+            query_for_site_fn = getattr(hall_kb, "query_approved_kb_for_site", None)
+            if callable(query_for_site_fn):
+                res = query_for_site_fn(
+                    req, self.config.fallback_threshold, site_id=self.config.site_id
+                )
+            else:
+                res = hall_kb.query_approved_kb(req, threshold=self.config.fallback_threshold)
             need_fallback = res.needs_human_review or res.confidence < self.config.fallback_threshold
             fallback_reason = res.fallback_reason or "置信度低于阈值或涉及人工审核边界"
             if not need_fallback:
@@ -1939,9 +2088,17 @@ class MissionOrchestrator:
             hall_result = "UNCONFIRMED"
         else:
             hall_result = "AUDIO_FAIL"
+        audio_accepted_meta: bool | None
+        if self.config.hall_audio_muted or audio_mode == "unconfirmed":
+            audio_accepted_meta = None
+        elif not source_verified:
+            audio_accepted_meta = False
+        else:
+            audio_accepted_meta = bool(ok)
         hall_meta: dict[str, object] = {
             "confidence": res.confidence,
             "audio_mode": audio_mode,
+            "audio_accepted": audio_accepted_meta,
             "docs": res.matched_doc_ids,
             "selected_doc_id": res.selected_doc_id,
             "source_verified": source_verified,
@@ -2448,6 +2605,7 @@ class MissionOrchestrator:
         snapshot_source_site_id = (getattr(snapshot, "source_site_id", "") or "").strip()
         calibration_site_id = (
             getattr(perception, "bound_site_id", "")
+            or getattr(getattr(perception, "scene", None), "source_site_id", "")
             or getattr(getattr(perception, "scene", None), "scene_id", "")
             or getattr(perception, "site_id", "")
             or ""
@@ -2623,7 +2781,7 @@ class MissionOrchestrator:
                     return self._scene == SceneMode.ESTOP
             self._last_safety_poll_ms = now_ms
 
-        estop_clear, alerts_clear, reason, risk_kind, alert_sig, need_sw, snap_seq = (
+        estop_clear, alerts_clear, reason, risk_kind, alert_sig, need_sw, snap_seq, sw_evt, hw_evt = (
             self._inspect_safety_state()
         )
         if not (estop_clear and alerts_clear):
@@ -2634,6 +2792,8 @@ class MissionOrchestrator:
                 need_software_estop=need_sw,
                 now_ms=now_ms,
                 snapshot_seq=snap_seq,
+                sw_event_id=sw_evt,
+                hw_event_id=hw_evt,
             )
         return self._scene == SceneMode.ESTOP
 
@@ -2851,7 +3011,7 @@ class MissionOrchestrator:
             return False
 
         try:
-            estop_clear, alerts_clear, safety_reason, risk_kind, alert_sig, need_sw, snap_seq = (
+            estop_clear, alerts_clear, safety_reason, risk_kind, alert_sig, need_sw, snap_seq, sw_evt, hw_evt = (
                 self._inspect_safety_state()
             )
             if not (estop_clear and alerts_clear):
@@ -2864,6 +3024,8 @@ class MissionOrchestrator:
                     now_ms=now_ms,
                     operator_id=operator_id,
                     snapshot_seq=snap_seq,
+                    sw_event_id=sw_evt,
+                    hw_event_id=hw_evt,
                 )
                 self._safe_log(
                     now_ms=now_ms,
@@ -2919,6 +3081,8 @@ class MissionOrchestrator:
                     self._self_check_passed = True
                     self._latched_safety_signature = None
                     self._latched_sw_estop_sent = False
+                    self._latched_sw_event_id = None
+                    self._latched_hw_event_id = None
                     self._state_epoch += 1
                     blocked = False
                     scene_after = SceneMode.IDLE
