@@ -557,6 +557,8 @@ def test_critical1_external_takeover_preserves_human_control_until_authorized_re
 
 def test_critical2_per_channel_shutdown_on_hal_error_and_false_receipt(tmp_path: Path):
     """回归 Critical 2：无 trace 停音抛错独立复位动作与导航；停机返回 False 保留失败态。"""
+    from orchestrator.sync_executor import SyncExecutionReceipt
+
     # 1) 动作已接受、音频无 trace、HAL 停音抛错的中断场景
     class _AudioFailAndHalCrash(FakeAudioPort):
         def play_media_file(self, file_name: str, trace_id: str, domain: str = "wuhan_traffic"):
@@ -576,11 +578,16 @@ def test_critical2_per_channel_shutdown_on_hal_error_and_false_receipt(tmp_path:
     orig_safety = FakeSafetyPort()
     orig_get_emg = orig_safety.get_emergency_state
 
+    before_interrupt = []
+
     def _interrupt_after_patrol():
         poll_count["n"] += 1
-        # 第 45 周期派发巡逻并激活动作（有 active_motion_id 无 active_trace_id），第 46 周期中断
+        # 第 45 周期已派发巡逻，快照将运行期补偿与退出复位分开。
         if poll_count["n"] == 47:
-            raise KeyboardInterrupt("模拟带活跃动作与导航的中断")
+            before_interrupt.append(
+                (list(motion_a.resets), list(motion_a.played), set(nav_a.active_tasks))
+            )
+            raise KeyboardInterrupt("模拟带活跃导航的中断")
         return orig_get_emg()
 
     orig_safety.get_emergency_state = _interrupt_after_patrol  # type: ignore[method-assign]
@@ -601,7 +608,19 @@ def test_critical2_per_channel_shutdown_on_hal_error_and_false_receipt(tmp_path:
     assert s_a.interrupted is True
     assert s_a.run_status == "interrupted"
     assert audio_a.hal_stops == 1
-    assert len(motion_a.resets) == 1
+    [(compensations, played, pending_nav)] = before_interrupt
+    assert pending_nav and played and played == motion_a.played
+    assert len(played) == len(audio_a.media_calls)
+    # 按契约版本选择期望值，不根据已发生的复位次数推断所测行为。
+    if hasattr(SyncExecutionReceipt, "compensation_reset_ok"):
+        assert compensations == [motion_id for motion_id, _ in played]
+        # 已补偿的动作无活跃 ID，HAL 超时仍须恰好执行一次通用复位。
+        assert motion_a.resets == [*compensations, ""]
+    else:
+        # 旧执行器保留最后一次已受理的动作，退出时必须按该 ID 恰好复位一次。
+        assert compensations == []
+        assert motion_a.resets == [played[-1][0]]
+    assert set(pending_nav) <= set(nav_a.cancelled_tasks)
     assert len(nav_a.cancelled_tasks) >= 1
     assert nav_a.active_tasks == {}
     assert s_a.shutdown_status["attempted"] is True
