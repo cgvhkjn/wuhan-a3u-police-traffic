@@ -1,0 +1,511 @@
+﻿历史短号或矩阵号,范围,pytest节点,集成版本,复验结果,证据,场景,引入批次,首要动作,关联风险或场景（非通过）,仅借工具的新场景,注意事项
+S01,原六文件,tests/scenarios/test_stop_interleavings.py::test_late_cancel_preserves_motion_failure,,待复验,,延迟导航回执与原复位原因,原82,保留,P0-03 P0-06,,撤销当前立即返回，另加未决窗口
+S02,原六文件,tests/scenarios/test_stop_interleavings.py::test_publicity_cleanup_cannot_lose_failure[control-rejected],,待复验,,五分支初次复位失败,原82,保留,P0-04 P0-06 P1-01,,现有五种交错含恢复，另补急停自身失败
+S02,原六文件,tests/scenarios/test_stop_interleavings.py::test_publicity_cleanup_cannot_lose_failure[control-stale],,待复验,,五分支初次复位失败,原82,保留,P0-04 P0-06 P1-01,,现有五种交错含恢复，另补急停自身失败
+S02,原六文件,tests/scenarios/test_stop_interleavings.py::test_publicity_cleanup_cannot_lose_failure[control-conflict],,待复验,,五分支初次复位失败,原82,保留,P0-04 P0-06 P1-01,,现有五种交错含恢复，另补急停自身失败
+S02,原六文件,tests/scenarios/test_stop_interleavings.py::test_publicity_cleanup_cannot_lose_failure[control-missing],,待复验,,五分支初次复位失败,原82,保留,P0-04 P0-06 P1-01,,现有五种交错含恢复，另补急停自身失败
+S02,原六文件,tests/scenarios/test_stop_interleavings.py::test_publicity_cleanup_cannot_lose_failure[control-switch],,待复验,,五分支初次复位失败,原82,保留,P0-04 P0-06 P1-01,,现有五种交错含恢复，另补急停自身失败
+S02,原六文件,tests/scenarios/test_stop_interleavings.py::test_publicity_cleanup_cannot_lose_failure[stop-rejected],,待复验,,五分支初次复位失败,原82,保留,P0-04 P0-06 P1-01,,现有五种交错含恢复，另补急停自身失败
+S02,原六文件,tests/scenarios/test_stop_interleavings.py::test_publicity_cleanup_cannot_lose_failure[stop-stale],,待复验,,五分支初次复位失败,原82,保留,P0-04 P0-06 P1-01,,现有五种交错含恢复，另补急停自身失败
+S02,原六文件,tests/scenarios/test_stop_interleavings.py::test_publicity_cleanup_cannot_lose_failure[stop-conflict],,待复验,,五分支初次复位失败,原82,保留,P0-04 P0-06 P1-01,,现有五种交错含恢复，另补急停自身失败
+S02,原六文件,tests/scenarios/test_stop_interleavings.py::test_publicity_cleanup_cannot_lose_failure[stop-missing],,待复验,,五分支初次复位失败,原82,保留,P0-04 P0-06 P1-01,,现有五种交错含恢复，另补急停自身失败
+S02,原六文件,tests/scenarios/test_stop_interleavings.py::test_publicity_cleanup_cannot_lose_failure[stop-switch],,待复验,,五分支初次复位失败,原82,保留,P0-04 P0-06 P1-01,,现有五种交错含恢复，另补急停自身失败
+S02,原六文件,tests/scenarios/test_stop_interleavings.py::test_publicity_cleanup_cannot_lose_failure[recover-rejected],,待复验,,五分支初次复位失败,原82,保留,P0-04 P0-06 P1-01,,保留恢复与真实导航尝试，单列在 225 之外
+S02,原六文件,tests/scenarios/test_stop_interleavings.py::test_publicity_cleanup_cannot_lose_failure[recover-stale],,待复验,,五分支初次复位失败,原82,保留,P0-04 P0-06 P1-01,,保留恢复与真实导航尝试，单列在 225 之外
+S02,原六文件,tests/scenarios/test_stop_interleavings.py::test_publicity_cleanup_cannot_lose_failure[recover-conflict],,待复验,,五分支初次复位失败,原82,保留,P0-04 P0-06 P1-01,,保留恢复与真实导航尝试，单列在 225 之外
+S02,原六文件,tests/scenarios/test_stop_interleavings.py::test_publicity_cleanup_cannot_lose_failure[recover-missing],,待复验,,五分支初次复位失败,原82,保留,P0-04 P0-06 P1-01,,保留恢复与真实导航尝试，单列在 225 之外
+S02,原六文件,tests/scenarios/test_stop_interleavings.py::test_publicity_cleanup_cannot_lose_failure[recover-switch],,待复验,,五分支初次复位失败,原82,保留,P0-04 P0-06 P1-01,,保留恢复与真实导航尝试，单列在 225 之外
+S02,原六文件,tests/scenarios/test_stop_interleavings.py::test_publicity_cleanup_cannot_lose_failure[estop-rejected],,待复验,,五分支初次复位失败,原82,保留,P0-04 P0-06 P1-01,,现有五种交错含恢复，另补急停自身失败
+S02,原六文件,tests/scenarios/test_stop_interleavings.py::test_publicity_cleanup_cannot_lose_failure[estop-stale],,待复验,,五分支初次复位失败,原82,保留,P0-04 P0-06 P1-01,,现有五种交错含恢复，另补急停自身失败
+S02,原六文件,tests/scenarios/test_stop_interleavings.py::test_publicity_cleanup_cannot_lose_failure[estop-conflict],,待复验,,五分支初次复位失败,原82,保留,P0-04 P0-06 P1-01,,现有五种交错含恢复，另补急停自身失败
+S02,原六文件,tests/scenarios/test_stop_interleavings.py::test_publicity_cleanup_cannot_lose_failure[estop-missing],,待复验,,五分支初次复位失败,原82,保留,P0-04 P0-06 P1-01,,现有五种交错含恢复，另补急停自身失败
+S02,原六文件,tests/scenarios/test_stop_interleavings.py::test_publicity_cleanup_cannot_lose_failure[estop-switch],,待复验,,五分支初次复位失败,原82,保留,P0-04 P0-06 P1-01,,现有五种交错含恢复，另补急停自身失败
+S02,原六文件,tests/scenarios/test_stop_interleavings.py::test_publicity_cleanup_cannot_lose_failure[takeover-rejected],,待复验,,五分支初次复位失败,原82,保留,P0-04 P0-06 P1-01,,现有五种交错含恢复，另补急停自身失败
+S02,原六文件,tests/scenarios/test_stop_interleavings.py::test_publicity_cleanup_cannot_lose_failure[takeover-stale],,待复验,,五分支初次复位失败,原82,保留,P0-04 P0-06 P1-01,,现有五种交错含恢复，另补急停自身失败
+S02,原六文件,tests/scenarios/test_stop_interleavings.py::test_publicity_cleanup_cannot_lose_failure[takeover-conflict],,待复验,,五分支初次复位失败,原82,保留,P0-04 P0-06 P1-01,,现有五种交错含恢复，另补急停自身失败
+S02,原六文件,tests/scenarios/test_stop_interleavings.py::test_publicity_cleanup_cannot_lose_failure[takeover-missing],,待复验,,五分支初次复位失败,原82,保留,P0-04 P0-06 P1-01,,现有五种交错含恢复，另补急停自身失败
+S02,原六文件,tests/scenarios/test_stop_interleavings.py::test_publicity_cleanup_cannot_lose_failure[takeover-switch],,待复验,,五分支初次复位失败,原82,保留,P0-04 P0-06 P1-01,,现有五种交错含恢复，另补急停自身失败
+S03,原六文件,tests/scenarios/test_stop_interleavings.py::test_stale_success_preserves_preemption[recover-stop_tts],,待复验,,过期灯态首次停机成功,三轮新增157,保留,P0-04 P0-06,,保留恢复与真实导航尝试，单列在 225 之外
+S03,原六文件,tests/scenarios/test_stop_interleavings.py::test_stale_success_preserves_preemption[recover-stop_hal_audio],,待复验,,过期灯态首次停机成功,三轮新增157,保留,P0-04 P0-06,,保留恢复与真实导航尝试，单列在 225 之外
+S03,原六文件,tests/scenarios/test_stop_interleavings.py::test_stale_success_preserves_preemption[recover-reset_motion],,待复验,,过期灯态首次停机成功,三轮新增157,保留,P0-04 P0-06,,保留恢复与真实导航尝试，单列在 225 之外
+S03,原六文件,tests/scenarios/test_stop_interleavings.py::test_stale_success_preserves_preemption[estop-stop_tts],,待复验,,过期灯态首次停机成功,三轮新增157,保留,P0-04 P0-06,,保留成功不误报及抢占优先级
+S03,原六文件,tests/scenarios/test_stop_interleavings.py::test_stale_success_preserves_preemption[estop-stop_hal_audio],,待复验,,过期灯态首次停机成功,三轮新增157,保留,P0-04 P0-06,,保留成功不误报及抢占优先级
+S03,原六文件,tests/scenarios/test_stop_interleavings.py::test_stale_success_preserves_preemption[estop-reset_motion],,待复验,,过期灯态首次停机成功,三轮新增157,保留,P0-04 P0-06,,保留成功不误报及抢占优先级
+S03,原六文件,tests/scenarios/test_stop_interleavings.py::test_stale_success_preserves_preemption[takeover-stop_tts],,待复验,,过期灯态首次停机成功,三轮新增157,保留,P0-04 P0-06,,保留成功不误报及抢占优先级
+S03,原六文件,tests/scenarios/test_stop_interleavings.py::test_stale_success_preserves_preemption[takeover-stop_hal_audio],,待复验,,过期灯态首次停机成功,三轮新增157,保留,P0-04 P0-06,,保留成功不误报及抢占优先级
+S03,原六文件,tests/scenarios/test_stop_interleavings.py::test_stale_success_preserves_preemption[takeover-reset_motion],,待复验,,过期灯态首次停机成功,三轮新增157,保留,P0-04 P0-06,,保留成功不误报及抢占优先级
+M001,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M001],,待复验,,,,,,,
+M002,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M002],,待复验,,,,,,,
+M003,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M003],,待复验,,,,,,,
+M004,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M004],,待复验,,,,,,,
+M005,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M005],,待复验,,,,,,,
+M006,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M006],,待复验,,,,,,,
+M007,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M007],,待复验,,,,,,,
+M008,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M008],,待复验,,,,,,,
+M009,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M009],,待复验,,,,,,,
+M010,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M010],,待复验,,,,,,,
+M011,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M011],,待复验,,,,,,,
+M012,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M012],,待复验,,,,,,,
+M013,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M013],,待复验,,,,,,,
+M014,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M014],,待复验,,,,,,,
+M015,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M015],,待复验,,,,,,,
+M016,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M016],,待复验,,,,,,,
+M017,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M017],,待复验,,,,,,,
+M018,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M018],,待复验,,,,,,,
+M019,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M019],,待复验,,,,,,,
+M020,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M020],,待复验,,,,,,,
+M021,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M021],,待复验,,,,,,,
+M022,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M022],,待复验,,,,,,,
+M023,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M023],,待复验,,,,,,,
+M024,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M024],,待复验,,,,,,,
+M025,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M025],,待复验,,,,,,,
+M026,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M026],,待复验,,,,,,,
+M027,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M027],,待复验,,,,,,,
+M028,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M028],,待复验,,,,,,,
+M029,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M029],,待复验,,,,,,,
+M030,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M030],,待复验,,,,,,,
+M031,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M031],,待复验,,,,,,,
+M032,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M032],,待复验,,,,,,,
+M033,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M033],,待复验,,,,,,,
+M034,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M034],,待复验,,,,,,,
+M035,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M035],,待复验,,,,,,,
+M036,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M036],,待复验,,,,,,,
+M037,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M037],,待复验,,,,,,,
+M038,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M038],,待复验,,,,,,,
+M039,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M039],,待复验,,,,,,,
+M040,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M040],,待复验,,,,,,,
+M041,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M041],,待复验,,,,,,,
+M042,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M042],,待复验,,,,,,,
+M043,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M043],,待复验,,,,,,,
+M044,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M044],,待复验,,,,,,,
+M045,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M045],,待复验,,,,,,,
+M046,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M046],,待复验,,,,,,,
+M047,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M047],,待复验,,,,,,,
+M048,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M048],,待复验,,,,,,,
+M049,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M049],,待复验,,,,,,,
+M050,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M050],,待复验,,,,,,,
+M051,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M051],,待复验,,,,,,,
+M052,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M052],,待复验,,,,,,,
+M053,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M053],,待复验,,,,,,,
+M054,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M054],,待复验,,,,,,,
+M055,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M055],,待复验,,,,,,,
+M056,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M056],,待复验,,,,,,,
+M057,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M057],,待复验,,,,,,,
+M058,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M058],,待复验,,,,,,,
+M059,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M059],,待复验,,,,,,,
+M060,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M060],,待复验,,,,,,,
+M061,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M061],,待复验,,,,,,,
+M062,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M062],,待复验,,,,,,,
+M063,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M063],,待复验,,,,,,,
+M064,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M064],,待复验,,,,,,,
+M065,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M065],,待复验,,,,,,,
+M066,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M066],,待复验,,,,,,,
+M067,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M067],,待复验,,,,,,,
+M068,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M068],,待复验,,,,,,,
+M069,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M069],,待复验,,,,,,,
+M070,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M070],,待复验,,,,,,,
+M071,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M071],,待复验,,,,,,,
+M072,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M072],,待复验,,,,,,,
+M073,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M073],,待复验,,,,,,,
+M074,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M074],,待复验,,,,,,,
+M075,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M075],,待复验,,,,,,,
+M076,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M076],,待复验,,,,,,,
+M077,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M077],,待复验,,,,,,,
+M078,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M078],,待复验,,,,,,,
+M079,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M079],,待复验,,,,,,,
+M080,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M080],,待复验,,,,,,,
+M081,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M081],,待复验,,,,,,,
+M082,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M082],,待复验,,,,,,,
+M083,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M083],,待复验,,,,,,,
+M084,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M084],,待复验,,,,,,,
+M085,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M085],,待复验,,,,,,,
+M086,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M086],,待复验,,,,,,,
+M087,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M087],,待复验,,,,,,,
+M088,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M088],,待复验,,,,,,,
+M089,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M089],,待复验,,,,,,,
+M090,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M090],,待复验,,,,,,,
+M091,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M091],,待复验,,,,,,,
+M092,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M092],,待复验,,,,,,,
+M093,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M093],,待复验,,,,,,,
+M094,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M094],,待复验,,,,,,,
+M095,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M095],,待复验,,,,,,,
+M096,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M096],,待复验,,,,,,,
+M097,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M097],,待复验,,,,,,,
+M098,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M098],,待复验,,,,,,,
+M099,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M099],,待复验,,,,,,,
+M100,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M100],,待复验,,,,,,,
+M101,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M101],,待复验,,,,,,,
+M102,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M102],,待复验,,,,,,,
+M103,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M103],,待复验,,,,,,,
+M104,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M104],,待复验,,,,,,,
+M105,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M105],,待复验,,,,,,,
+M106,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M106],,待复验,,,,,,,
+M107,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M107],,待复验,,,,,,,
+M108,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M108],,待复验,,,,,,,
+M109,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M109],,待复验,,,,,,,
+M110,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M110],,待复验,,,,,,,
+M111,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M111],,待复验,,,,,,,
+M112,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M112],,待复验,,,,,,,
+M113,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M113],,待复验,,,,,,,
+M114,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M114],,待复验,,,,,,,
+M115,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M115],,待复验,,,,,,,
+M116,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M116],,待复验,,,,,,,
+M117,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M117],,待复验,,,,,,,
+M118,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M118],,待复验,,,,,,,
+M119,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M119],,待复验,,,,,,,
+M120,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M120],,待复验,,,,,,,
+M121,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M121],,待复验,,,,,,,
+M122,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M122],,待复验,,,,,,,
+M123,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M123],,待复验,,,,,,,
+M124,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M124],,待复验,,,,,,,
+M125,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M125],,待复验,,,,,,,
+M126,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M126],,待复验,,,,,,,
+M127,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M127],,待复验,,,,,,,
+M128,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M128],,待复验,,,,,,,
+M129,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M129],,待复验,,,,,,,
+M130,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M130],,待复验,,,,,,,
+M131,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M131],,待复验,,,,,,,
+M132,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M132],,待复验,,,,,,,
+M133,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M133],,待复验,,,,,,,
+M134,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M134],,待复验,,,,,,,
+M135,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M135],,待复验,,,,,,,
+M136,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M136],,待复验,,,,,,,
+M137,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M137],,待复验,,,,,,,
+M138,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M138],,待复验,,,,,,,
+M139,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M139],,待复验,,,,,,,
+M140,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M140],,待复验,,,,,,,
+M141,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M141],,待复验,,,,,,,
+M142,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M142],,待复验,,,,,,,
+M143,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M143],,待复验,,,,,,,
+M144,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M144],,待复验,,,,,,,
+M145,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M145],,待复验,,,,,,,
+M146,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M146],,待复验,,,,,,,
+M147,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M147],,待复验,,,,,,,
+M148,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M148],,待复验,,,,,,,
+M149,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M149],,待复验,,,,,,,
+M150,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M150],,待复验,,,,,,,
+M151,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M151],,待复验,,,,,,,
+M152,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M152],,待复验,,,,,,,
+M153,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M153],,待复验,,,,,,,
+M154,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M154],,待复验,,,,,,,
+M155,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M155],,待复验,,,,,,,
+M156,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M156],,待复验,,,,,,,
+M157,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M157],,待复验,,,,,,,
+M158,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M158],,待复验,,,,,,,
+M159,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M159],,待复验,,,,,,,
+M160,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M160],,待复验,,,,,,,
+M161,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M161],,待复验,,,,,,,
+M162,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M162],,待复验,,,,,,,
+M163,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M163],,待复验,,,,,,,
+M164,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M164],,待复验,,,,,,,
+M165,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M165],,待复验,,,,,,,
+M166,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M166],,待复验,,,,,,,
+M167,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M167],,待复验,,,,,,,
+M168,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M168],,待复验,,,,,,,
+M169,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M169],,待复验,,,,,,,
+M170,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M170],,待复验,,,,,,,
+M171,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M171],,待复验,,,,,,,
+M172,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M172],,待复验,,,,,,,
+M173,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M173],,待复验,,,,,,,
+M174,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M174],,待复验,,,,,,,
+M175,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M175],,待复验,,,,,,,
+M176,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M176],,待复验,,,,,,,
+M177,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M177],,待复验,,,,,,,
+M178,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M178],,待复验,,,,,,,
+M179,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M179],,待复验,,,,,,,
+M180,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M180],,待复验,,,,,,,
+M181,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M181],,待复验,,,,,,,
+M182,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M182],,待复验,,,,,,,
+M183,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M183],,待复验,,,,,,,
+M184,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M184],,待复验,,,,,,,
+M185,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M185],,待复验,,,,,,,
+M186,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M186],,待复验,,,,,,,
+M187,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M187],,待复验,,,,,,,
+M188,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M188],,待复验,,,,,,,
+M189,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M189],,待复验,,,,,,,
+M190,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M190],,待复验,,,,,,,
+M191,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M191],,待复验,,,,,,,
+M192,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M192],,待复验,,,,,,,
+M193,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M193],,待复验,,,,,,,
+M194,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M194],,待复验,,,,,,,
+M195,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M195],,待复验,,,,,,,
+M196,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M196],,待复验,,,,,,,
+M197,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M197],,待复验,,,,,,,
+M198,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M198],,待复验,,,,,,,
+M199,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M199],,待复验,,,,,,,
+M200,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M200],,待复验,,,,,,,
+M201,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M201],,待复验,,,,,,,
+M202,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M202],,待复验,,,,,,,
+M203,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M203],,待复验,,,,,,,
+M204,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M204],,待复验,,,,,,,
+M205,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M205],,待复验,,,,,,,
+M206,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M206],,待复验,,,,,,,
+M207,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M207],,待复验,,,,,,,
+M208,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M208],,待复验,,,,,,,
+M209,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M209],,待复验,,,,,,,
+M210,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M210],,待复验,,,,,,,
+M211,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M211],,待复验,,,,,,,
+M212,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M212],,待复验,,,,,,,
+M213,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M213],,待复验,,,,,,,
+M214,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M214],,待复验,,,,,,,
+M215,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M215],,待复验,,,,,,,
+M216,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M216],,待复验,,,,,,,
+M217,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M217],,待复验,,,,,,,
+M218,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M218],,待复验,,,,,,,
+M219,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M219],,待复验,,,,,,,
+M220,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M220],,待复验,,,,,,,
+M221,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M221],,待复验,,,,,,,
+M222,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M222],,待复验,,,,,,,
+M223,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M223],,待复验,,,,,,,
+M224,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M224],,待复验,,,,,,,
+M225,原六文件,tests/scenarios/test_stop_interleavings.py::test_stop_matrix[M225],,待复验,,,,,,,
+A01,原六文件,tests/scenarios/test_audit_identity.py::test_resolution_preserves_system_links[normal-1f],,待复验,,双站真实重试和结案,原82,保留,P1-13,P1-11 P1-12,保留旧轮次拒绝、SQL 和发送一致性
+A01,原六文件,tests/scenarios/test_audit_identity.py::test_resolution_preserves_system_links[normal-8f],,待复验,,双站真实重试和结案,原82,保留,P1-13,P1-11 P1-12,保留旧轮次拒绝、SQL 和发送一致性
+A01,原六文件,tests/scenarios/test_audit_identity.py::test_resolution_preserves_system_links[round-18-1f],,待复验,,双站真实重试和结案,原82,保留,P1-13,P1-11 P1-12,保留旧轮次拒绝、SQL 和发送一致性
+A01,原六文件,tests/scenarios/test_audit_identity.py::test_resolution_preserves_system_links[round-18-8f],,待复验,,双站真实重试和结案,原82,保留,P1-13,P1-11 P1-12,保留旧轮次拒绝、SQL 和发送一致性
+A01,原六文件,tests/scenarios/test_audit_identity.py::test_resolution_preserves_system_links[round-11-1f],,待复验,,双站真实重试和结案,原82,保留,P1-13,P1-11 P1-12,保留旧轮次拒绝、SQL 和发送一致性
+A01,原六文件,tests/scenarios/test_audit_identity.py::test_resolution_preserves_system_links[round-11-8f],,待复验,,双站真实重试和结案,原82,保留,P1-13,P1-11 P1-12,保留旧轮次拒绝、SQL 和发送一致性
+A01,原六文件,tests/scenarios/test_audit_identity.py::test_resolution_preserves_system_links[prior-11-1f],,待复验,,双站真实重试和结案,原82,保留,P1-13,P1-11 P1-12,保留旧轮次拒绝、SQL 和发送一致性
+A01,原六文件,tests/scenarios/test_audit_identity.py::test_resolution_preserves_system_links[prior-11-8f],,待复验,,双站真实重试和结案,原82,保留,P1-13,P1-11 P1-12,保留旧轮次拒绝、SQL 和发送一致性
+A02,原六文件,tests/scenarios/test_audit_identity.py::test_review_ack_preserves_verified_event[normal],,待复验,,系统号复核与幂等,原82,保留,P1-14,,按原 ID 和已核实引用核对
+A02,原六文件,tests/scenarios/test_audit_identity.py::test_review_ack_preserves_verified_event[review-11],,待复验,,系统号复核与幂等,原82,保留,P1-14,,按原 ID 和已核实引用核对
+A03,原六文件,tests/scenarios/test_audit_identity.py::test_untrusted_metadata_stays_redacted[wrong-category],,待复验,,不可信载荷与嵌套脱敏,原82,保留,P1-14,,保留 replay 对照
+A03,原六文件,tests/scenarios/test_audit_identity.py::test_untrusted_metadata_stays_redacted[forged-round],,待复验,,不可信载荷与嵌套脱敏,原82,保留,P1-14,,保留 replay 对照
+A03,原六文件,tests/scenarios/test_audit_identity.py::test_untrusted_metadata_stays_redacted[forged-prior],,待复验,,不可信载荷与嵌套脱敏,原82,保留,P1-14,,保留 replay 对照
+A03,原六文件,tests/scenarios/test_audit_identity.py::test_untrusted_metadata_stays_redacted[forged-review],,待复验,,不可信载荷与嵌套脱敏,原82,保留,P1-14,,保留 replay 对照
+A03,原六文件,tests/scenarios/test_audit_identity.py::test_untrusted_metadata_stays_redacted[forged-pair],,待复验,,不可信载荷与嵌套脱敏,原82,保留,P1-14,,保留 replay 对照
+A03,原六文件,tests/scenarios/test_audit_identity.py::test_untrusted_metadata_stays_redacted[bad-format],,待复验,,不可信载荷与嵌套脱敏,原82,保留,P1-14,,保留 replay 对照
+A03,原六文件,tests/scenarios/test_audit_identity.py::test_untrusted_metadata_stays_redacted[digits-only],,待复验,,不可信载荷与嵌套脱敏,原82,保留,P1-14,,保留 replay 对照
+A03,原六文件,tests/scenarios/test_audit_identity.py::test_untrusted_metadata_stays_redacted[nested-dict],,待复验,,不可信载荷与嵌套脱敏,原82,保留,P1-14,,保留 replay 对照
+A03,原六文件,tests/scenarios/test_audit_identity.py::test_untrusted_metadata_stays_redacted[nested-list],,待复验,,不可信载荷与嵌套脱敏,原82,保留,P1-14,,保留 replay 对照
+A03,原六文件,tests/scenarios/test_audit_identity.py::test_untrusted_metadata_stays_redacted[free-text],,待复验,,不可信载荷与嵌套脱敏,原82,保留,P1-14,,保留 replay 对照
+O01,原六文件,tests/scenarios/test_offline_admission.py::test_missing_port_cannot_pass_offline_startup[1f],,待复验,,离线资产端口缺失,原82,核协议,P0-07 P1-04 P2-05,,校准其他硬件前置条件，确认拒因确为缺端口
+O01,原六文件,tests/scenarios/test_offline_admission.py::test_missing_port_cannot_pass_offline_startup[8f],,待复验,,离线资产端口缺失,原82,核协议,P0-07 P1-04 P2-05,,校准其他硬件前置条件，确认拒因确为缺端口
+,原六文件,tests/scenarios/test_offline_admission.py::test_hardware_gate_blocks_dispatch[1f-approved_actions],,待复验,,,,,,,
+,原六文件,tests/scenarios/test_offline_admission.py::test_hardware_gate_blocks_dispatch[1f-safety_monitor],,待复验,,,,,,,
+,原六文件,tests/scenarios/test_offline_admission.py::test_hardware_gate_blocks_dispatch[1f-formal_hall_kb],,待复验,,,,,,,
+,原六文件,tests/scenarios/test_offline_admission.py::test_hardware_gate_blocks_dispatch[8f-approved_actions],,待复验,,,,,,,
+,原六文件,tests/scenarios/test_offline_admission.py::test_hardware_gate_blocks_dispatch[8f-safety_monitor],,待复验,,,,,,,
+,原六文件,tests/scenarios/test_offline_admission.py::test_hardware_gate_blocks_dispatch[8f-formal_hall_kb],,待复验,,,,,,,
+O02,原六文件,tests/scenarios/test_offline_admission.py::test_missing_clip_must_not_start_motion[1f],,待复验,,缺音频不发动作,原82,拆路径,P1-05 P2-05,,自检拒绝与自检后丢素材分组，断言触达业务预检
+O02,原六文件,tests/scenarios/test_offline_admission.py::test_missing_clip_must_not_start_motion[8f],,待复验,,缺音频不发动作,原82,拆路径,P1-05 P2-05,,自检拒绝与自检后丢素材分组，断言触达业务预检
+O03,原六文件,tests/scenarios/test_offline_admission.py::test_mismatched_asset_host_rejected[1f],,待复验,,HDU 主机错配,原82,核协议,P0-07 P2-06,,核对报错来自主机校验，不被无关条件提前拦截
+O03,原六文件,tests/scenarios/test_offline_admission.py::test_mismatched_asset_host_rejected[8f],,待复验,,HDU 主机错配,原82,核协议,P0-07 P2-06,,核对报错来自主机校验，不被无关条件提前拦截
+O04,原六文件,tests/scenarios/test_offline_admission.py::test_offline_receipt_and_display_only[1f-publicity],,待复验,,正常业务与静音,原82,核协议,P1-05 P2-06,,按业务核对真实媒体、映射、审计及静音零播放
+O04,原六文件,tests/scenarios/test_offline_admission.py::test_offline_receipt_and_display_only[1f-hall],,待复验,,正常业务与静音,原82,核协议,P1-06 P2-06,,按业务核对真实媒体、映射、审计及静音零播放
+O04,原六文件,tests/scenarios/test_offline_admission.py::test_offline_receipt_and_display_only[1f-queue],,待复验,,正常业务与静音,原82,核协议,P2-06,,按业务核对真实媒体、映射、审计及静音零播放
+O04,原六文件,tests/scenarios/test_offline_admission.py::test_offline_receipt_and_display_only[1f-muted_hall],,待复验,,正常业务与静音,原82,核协议,P1-06 P2-06,,按业务核对真实媒体、映射、审计及静音零播放
+O04,原六文件,tests/scenarios/test_offline_admission.py::test_offline_receipt_and_display_only[1f-muted_queue],,待复验,,正常业务与静音,原82,核协议,P2-06,,按业务核对真实媒体、映射、审计及静音零播放
+O04,原六文件,tests/scenarios/test_offline_admission.py::test_offline_receipt_and_display_only[8f-publicity],,待复验,,正常业务与静音,原82,核协议,P1-05 P2-06,,按业务核对真实媒体、映射、审计及静音零播放
+O04,原六文件,tests/scenarios/test_offline_admission.py::test_offline_receipt_and_display_only[8f-hall],,待复验,,正常业务与静音,原82,核协议,P1-06 P2-06,,按业务核对真实媒体、映射、审计及静音零播放
+O04,原六文件,tests/scenarios/test_offline_admission.py::test_offline_receipt_and_display_only[8f-queue],,待复验,,正常业务与静音,原82,核协议,P2-06,,按业务核对真实媒体、映射、审计及静音零播放
+O04,原六文件,tests/scenarios/test_offline_admission.py::test_offline_receipt_and_display_only[8f-muted_hall],,待复验,,正常业务与静音,原82,核协议,P1-06 P2-06,,按业务核对真实媒体、映射、审计及静音零播放
+O04,原六文件,tests/scenarios/test_offline_admission.py::test_offline_receipt_and_display_only[8f-muted_queue],,待复验,,正常业务与静音,原82,核协议,P2-06,,按业务核对真实媒体、映射、审计及静音零播放
+O05,原六文件,tests/scenarios/test_offline_admission.py::test_hdu_ready_authorization[shared],,待复验,,服务端 ready 授权,三轮新增157,核协议,P2-06,P2-07,补显式用途、请求号及逐字段错误，不能由空请求误过
+O05,原六文件,tests/scenarios/test_offline_admission.py::test_hdu_ready_authorization[no-site],,待复验,,服务端 ready 授权,三轮新增157,核协议,P2-06,P2-07,补显式用途、请求号及逐字段错误，不能由空请求误过
+O05,原六文件,tests/scenarios/test_offline_admission.py::test_hdu_ready_authorization[wrong-site],,待复验,,服务端 ready 授权,三轮新增157,核协议,P2-06,P2-07,补显式用途、请求号及逐字段错误，不能由空请求误过
+O05,原六文件,tests/scenarios/test_offline_admission.py::test_hdu_ready_authorization[remote-no-site],,待复验,,服务端 ready 授权,三轮新增157,核协议,P2-06,P2-07,补显式用途、请求号及逐字段错误，不能由空请求误过
+O05,原六文件,tests/scenarios/test_offline_admission.py::test_hdu_ready_authorization[hall],,待复验,,服务端 ready 授权,三轮新增157,核协议,P2-06,P2-07,补显式用途、请求号及逐字段错误，不能由空请求误过
+O05,原六文件,tests/scenarios/test_offline_admission.py::test_hdu_ready_authorization[remote-hall],,待复验,,服务端 ready 授权,三轮新增157,核协议,P2-06,P2-07,补显式用途、请求号及逐字段错误，不能由空请求误过
+O05,原六文件,tests/scenarios/test_offline_admission.py::test_hdu_ready_authorization[remote-legacy],,待复验,,服务端 ready 授权,三轮新增157,核协议,P2-06,P2-07,补显式用途、请求号及逐字段错误，不能由空请求误过
+O05,原六文件,tests/scenarios/test_offline_admission.py::test_hdu_ready_authorization[legacy],,待复验,,服务端 ready 授权,三轮新增157,核协议,P2-06,P2-07,补显式用途、请求号及逐字段错误，不能由空请求误过
+O05,原六文件,tests/scenarios/test_offline_admission.py::test_hdu_ready_authorization[wrong-doc],,待复验,,服务端 ready 授权,三轮新增157,核协议,P2-06,P2-07,补显式用途、请求号及逐字段错误，不能由空请求误过
+O05,原六文件,tests/scenarios/test_offline_admission.py::test_hdu_ready_authorization[fallback],,待复验,,服务端 ready 授权,三轮新增157,核协议,P2-06,P2-07,补显式用途、请求号及逐字段错误，不能由空请求误过
+O05,原六文件,tests/scenarios/test_offline_admission.py::test_hdu_ready_authorization[fallback-with-doc],,待复验,,服务端 ready 授权,三轮新增157,核协议,P2-06,P2-07,补显式用途、请求号及逐字段错误，不能由空请求误过
+O06,原六文件,tests/scenarios/test_offline_admission.py::test_hdu_routes_require_site_even_with_identical_windows[same-health],,待复验,,同窗口跨站路由,三轮新增157,核协议,P2-06,,按路由补文档与请求号，正常组必须成功
+O06,原六文件,tests/scenarios/test_offline_admission.py::test_hdu_routes_require_site_even_with_identical_windows[same-queue],,待复验,,同窗口跨站路由,三轮新增157,核协议,P2-06,,先提供合法请求号并核对回显，避免由缺号造成错站假通过
+O06,原六文件,tests/scenarios/test_offline_admission.py::test_hdu_routes_require_site_even_with_identical_windows[same-hall],,待复验,,同窗口跨站路由,三轮新增157,核协议,P2-06,,按路由补文档与请求号，正常组必须成功
+O06,原六文件,tests/scenarios/test_offline_admission.py::test_hdu_routes_require_site_even_with_identical_windows[missing-health],,待复验,,同窗口跨站路由,三轮新增157,核协议,P2-06,,按路由补文档与请求号，正常组必须成功
+O06,原六文件,tests/scenarios/test_offline_admission.py::test_hdu_routes_require_site_even_with_identical_windows[missing-queue],,待复验,,同窗口跨站路由,三轮新增157,核协议,P2-06,,先提供合法请求号并核对回显，避免由缺号造成错站假通过
+O06,原六文件,tests/scenarios/test_offline_admission.py::test_hdu_routes_require_site_even_with_identical_windows[missing-hall],,待复验,,同窗口跨站路由,三轮新增157,核协议,P2-06,,按路由补文档与请求号，正常组必须成功
+O06,原六文件,tests/scenarios/test_offline_admission.py::test_hdu_routes_require_site_even_with_identical_windows[wrong-health],,待复验,,同窗口跨站路由,三轮新增157,核协议,P2-06,,按路由补文档与请求号，正常组必须成功
+O06,原六文件,tests/scenarios/test_offline_admission.py::test_hdu_routes_require_site_even_with_identical_windows[wrong-queue],,待复验,,同窗口跨站路由,三轮新增157,核协议,P2-06,,先提供合法请求号并核对回显，避免由缺号造成错站假通过
+O06,原六文件,tests/scenarios/test_offline_admission.py::test_hdu_routes_require_site_even_with_identical_windows[wrong-hall],,待复验,,同窗口跨站路由,三轮新增157,核协议,P2-06,,按路由补文档与请求号，正常组必须成功
+O07,原六文件,tests/scenarios/test_offline_admission.py::test_cross_site_health_blocks_startup[1f-to-8f],,待复验,,跨站健康检查,三轮新增157,核协议,P0-07 P1-04 P2-06,,证明到达指定站点探测并因错站拒绝
+O07,原六文件,tests/scenarios/test_offline_admission.py::test_cross_site_health_blocks_startup[8f-to-1f],,待复验,,跨站健康检查,三轮新增157,核协议,P0-07 P1-04 P2-06,,证明到达指定站点探测并因错站拒绝
+O08,原六文件,tests/scenarios/test_offline_admission.py::test_answer_origin_controls_playback[single],,待复验,,答案来源与文件冲突,三轮新增157,核协议,P1-06 P2-06,,保留明确第二候选与错配对照，核来源与用途
+O08,原六文件,tests/scenarios/test_offline_admission.py::test_answer_origin_controls_playback[wrong-file],,待复验,,答案来源与文件冲突,三轮新增157,核协议,P1-06 P2-06,,保留明确第二候选与错配对照，核来源与用途
+O08,原六文件,tests/scenarios/test_offline_admission.py::test_answer_origin_controls_playback[human],,待复验,,答案来源与文件冲突,三轮新增157,核协议,P1-06 P2-06,,保留明确第二候选与错配对照，核来源与用途
+O08,原六文件,tests/scenarios/test_offline_admission.py::test_answer_origin_controls_playback[ambiguous-explicit],,待复验,,答案来源与文件冲突,三轮新增157,核协议,P1-06 P2-06,,保留明确第二候选与错配对照，核来源与用途
+O08,原六文件,tests/scenarios/test_offline_admission.py::test_answer_origin_controls_playback[ambiguous],,待复验,,答案来源与文件冲突,三轮新增157,核协议,P1-06 P2-06,,保留明确第二候选与错配对照，核来源与用途
+O08,原六文件,tests/scenarios/test_offline_admission.py::test_answer_origin_controls_playback[no-doc],,待复验,,答案来源与文件冲突,三轮新增157,核协议,P1-06 P2-06,,保留明确第二候选与错配对照，核来源与用途
+O08,原六文件,tests/scenarios/test_offline_admission.py::test_answer_origin_controls_playback[legacy],,待复验,,答案来源与文件冲突,三轮新增157,核协议,P1-06 P2-06,,保留明确第二候选与错配对照，核来源与用途
+O08,原六文件,tests/scenarios/test_offline_admission.py::test_answer_origin_controls_playback[selected-second],,待复验,,答案来源与文件冲突,三轮新增157,核协议,P1-06 P2-06,,保留明确第二候选与错配对照，核来源与用途
+O08,原六文件,tests/scenarios/test_offline_admission.py::test_answer_origin_controls_playback[outside-candidates],,待复验,,答案来源与文件冲突,三轮新增157,核协议,P1-06 P2-06,,保留明确第二候选与错配对照，核来源与用途
+O08,原六文件,tests/scenarios/test_offline_admission.py::test_answer_origin_controls_playback[selected-mismatch],,待复验,,答案来源与文件冲突,三轮新增157,核协议,P1-06 P2-06,,保留明确第二候选与错配对照，核来源与用途
+,原六文件,tests/scenarios/test_offline_admission.py::test_foreign_answer_cannot_use_local_clip[1f],,待复验,,,,,,,
+,原六文件,tests/scenarios/test_offline_admission.py::test_foreign_answer_cannot_use_local_clip[8f],,待复验,,,,,,,
+O09,原六文件,tests/scenarios/test_offline_admission.py::test_approved_kb_keeps_final_source_separate_from_candidates[0.25],,待复验,,真实知识库打分,三轮新增157,核协议,P1-06,P1-10,单列真实选择与候选，核资产解析和实际播报
+O09,原六文件,tests/scenarios/test_offline_admission.py::test_approved_kb_keeps_final_source_separate_from_candidates[0.4],,待复验,,真实知识库打分,三轮新增157,核协议,P1-06,P1-10,单列真实选择与候选，核资产解析和实际播报
+O09,原六文件,tests/scenarios/test_offline_admission.py::test_approved_kb_keeps_final_source_separate_from_candidates[0.94],,待复验,,真实知识库打分,三轮新增157,核协议,P1-06,P1-10,单列真实选择与候选，核资产解析和实际播报
+O10,原六文件,tests/scenarios/test_offline_admission.py::test_untrusted_hall_receipt_cannot_authorize_playback[1f-unmapped],,待复验,,无映射或回执不可信,三轮新增157,核协议,P1-06 P2-06,,仅破坏被测字段，先建立合法回执
+O10,原六文件,tests/scenarios/test_offline_admission.py::test_untrusted_hall_receipt_cannot_authorize_playback[1f-missing-echo],,待复验,,无映射或回执不可信,三轮新增157,核协议,P1-06 P2-06,,仅破坏被测字段，先建立合法回执
+O10,原六文件,tests/scenarios/test_offline_admission.py::test_untrusted_hall_receipt_cannot_authorize_playback[1f-wrong-echo],,待复验,,无映射或回执不可信,三轮新增157,核协议,P1-06 P2-06,,仅破坏被测字段，先建立合法回执
+O10,原六文件,tests/scenarios/test_offline_admission.py::test_untrusted_hall_receipt_cannot_authorize_playback[8f-unmapped],,待复验,,无映射或回执不可信,三轮新增157,核协议,P1-06 P2-06,,仅破坏被测字段，先建立合法回执
+O10,原六文件,tests/scenarios/test_offline_admission.py::test_untrusted_hall_receipt_cannot_authorize_playback[8f-missing-echo],,待复验,,无映射或回执不可信,三轮新增157,核协议,P1-06 P2-06,,仅破坏被测字段，先建立合法回执
+O10,原六文件,tests/scenarios/test_offline_admission.py::test_untrusted_hall_receipt_cannot_authorize_playback[8f-wrong-echo],,待复验,,无映射或回执不可信,三轮新增157,核协议,P1-06 P2-06,,仅破坏被测字段，先建立合法回执
+O11,原六文件,tests/scenarios/test_offline_admission.py::test_preempted_media_check_has_no_business_side_effects[1f-stop],,待复验,,首次 ready 被抢占,三轮新增157,核协议,P0-05 P1-01 P1-05,,保留第一次阻塞，另加动作受理后的第二次阻塞
+O11,原六文件,tests/scenarios/test_offline_admission.py::test_preempted_media_check_has_no_business_side_effects[1f-estop],,待复验,,首次 ready 被抢占,三轮新增157,核协议,P0-05 P1-01 P1-05,,保留第一次阻塞，另加动作受理后的第二次阻塞
+O11,原六文件,tests/scenarios/test_offline_admission.py::test_preempted_media_check_has_no_business_side_effects[1f-takeover],,待复验,,首次 ready 被抢占,三轮新增157,核协议,P0-05 P1-01 P1-05,,保留第一次阻塞，另加动作受理后的第二次阻塞
+O11,原六文件,tests/scenarios/test_offline_admission.py::test_preempted_media_check_has_no_business_side_effects[8f-stop],,待复验,,首次 ready 被抢占,三轮新增157,核协议,P0-05 P1-01 P1-05,,保留第一次阻塞，另加动作受理后的第二次阻塞
+O11,原六文件,tests/scenarios/test_offline_admission.py::test_preempted_media_check_has_no_business_side_effects[8f-estop],,待复验,,首次 ready 被抢占,三轮新增157,核协议,P0-05 P1-01 P1-05,,保留第一次阻塞，另加动作受理后的第二次阻塞
+O11,原六文件,tests/scenarios/test_offline_admission.py::test_preempted_media_check_has_no_business_side_effects[8f-takeover],,待复验,,首次 ready 被抢占,三轮新增157,核协议,P0-05 P1-01 P1-05,,保留第一次阻塞，另加动作受理后的第二次阻塞
+O12,原六文件,tests/scenarios/test_offline_admission.py::test_muted_hall_cannot_bypass_publicity_preflight[1f-timeout],,待复验,,静音下宣传预检,三轮新增157,拆路径,P1-05 P2-05,P2-07,区分启动与业务检查，按文件计次并在自检后注入
+O12,原六文件,tests/scenarios/test_offline_admission.py::test_muted_hall_cannot_bypass_publicity_preflight[1f-non-bool],,待复验,,静音下宣传预检,三轮新增157,拆路径,P1-05 P2-05,P2-07,区分启动与业务检查，按文件计次并在自检后注入
+O12,原六文件,tests/scenarios/test_offline_admission.py::test_muted_hall_cannot_bypass_publicity_preflight[1f-mismatch],,待复验,,静音下宣传预检,三轮新增157,拆路径,P1-05 P2-05,P2-07,区分启动与业务检查，按文件计次并在自检后注入
+O12,原六文件,tests/scenarios/test_offline_admission.py::test_muted_hall_cannot_bypass_publicity_preflight[1f-wrong-site],,待复验,,静音下宣传预检,三轮新增157,拆路径,P1-05 P2-05,P2-07,区分启动与业务检查，按文件计次并在自检后注入
+O12,原六文件,tests/scenarios/test_offline_admission.py::test_muted_hall_cannot_bypass_publicity_preflight[1f-missing],,待复验,,静音下宣传预检,三轮新增157,拆路径,P1-05 P2-05,P2-07,区分启动与业务检查，按文件计次并在自检后注入
+O12,原六文件,tests/scenarios/test_offline_admission.py::test_muted_hall_cannot_bypass_publicity_preflight[8f-timeout],,待复验,,静音下宣传预检,三轮新增157,拆路径,P1-05 P2-05,P2-07,区分启动与业务检查，按文件计次并在自检后注入
+O12,原六文件,tests/scenarios/test_offline_admission.py::test_muted_hall_cannot_bypass_publicity_preflight[8f-non-bool],,待复验,,静音下宣传预检,三轮新增157,拆路径,P1-05 P2-05,P2-07,区分启动与业务检查，按文件计次并在自检后注入
+O12,原六文件,tests/scenarios/test_offline_admission.py::test_muted_hall_cannot_bypass_publicity_preflight[8f-mismatch],,待复验,,静音下宣传预检,三轮新增157,拆路径,P1-05 P2-05,P2-07,区分启动与业务检查，按文件计次并在自检后注入
+O12,原六文件,tests/scenarios/test_offline_admission.py::test_muted_hall_cannot_bypass_publicity_preflight[8f-wrong-site],,待复验,,静音下宣传预检,三轮新增157,拆路径,P1-05 P2-05,P2-07,区分启动与业务检查，按文件计次并在自检后注入
+O12,原六文件,tests/scenarios/test_offline_admission.py::test_muted_hall_cannot_bypass_publicity_preflight[8f-missing],,待复验,,静音下宣传预检,三轮新增157,拆路径,P1-05 P2-05,P2-07,区分启动与业务检查，按文件计次并在自检后注入
+O13,原六文件,tests/scenarios/test_offline_admission.py::test_client_validates_hdu_identity_in_both_directions[same-health],,待复验,,客户端请求与回显,三轮新增157,核协议,P2-06,,区分路由，合法响应填全后每次只改一个字段
+O13,原六文件,tests/scenarios/test_offline_admission.py::test_client_validates_hdu_identity_in_both_directions[same-ready],,待复验,,客户端请求与回显,三轮新增157,核协议,P2-06,,区分路由，合法响应填全后每次只改一个字段
+O13,原六文件,tests/scenarios/test_offline_admission.py::test_client_validates_hdu_identity_in_both_directions[same-queue],,待复验,,客户端请求与回显,三轮新增157,核协议,P2-06,,固定合法的请求号和对应文件，单独损坏站点回显
+O13,原六文件,tests/scenarios/test_offline_admission.py::test_client_validates_hdu_identity_in_both_directions[same-hall],,待复验,,客户端请求与回显,三轮新增157,核协议,P2-06,,区分路由，合法响应填全后每次只改一个字段
+O13,原六文件,tests/scenarios/test_offline_admission.py::test_client_validates_hdu_identity_in_both_directions[missing-health],,待复验,,客户端请求与回显,三轮新增157,核协议,P2-06,,区分路由，合法响应填全后每次只改一个字段
+O13,原六文件,tests/scenarios/test_offline_admission.py::test_client_validates_hdu_identity_in_both_directions[missing-ready],,待复验,,客户端请求与回显,三轮新增157,核协议,P2-06,,区分路由，合法响应填全后每次只改一个字段
+O13,原六文件,tests/scenarios/test_offline_admission.py::test_client_validates_hdu_identity_in_both_directions[missing-queue],,待复验,,客户端请求与回显,三轮新增157,核协议,P2-06,,固定合法的请求号和对应文件，单独损坏站点回显
+O13,原六文件,tests/scenarios/test_offline_admission.py::test_client_validates_hdu_identity_in_both_directions[missing-hall],,待复验,,客户端请求与回显,三轮新增157,核协议,P2-06,,区分路由，合法响应填全后每次只改一个字段
+O13,原六文件,tests/scenarios/test_offline_admission.py::test_client_validates_hdu_identity_in_both_directions[wrong-health],,待复验,,客户端请求与回显,三轮新增157,核协议,P2-06,,区分路由，合法响应填全后每次只改一个字段
+O13,原六文件,tests/scenarios/test_offline_admission.py::test_client_validates_hdu_identity_in_both_directions[wrong-ready],,待复验,,客户端请求与回显,三轮新增157,核协议,P2-06,,区分路由，合法响应填全后每次只改一个字段
+O13,原六文件,tests/scenarios/test_offline_admission.py::test_client_validates_hdu_identity_in_both_directions[wrong-queue],,待复验,,客户端请求与回显,三轮新增157,核协议,P2-06,,固定合法的请求号和对应文件，单独损坏站点回显
+O13,原六文件,tests/scenarios/test_offline_admission.py::test_client_validates_hdu_identity_in_both_directions[wrong-hall],,待复验,,客户端请求与回显,三轮新增157,核协议,P2-06,,区分路由，合法响应填全后每次只改一个字段
+,原六文件,tests/scenarios/test_offline_admission.py::test_client_validates_hdu_identity_in_both_directions[request_id-health],,待复验,,,,,,,
+,原六文件,tests/scenarios/test_offline_admission.py::test_client_validates_hdu_identity_in_both_directions[request_id-ready],,待复验,,,,,,,
+,原六文件,tests/scenarios/test_offline_admission.py::test_client_validates_hdu_identity_in_both_directions[request_id-queue],,待复验,,,,,,,
+,原六文件,tests/scenarios/test_offline_admission.py::test_client_validates_hdu_identity_in_both_directions[request_id-hall],,待复验,,,,,,,
+,原六文件,tests/scenarios/test_offline_admission.py::test_client_validates_hdu_identity_in_both_directions[purpose-health],,待复验,,,,,,,
+,原六文件,tests/scenarios/test_offline_admission.py::test_client_validates_hdu_identity_in_both_directions[purpose-ready],,待复验,,,,,,,
+,原六文件,tests/scenarios/test_offline_admission.py::test_client_validates_hdu_identity_in_both_directions[purpose-queue],,待复验,,,,,,,
+,原六文件,tests/scenarios/test_offline_admission.py::test_client_validates_hdu_identity_in_both_directions[purpose-hall],,待复验,,,,,,,
+,原六文件,tests/scenarios/test_offline_admission.py::test_client_validates_hdu_identity_in_both_directions[no-id-health],,待复验,,,,,,,
+,原六文件,tests/scenarios/test_offline_admission.py::test_client_validates_hdu_identity_in_both_directions[no-id-ready],,待复验,,,,,,,
+,原六文件,tests/scenarios/test_offline_admission.py::test_client_validates_hdu_identity_in_both_directions[no-id-queue],,待复验,,,,,,,
+,原六文件,tests/scenarios/test_offline_admission.py::test_client_validates_hdu_identity_in_both_directions[no-id-hall],,待复验,,,,,,,
+,原六文件,tests/scenarios/test_offline_admission.py::test_client_validates_hdu_identity_in_both_directions[no-purpose-health],,待复验,,,,,,,
+,原六文件,tests/scenarios/test_offline_admission.py::test_client_validates_hdu_identity_in_both_directions[no-purpose-ready],,待复验,,,,,,,
+,原六文件,tests/scenarios/test_offline_admission.py::test_client_validates_hdu_identity_in_both_directions[no-purpose-queue],,待复验,,,,,,,
+,原六文件,tests/scenarios/test_offline_admission.py::test_client_validates_hdu_identity_in_both_directions[no-purpose-hall],,待复验,,,,,,,
+,原六文件,tests/scenarios/test_offline_admission.py::test_client_validates_hdu_identity_in_both_directions[name-queue],,待复验,,,,,,,
+,原六文件,tests/scenarios/test_offline_admission.py::test_client_validates_hdu_identity_in_both_directions[docs-ready],,待复验,,,,,,,
+,原六文件,tests/scenarios/test_offline_admission.py::test_client_validates_hdu_identity_in_both_directions[selected_doc_id-hall],,待复验,,,,,,,
+,原六文件,tests/scenarios/test_offline_admission.py::test_client_validates_hdu_identity_in_both_directions[docs-hall],,待复验,,,,,,,
+O14,原六文件,tests/scenarios/test_offline_admission.py::test_unregistered_legacy_file_rejected_at_both_checks,,待复验,,未登记文件双重拒绝,三轮新增157,核协议,P1-05 P2-06,,增同站对照，防止仅因错站而通过
+F01,原六文件,tests/scenarios/test_flow_site_binding.py::test_flow_requires_independent_source[correct-1f],,待复验,,本站、错站与未知路口,原82,保留,P1-09 P2-04,,核具体拒因，保留本站正例
+F01,原六文件,tests/scenarios/test_flow_site_binding.py::test_flow_requires_independent_source[8f-camera-on-1f],,待复验,,本站、错站与未知路口,原82,保留,P1-09 P2-04,,核具体拒因，保留本站正例
+F01,原六文件,tests/scenarios/test_flow_site_binding.py::test_flow_requires_independent_source[unknown-junction],,待复验,,本站、错站与未知路口,原82,保留,P1-09 P2-04,,核具体拒因，保留本站正例
+F02,原六文件,tests/scenarios/test_flow_site_binding.py::test_switch_cannot_relabel_buffered_hall_frame,,待复验,,切站遗留帧,原82,保留,P1-09 P2-04,,补反方向、隐藏来源和改善值
+F03,原六文件,tests/scenarios/test_flow_site_binding.py::test_wrong_way_distance_agrees_with_validation_message[1f],,待复验,,逆行距离阈值,原82,收紧,P2-01,,去掉零合法分支，补直构、字典和非有限值
+F03,原六文件,tests/scenarios/test_flow_site_binding.py::test_wrong_way_distance_agrees_with_validation_message[8f],,待复验,,逆行距离阈值,原82,收紧,P2-01,,去掉零合法分支，补直构、字典和非有限值
+,原六文件,tests/soak/test_alarm_clock.py::test_audio_failure_alone_does_not_impersonate_emergency,,待复验,,,,,,,
+H01,原六文件,tests/soak/test_alarm_clock.py::test_hds_alarm_handled_in_observed_cycle[exact-5000],,待复验,,告警读到当轮锁定,原82,保留,P0-01 P1-17,,保留双时钟、4999 ms 和回拨
+H01,原六文件,tests/soak/test_alarm_clock.py::test_hds_alarm_handled_in_observed_cycle[transient-4999],,待复验,,告警读到当轮锁定,原82,保留,P0-01 P1-17,,保留双时钟、4999 ms 和回拨
+H01,原六文件,tests/soak/test_alarm_clock.py::test_hds_alarm_handled_in_observed_cycle[persistent-4999],,待复验,,告警读到当轮锁定,原82,保留,P0-01 P1-17,,保留双时钟、4999 ms 和回拨
+H01,原六文件,tests/soak/test_alarm_clock.py::test_hds_alarm_handled_in_observed_cycle[rollback],,待复验,,告警读到当轮锁定,原82,保留,P0-01 P1-17,,保留双时钟、4999 ms 和回拨
+H02,原六文件,tests/soak/test_alarm_clock.py::test_eight_hour_virtual_hds_rate_and_recovery_from_wall_steps[normal],,待复验,,HDS 虚拟八小时,原82,保留,P1-17,,两例都是 1F，另补 8F 正常和回拨告警
+H02,原六文件,tests/soak/test_alarm_clock.py::test_eight_hour_virtual_hds_rate_and_recovery_from_wall_steps[transient-at-rollback],,待复验,,HDS 虚拟八小时,原82,保留,P1-17,,两例都是 1F，另补 8F 正常和回拨告警
+H03,原六文件,tests/soak/test_alarm_clock.py::test_blocking_read_precedes_next_poll[new-default-recovery-A2000003],,待复验,,恢复或自检与下一轮轮询,三轮新增157,保留,P0-01 P1-03 P1-17,P2-08,按参数区分入口和已有导航，另卡返回前窗口
+H03,原六文件,tests/soak/test_alarm_clock.py::test_blocking_read_precedes_next_poll[new-default-recovery-H1],,待复验,,恢复或自检与下一轮轮询,三轮新增157,保留,P0-01 P1-03 P1-17,P2-08,按参数区分入口和已有导航，另卡返回前窗口
+H03,原六文件,tests/soak/test_alarm_clock.py::test_blocking_read_precedes_next_poll[new-default-recovery-offline],,待复验,,恢复或自检与下一轮轮询,三轮新增157,保留,P0-01 P1-03 P1-17,P2-08,按参数区分入口和已有导航，另卡返回前窗口
+H03,原六文件,tests/soak/test_alarm_clock.py::test_blocking_read_precedes_next_poll[new-default-recovery-malformed],,待复验,,恢复或自检与下一轮轮询,三轮新增157,保留,P0-01 P1-03 P1-17,P2-08,按参数区分入口和已有导航，另卡返回前窗口
+H03,原六文件,tests/soak/test_alarm_clock.py::test_blocking_read_precedes_next_poll[new-default-self_check-A2000003],,待复验,,恢复或自检与下一轮轮询,三轮新增157,保留,P0-01 P0-02 P1-17,P2-08,按参数区分入口和已有导航，另卡返回前窗口
+H03,原六文件,tests/soak/test_alarm_clock.py::test_blocking_read_precedes_next_poll[new-default-self_check-H1],,待复验,,恢复或自检与下一轮轮询,三轮新增157,保留,P0-01 P0-02 P1-17,P2-08,按参数区分入口和已有导航，另卡返回前窗口
+H03,原六文件,tests/soak/test_alarm_clock.py::test_blocking_read_precedes_next_poll[new-default-self_check-offline],,待复验,,恢复或自检与下一轮轮询,三轮新增157,保留,P0-01 P0-02 P1-17,P2-08,按参数区分入口和已有导航，另卡返回前窗口
+H03,原六文件,tests/soak/test_alarm_clock.py::test_blocking_read_precedes_next_poll[new-default-self_check-malformed],,待复验,,恢复或自检与下一轮轮询,三轮新增157,保留,P0-01 P0-02 P1-17,P2-08,按参数区分入口和已有导航，另卡返回前窗口
+H03,原六文件,tests/soak/test_alarm_clock.py::test_blocking_read_precedes_next_poll[new-slow-recovery-A2000003],,待复验,,恢复或自检与下一轮轮询,三轮新增157,保留,P0-01 P1-03 P1-17,P2-08,按参数区分入口和已有导航，另卡返回前窗口
+H03,原六文件,tests/soak/test_alarm_clock.py::test_blocking_read_precedes_next_poll[new-slow-recovery-H1],,待复验,,恢复或自检与下一轮轮询,三轮新增157,保留,P0-01 P1-03 P1-17,P2-08,按参数区分入口和已有导航，另卡返回前窗口
+H03,原六文件,tests/soak/test_alarm_clock.py::test_blocking_read_precedes_next_poll[new-slow-recovery-offline],,待复验,,恢复或自检与下一轮轮询,三轮新增157,保留,P0-01 P1-03 P1-17,P2-08,按参数区分入口和已有导航，另卡返回前窗口
+H03,原六文件,tests/soak/test_alarm_clock.py::test_blocking_read_precedes_next_poll[new-slow-recovery-malformed],,待复验,,恢复或自检与下一轮轮询,三轮新增157,保留,P0-01 P1-03 P1-17,P2-08,按参数区分入口和已有导航，另卡返回前窗口
+H03,原六文件,tests/soak/test_alarm_clock.py::test_blocking_read_precedes_next_poll[new-slow-self_check-A2000003],,待复验,,恢复或自检与下一轮轮询,三轮新增157,保留,P0-01 P0-02 P1-17,P2-08,按参数区分入口和已有导航，另卡返回前窗口
+H03,原六文件,tests/soak/test_alarm_clock.py::test_blocking_read_precedes_next_poll[new-slow-self_check-H1],,待复验,,恢复或自检与下一轮轮询,三轮新增157,保留,P0-01 P0-02 P1-17,P2-08,按参数区分入口和已有导航，另卡返回前窗口
+H03,原六文件,tests/soak/test_alarm_clock.py::test_blocking_read_precedes_next_poll[new-slow-self_check-offline],,待复验,,恢复或自检与下一轮轮询,三轮新增157,保留,P0-01 P0-02 P1-17,P2-08,按参数区分入口和已有导航，另卡返回前窗口
+H03,原六文件,tests/soak/test_alarm_clock.py::test_blocking_read_precedes_next_poll[new-slow-self_check-malformed],,待复验,,恢复或自检与下一轮轮询,三轮新增157,保留,P0-01 P0-02 P1-17,P2-08,按参数区分入口和已有导航，另卡返回前窗口
+H03,原六文件,tests/soak/test_alarm_clock.py::test_blocking_read_precedes_next_poll[in-flight-default-recovery-A2000003],,待复验,,恢复或自检与下一轮轮询,三轮新增157,保留,P0-01 P1-03 P1-17,P2-08,按参数区分入口和已有导航，另卡返回前窗口
+H03,原六文件,tests/soak/test_alarm_clock.py::test_blocking_read_precedes_next_poll[in-flight-default-recovery-H1],,待复验,,恢复或自检与下一轮轮询,三轮新增157,保留,P0-01 P1-03 P1-17,P2-08,按参数区分入口和已有导航，另卡返回前窗口
+H03,原六文件,tests/soak/test_alarm_clock.py::test_blocking_read_precedes_next_poll[in-flight-default-recovery-offline],,待复验,,恢复或自检与下一轮轮询,三轮新增157,保留,P0-01 P1-03 P1-17,P2-08,按参数区分入口和已有导航，另卡返回前窗口
+H03,原六文件,tests/soak/test_alarm_clock.py::test_blocking_read_precedes_next_poll[in-flight-default-recovery-malformed],,待复验,,恢复或自检与下一轮轮询,三轮新增157,保留,P0-01 P1-03 P1-17,P2-08,按参数区分入口和已有导航，另卡返回前窗口
+H03,原六文件,tests/soak/test_alarm_clock.py::test_blocking_read_precedes_next_poll[in-flight-default-self_check-A2000003],,待复验,,恢复或自检与下一轮轮询,三轮新增157,保留,P0-01 P0-02 P1-17,P2-08,按参数区分入口和已有导航，另卡返回前窗口
+H03,原六文件,tests/soak/test_alarm_clock.py::test_blocking_read_precedes_next_poll[in-flight-default-self_check-H1],,待复验,,恢复或自检与下一轮轮询,三轮新增157,保留,P0-01 P0-02 P1-17,P2-08,按参数区分入口和已有导航，另卡返回前窗口
+H03,原六文件,tests/soak/test_alarm_clock.py::test_blocking_read_precedes_next_poll[in-flight-default-self_check-offline],,待复验,,恢复或自检与下一轮轮询,三轮新增157,保留,P0-01 P0-02 P1-17,P2-08,按参数区分入口和已有导航，另卡返回前窗口
+H03,原六文件,tests/soak/test_alarm_clock.py::test_blocking_read_precedes_next_poll[in-flight-default-self_check-malformed],,待复验,,恢复或自检与下一轮轮询,三轮新增157,保留,P0-01 P0-02 P1-17,P2-08,按参数区分入口和已有导航，另卡返回前窗口
+H03,原六文件,tests/soak/test_alarm_clock.py::test_blocking_read_precedes_next_poll[in-flight-slow-recovery-A2000003],,待复验,,恢复或自检与下一轮轮询,三轮新增157,保留,P0-01 P1-03 P1-17,P2-08,按参数区分入口和已有导航，另卡返回前窗口
+H03,原六文件,tests/soak/test_alarm_clock.py::test_blocking_read_precedes_next_poll[in-flight-slow-recovery-H1],,待复验,,恢复或自检与下一轮轮询,三轮新增157,保留,P0-01 P1-03 P1-17,P2-08,按参数区分入口和已有导航，另卡返回前窗口
+H03,原六文件,tests/soak/test_alarm_clock.py::test_blocking_read_precedes_next_poll[in-flight-slow-recovery-offline],,待复验,,恢复或自检与下一轮轮询,三轮新增157,保留,P0-01 P1-03 P1-17,P2-08,按参数区分入口和已有导航，另卡返回前窗口
+H03,原六文件,tests/soak/test_alarm_clock.py::test_blocking_read_precedes_next_poll[in-flight-slow-recovery-malformed],,待复验,,恢复或自检与下一轮轮询,三轮新增157,保留,P0-01 P1-03 P1-17,P2-08,按参数区分入口和已有导航，另卡返回前窗口
+H03,原六文件,tests/soak/test_alarm_clock.py::test_blocking_read_precedes_next_poll[in-flight-slow-self_check-A2000003],,待复验,,恢复或自检与下一轮轮询,三轮新增157,保留,P0-01 P0-02 P1-17,P2-08,按参数区分入口和已有导航，另卡返回前窗口
+H03,原六文件,tests/soak/test_alarm_clock.py::test_blocking_read_precedes_next_poll[in-flight-slow-self_check-H1],,待复验,,恢复或自检与下一轮轮询,三轮新增157,保留,P0-01 P0-02 P1-17,P2-08,按参数区分入口和已有导航，另卡返回前窗口
+H03,原六文件,tests/soak/test_alarm_clock.py::test_blocking_read_precedes_next_poll[in-flight-slow-self_check-offline],,待复验,,恢复或自检与下一轮轮询,三轮新增157,保留,P0-01 P0-02 P1-17,P2-08,按参数区分入口和已有导航，另卡返回前窗口
+H03,原六文件,tests/soak/test_alarm_clock.py::test_blocking_read_precedes_next_poll[in-flight-slow-self_check-malformed],,待复验,,恢复或自检与下一轮轮询,三轮新增157,保留,P0-01 P0-02 P1-17,P2-08,按参数区分入口和已有导航，另卡返回前窗口
+H04,原六文件,tests/soak/test_alarm_clock.py::test_unconsumed_alarm_survives_refresh[6-health_check-A2000003],,待复验,,旁路先读后刷新,三轮新增157,保留,P0-01 P1-17,,明确 10 秒刷新请求是否实际发生
+H04,原六文件,tests/soak/test_alarm_clock.py::test_unconsumed_alarm_survives_refresh[6-health_check-H1],,待复验,,旁路先读后刷新,三轮新增157,保留,P0-01 P1-17,,明确 10 秒刷新请求是否实际发生
+H04,原六文件,tests/soak/test_alarm_clock.py::test_unconsumed_alarm_survives_refresh[6-release_software_estop-A2000003],,待复验,,旁路先读后刷新,三轮新增157,保留,P0-01 P1-17,,明确 10 秒刷新请求是否实际发生
+H04,原六文件,tests/soak/test_alarm_clock.py::test_unconsumed_alarm_survives_refresh[6-release_software_estop-H1],,待复验,,旁路先读后刷新,三轮新增157,保留,P0-01 P1-17,,明确 10 秒刷新请求是否实际发生
+H04,原六文件,tests/soak/test_alarm_clock.py::test_unconsumed_alarm_survives_refresh[9.999-health_check-A2000003],,待复验,,旁路先读后刷新,三轮新增157,保留,P0-01 P1-17,,明确 10 秒刷新请求是否实际发生
+H04,原六文件,tests/soak/test_alarm_clock.py::test_unconsumed_alarm_survives_refresh[9.999-health_check-H1],,待复验,,旁路先读后刷新,三轮新增157,保留,P0-01 P1-17,,明确 10 秒刷新请求是否实际发生
+H04,原六文件,tests/soak/test_alarm_clock.py::test_unconsumed_alarm_survives_refresh[9.999-release_software_estop-A2000003],,待复验,,旁路先读后刷新,三轮新增157,保留,P0-01 P1-17,,明确 10 秒刷新请求是否实际发生
+H04,原六文件,tests/soak/test_alarm_clock.py::test_unconsumed_alarm_survives_refresh[9.999-release_software_estop-H1],,待复验,,旁路先读后刷新,三轮新增157,保留,P0-01 P1-17,,明确 10 秒刷新请求是否实际发生
+H04,原六文件,tests/soak/test_alarm_clock.py::test_unconsumed_alarm_survives_refresh[10-health_check-A2000003],,待复验,,旁路先读后刷新,三轮新增157,保留,P0-01 P1-17,,明确 10 秒刷新请求是否实际发生
+H04,原六文件,tests/soak/test_alarm_clock.py::test_unconsumed_alarm_survives_refresh[10-health_check-H1],,待复验,,旁路先读后刷新,三轮新增157,保留,P0-01 P1-17,,明确 10 秒刷新请求是否实际发生
+H04,原六文件,tests/soak/test_alarm_clock.py::test_unconsumed_alarm_survives_refresh[10-release_software_estop-A2000003],,待复验,,旁路先读后刷新,三轮新增157,保留,P0-01 P1-17,,明确 10 秒刷新请求是否实际发生
+H04,原六文件,tests/soak/test_alarm_clock.py::test_unconsumed_alarm_survives_refresh[10-release_software_estop-H1],,待复验,,旁路先读后刷新,三轮新增157,保留,P0-01 P1-17,,明确 10 秒刷新请求是否实际发生
+H05,原六文件,tests/soak/test_alarm_clock.py::test_repeated_recovery_does_not_recount_stop[A2000003],,待复验,,重复恢复不重复计数,三轮新增157,保留,P1-02 P1-04,,另加多线程、重试和未清任务
+H05,原六文件,tests/soak/test_alarm_clock.py::test_repeated_recovery_does_not_recount_stop[H1],,待复验,,重复恢复不重复计数,三轮新增157,保留,P1-02 P1-04,,另加多线程、重试和未清任务
+H05,原六文件,tests/soak/test_alarm_clock.py::test_repeated_recovery_does_not_recount_stop[offline],,待复验,,重复恢复不重复计数,三轮新增157,保留,P1-02 P1-04,,另加多线程、重试和未清任务
+H05,原六文件,tests/soak/test_alarm_clock.py::test_repeated_recovery_does_not_recount_stop[malformed],,待复验,,重复恢复不重复计数,三轮新增157,保留,P1-02 P1-04,,另加多线程、重试和未清任务
+H06,原六文件,tests/soak/test_alarm_clock.py::test_alarm_closes_all_automatic_entries[A2000003],,待复验,,自动入口拦截,三轮新增157,保留,P0-02 P1-03,,沿用端口调用计数，另测检查进行中
+H06,原六文件,tests/soak/test_alarm_clock.py::test_alarm_closes_all_automatic_entries[H1],,待复验,,自动入口拦截,三轮新增157,保留,P0-02 P1-03,,沿用端口调用计数，另测检查进行中
+H07,原六文件,tests/soak/test_alarm_clock.py::test_h1_read_requires_immediate_software_command[4999ms],,待复验,,H1 当轮软件急停,三轮新增157,保留,P0-01,,保留立即发命令和时钟边界
+H07,原六文件,tests/soak/test_alarm_clock.py::test_h1_read_requires_immediate_software_command[5000ms],,待复验,,H1 当轮软件急停,三轮新增157,保留,P0-01,,保留立即发命令和时钟边界
+H07,原六文件,tests/soak/test_alarm_clock.py::test_h1_read_requires_immediate_software_command[rollback],,待复验,,H1 当轮软件急停,三轮新增157,保留,P0-01,,保留立即发命令和时钟边界
+H08,原六文件,tests/soak/test_alarm_clock.py::test_new_h1_during_hardware_lock_still_requires_software_stop,,待复验,,硬件锁定后升级 H1,三轮新增157,保留,P1-02,,保留升级后只补一次
+G01,原六文件,tests/soak/test_publicity_handover.py::test_reminder_replaces_only_accepted_channels[True-True],,待复验,,四种接替组合,原82,保留,P1-07 P1-08,,保留工时断言，另查残留旧通道
+G01,原六文件,tests/soak/test_publicity_handover.py::test_reminder_replaces_only_accepted_channels[True-False],,待复验,,四种接替组合,原82,保留,P1-07 P1-08,,保留工时断言，另查残留旧通道
+G01,原六文件,tests/soak/test_publicity_handover.py::test_reminder_replaces_only_accepted_channels[False-True],,待复验,,四种接替组合,原82,保留,P1-07 P1-08,,保留工时断言，另查残留旧通道
+G01,原六文件,tests/soak/test_publicity_handover.py::test_reminder_replaces_only_accepted_channels[False-False],,待复验,,四种接替组合,原82,保留,P1-07 P1-08,,保留工时断言，另查残留旧通道
+,原六文件,tests/soak/test_publicity_handover.py::test_reminder_before_prior_receipt_is_unknown,,待复验,,,,,,,
+G02,原六文件,tests/soak/test_publicity_handover.py::test_uncertain_replacement_is_not_known_worken,,待复验,,回拨与未知时长,原82,保留,P1-07,,原回拨注入点与新用例不同
+G03,原六文件,tests/soak/test_publicity_handover.py::test_stop_while_reminder_motion_is_pending,,待复验,,提醒挂起时抢停,原82,保留,P0-04 P1-01 P1-07,,核 2000 ms，另测迟到补停失败
+G04,原六文件,tests/soak/test_publicity_handover.py::test_virtual_eight_hours_of_repeated_handover[1f],,待复验,,双站虚拟八小时交接,原82,保留,P1-07,,复用逐小时累计、2880 轮、无积压
+G04,原六文件,tests/soak/test_publicity_handover.py::test_virtual_eight_hours_of_repeated_handover[8f],,待复验,,双站虚拟八小时交接,原82,保留,P1-07,,复用逐小时累计、2880 轮、无积压
+G05,原六文件,tests/soak/test_publicity_handover.py::test_green_partial_after_reminder_does_not_resettle_red[uninterrupted-1f],,待复验,,接替后切绿,三轮新增157,保留,P1-07 P1-08,,保留双受理和未提醒对照，另加旧单通道接替
+G05,原六文件,tests/soak/test_publicity_handover.py::test_green_partial_after_reminder_does_not_resettle_red[uninterrupted-8f],,待复验,,接替后切绿,三轮新增157,保留,P1-07 P1-08,,保留双受理和未提醒对照，另加旧单通道接替
+G05,原六文件,tests/soak/test_publicity_handover.py::test_green_partial_after_reminder_does_not_resettle_red[replaced-1f],,待复验,,接替后切绿,三轮新增157,保留,P1-07 P1-08,,保留双受理和未提醒对照，另加旧单通道接替
+G05,原六文件,tests/soak/test_publicity_handover.py::test_green_partial_after_reminder_does_not_resettle_red[replaced-8f],,待复验,,接替后切绿,三轮新增157,保留,P1-07 P1-08,,保留双受理和未提醒对照，另加旧单通道接替
+A04,联合专项，显式执行,tests/scenarios/check_audit_recovery.py::test_cold_queue_link[round18-1f],,待复验,,双站结案新进程读,三轮新增157,保留,P1-13,P1-11 P1-12,合法缺回执必须存在键且值为空
+A04,联合专项，显式执行,tests/scenarios/check_audit_recovery.py::test_cold_queue_link[round18-8f],,待复验,,双站结案新进程读,三轮新增157,保留,P1-13,P1-11 P1-12,合法缺回执必须存在键且值为空
+A04,联合专项，显式执行,tests/scenarios/check_audit_recovery.py::test_cold_queue_link[round11-1f],,待复验,,双站结案新进程读,三轮新增157,保留,P1-13,P1-11 P1-12,合法缺回执必须存在键且值为空
+A04,联合专项，显式执行,tests/scenarios/check_audit_recovery.py::test_cold_queue_link[round11-8f],,待复验,,双站结案新进程读,三轮新增157,保留,P1-13,P1-11 P1-12,合法缺回执必须存在键且值为空
+A04,联合专项，显式执行,tests/scenarios/check_audit_recovery.py::test_cold_queue_link[no-receipt-1f],,待复验,,双站结案新进程读,三轮新增157,保留,P1-13,P1-11 P1-12,合法缺回执必须存在键且值为空
+A04,联合专项，显式执行,tests/scenarios/check_audit_recovery.py::test_cold_queue_link[no-receipt-8f],,待复验,,双站结案新进程读,三轮新增157,保留,P1-13,P1-11 P1-12,合法缺回执必须存在键且值为空
+A05,联合专项，显式执行,tests/scenarios/check_audit_recovery.py::test_cold_read_isolated_from_write_redaction[review],,待复验,,隔离写入和读取脱敏,三轮新增157,保留,P1-14,,按 review 与 resolution 分开跟踪
+A05,联合专项，显式执行,tests/scenarios/check_audit_recovery.py::test_cold_read_isolated_from_write_redaction[resolution],,待复验,,隔离写入和读取脱敏,三轮新增157,保留,P1-13,,按 review 与 resolution 分开跟踪
+A06,联合专项，显式执行,tests/scenarios/check_audit_recovery.py::test_borrowed_receipt_never_grants_trust[append-queue_resolution],,待复验,,借用回执伪造,三轮新增157,保留,P1-13,,普通写入与历史行均不得借用
+A06,联合专项，显式执行,tests/scenarios/check_audit_recovery.py::test_borrowed_receipt_never_grants_trust[append-review_ack],,待复验,,借用回执伪造,三轮新增157,保留,P1-14,,普通写入与历史行均不得借用
+A06,联合专项，显式执行,tests/scenarios/check_audit_recovery.py::test_borrowed_receipt_never_grants_trust[legacy-queue_resolution],,待复验,,借用回执伪造,三轮新增157,保留,P1-13,,普通写入与历史行均不得借用
+A06,联合专项，显式执行,tests/scenarios/check_audit_recovery.py::test_borrowed_receipt_never_grants_trust[legacy-review_ack],,待复验,,借用回执伪造,三轮新增157,保留,P1-14,,普通写入与历史行均不得借用
+A07,联合专项，显式执行,tests/scenarios/check_audit_recovery.py::test_queue_failure_preserves_retry_and_all_tables,,待复验,,结案事务中断,三轮新增157,保留,,P1-12,503 后票和库不变，再试可结案
+A08,联合专项，显式执行,tests/scenarios/check_audit_recovery.py::test_review_failure_is_atomic_and_retryable[collision],,待复验,,确认冲突和拒写回滚,三轮新增157,保留,P1-14,P1-15,保留首次 409 与 503、待复核统计
+A08,联合专项，显式执行,tests/scenarios/check_audit_recovery.py::test_review_failure_is_atomic_and_retryable[write],,待复验,,确认冲突和拒写回滚,三轮新增157,保留,P1-14,P1-15,保留首次 409 与 503、待复核统计
+A09,联合专项，显式执行,tests/scenarios/check_audit_recovery.py::test_cold_review_keeps_verified_id,,待复验,,复核原值重启,三轮新增157,保留,P1-14,P1-15 P2-08,保留正常已确认对照
+A10,联合专项，显式执行,tests/scenarios/check_audit_recovery.py::test_conflicting_review_metadata_cannot_confirm_duplicate,,待复验,,复核正文冲突,三轮新增157,保留,P1-14,,沿用重试 409，另补视图一致性
+A11,联合专项，显式执行,tests/scenarios/check_audit_recovery.py::test_invalid_ack_metadata_cannot_confirm_duplicate[empty],,待复验,,复核正文不可用,审计追加8,保留,P1-14,,空对象、损坏、数组均不补造
+A11,联合专项，显式执行,tests/scenarios/check_audit_recovery.py::test_invalid_ack_metadata_cannot_confirm_duplicate[broken],,待复验,,复核正文不可用,审计追加8,保留,P1-14,,空对象、损坏、数组均不补造
+A11,联合专项，显式执行,tests/scenarios/check_audit_recovery.py::test_invalid_ack_metadata_cannot_confirm_duplicate[list],,待复验,,复核正文不可用,审计追加8,保留,P1-14,,空对象、损坏、数组均不补造
+A12,联合专项，显式执行,tests/scenarios/check_audit_recovery.py::test_nonstandard_review_id_is_idempotent,,待复验,,非系统编号幂等,审计追加8,保留,P1-14,,无人工改库，首次及重试 200
+A13,联合专项，显式执行,tests/scenarios/check_audit_recovery.py::test_unknown_storage_column_is_not_public,,待复验,,扩展列隐私,三轮新增157,保留,P1-14,P1-15,同时核对键和值，主键不含探针
+A14,联合专项，显式执行,tests/scenarios/check_audit_recovery.py::test_conflicting_queue_reference_has_no_silent_exemption[round_id-13812345678a4fff8fffffffffffffff-[\u5df2\u8131\u654f]a4fff8fffffffffffffff],,待复验,,结案正文冲突,三轮新增157,保留,P1-13 P1-14,,四出口精确等于脱敏正文，不能缺键或置空
+A14,联合专项，显式执行,tests/scenarios/check_audit_recovery.py::test_conflicting_queue_reference_has_no_silent_exemption[prior_audit_event_id-evt_b13812345678-evt_b[\u5df2\u8131\u654f]],,待复验,,结案正文冲突,三轮新增157,保留,P1-13 P1-14,,四出口精确等于脱敏正文，不能缺键或置空
+A15,联合专项，显式执行,tests/scenarios/check_audit_recovery.py::test_conflicting_queue_receipt[forged-pair],,待复验,,仅改结案旁证,审计追加8,保留,P1-13 P1-14,,先确认原值，再分别验证冲突、合法空值、坏格式
+A15,联合专项，显式执行,tests/scenarios/check_audit_recovery.py::test_conflicting_queue_receipt[phantom-prior],,待复验,,仅改结案旁证,审计追加8,保留,P1-13 P1-14,,先确认原值，再分别验证冲突、合法空值、坏格式
+A15,联合专项，显式执行,tests/scenarios/check_audit_recovery.py::test_conflicting_queue_receipt[invalid-prior],,待复验,,仅改结案旁证,审计追加8,保留,P1-13 P1-14,,先确认原值，再分别验证冲突、合法空值、坏格式
+A16,联合专项，显式执行,tests/scenarios/check_audit_recovery.py::test_conflicting_review_receipt,,待复验,,仅改复核旁证,审计追加8,保留,P1-14,,核主键与引用，补跨视图一致性
+,联合专项，显式执行,tests/scenarios/check_audit_recovery.py::test_standalone_dashboard_rejects_unbound_or_foreign_site[],,待复验,,,,,,,
+,联合专项，显式执行,tests/scenarios/check_audit_recovery.py::test_standalone_dashboard_rejects_unbound_or_foreign_site[other],,待复验,,,,,,,
+,联合专项，显式执行,tests/scenarios/check_dual_site_queue.py::test_offline_window_delivery[api-site0-1-2],,待复验,,,,,,,
+,联合专项，显式执行,tests/scenarios/check_dual_site_queue.py::test_offline_window_delivery[api-site1-8-3],,待复验,,,,,,,
+,联合专项，显式执行,tests/scenarios/check_dual_site_queue.py::test_offline_window_delivery[manual-site0-1-2],,待复验,,,,,,,
+,联合专项，显式执行,tests/scenarios/check_dual_site_queue.py::test_offline_window_delivery[manual-site1-8-3],,待复验,,,,,,,
+,联合专项，显式执行,tests/soak/check_compensation_shutdown.py::test_shutdown_retries_active_motion_after_failed_compensation,,待复验,,,,,,,
+,长稳中断,tests/soak/test_soak_8h.py::test_critical2_per_channel_shutdown_on_hal_error_and_false_receipt,,待复验,,,,,,,
