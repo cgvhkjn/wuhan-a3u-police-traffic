@@ -180,3 +180,52 @@ def test_reused_tracker_isolates_site_and_calibration_even_if_services_alternate
     assert not _crossings(first, [(50, 42)], start=13_350)
     assert not _crossings(second, [(50, 58)], start=13_400)
     assert _crossings(second, [(50, 42)], start=13_450) == [(13_450, "target")]
+
+
+class _ForwardingTracker:
+    def __init__(self):
+        self.inner = SimpleTracker()
+
+    def update(self, detections, now_ms):
+        return self.inner.update(detections, now_ms)
+
+
+@pytest.mark.parametrize("transition", ["1f-to-8f", "new-site", "new-line"])
+def test_update_only_tracker_requires_a_new_instance_after_scene_change(transition):
+    if transition == "1f-to-8f":
+        origin = load_scene_config(_SITES / "jiangan_1f_ramp_junction_sim.yaml")
+        destination = load_scene_config(_SITES / "jiangan_8f_hall_sim.yaml")
+        before, on_line = (200, 382), (200, 390)
+        first, second = (200, 426), (200, 410)
+        lane_id = "hall_8f_sim_lane_main"
+    else:
+        origin = _scene()
+        destination = _scene(site="B") if transition == "new-site" else _scene(line_y=52)
+        before, on_line = (50, 42), (50, 50)
+        first, second = (50, 58), (50, 42)
+        lane_id = "target"
+
+    tracker = _ForwardingTracker()
+    service = _service(origin, tracker)
+    assert not _crossings(service, [before] + [on_line] * 65)
+
+    with pytest.raises(ValueError, match="新.*跟踪器"):
+        _service(destination, tracker)
+    service.close()
+    del service
+    with pytest.raises(ValueError, match="新.*跟踪器"):
+        _service(destination, tracker)
+
+    fresh_service = _service(destination, _ForwardingTracker())
+    assert not _crossings(fresh_service, [first], start=13_300)
+    assert _crossings(fresh_service, [second], start=13_350) == [(13_350, lane_id)]
+
+
+def test_update_only_tracker_can_reuse_equal_calibration():
+    tracker = _ForwardingTracker()
+    scene = _scene()
+    assert not _crossings(_service(scene, tracker), [(50, 42)])
+    equivalent = replace(scene)
+    assert _crossings(_service(equivalent, tracker), [(50, 58)], start=10_050) == [
+        (10_050, "target")
+    ]

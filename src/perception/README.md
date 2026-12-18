@@ -76,8 +76,14 @@ orchestrator = build_orchestrator_from_files(
 
 ## 跨点位迁移（04-12）
 
-只替换 `SceneConfig` 中的车道多边形、许可方向、停止线与区域配置，判定逻辑不变。
-`load_scene_config()` 支持 YAML/JSON；点位配置由简浩在 `configs/sites/` 维护。
+使用新 `SceneConfig` 装配 `PerceptionService`。`load_scene_config()` 支持 YAML/JSON，
+点位配置由简浩在 `configs/sites/` 维护。
+
+内置 `SimpleTracker` 在站点或标定变化时自动清除旧轨迹。外接 `TrackerPort` 实例
+首次接入时绑定完整 `SceneConfig`，切换站点或标定时须创建新的跟踪器实例。
+旧服务关闭后，仍存活的跟踪器保留绑定。跨场景装配时会抛出 `ValueError`。
+外接跟踪器须支持 Python 弱引用，这样跟踪器销毁后绑定会自动释放。若实现定义了
+`__slots__` 且基类不支持弱引用，在 `__slots__` 中加入 `"__weakref__"`。
 
 ## 本地测试
 

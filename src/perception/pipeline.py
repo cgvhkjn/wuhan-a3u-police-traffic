@@ -24,7 +24,7 @@ from .detection import DetectorPort, MockDetector, filter_anonymous_detections
 from .events import EventJudger, lamp_phase_from_detections
 from .flow import FlowAggregator
 from .timing import OfflineTimingAdvisor
-from .tracking import SimpleTracker, TrackerPort
+from .tracking import SimpleTracker, TrackerPort, bind_external_tracker
 from .types import Detection, Frame
 
 # 8 小时压测内存有界化：待取事件队列上限（满时丢弃最旧）。
@@ -55,11 +55,13 @@ class PerceptionService(OfflineTimingAdvisor):
         self.scene = scene
         self.source = source or MockFrameSource()
         self.detector = detector or MockDetector()
-        self.tracker = tracker or SimpleTracker()
         if judger is not None and judger.scene != scene:
             raise ValueError("事件判定器的标定与感知服务不一致")
         if flow is not None and flow.scene != scene:
             raise ValueError("车流聚合器的标定来源与感知服务不一致")
+        self.tracker = tracker if tracker is not None else SimpleTracker()
+        if not isinstance(self.tracker, SimpleTracker):
+            bind_external_tracker(self.tracker, scene)
         self.judger = judger or EventJudger(scene)
         self.flow = flow or FlowAggregator(scene)
         self.lamp_provider = lamp_provider
@@ -92,10 +94,12 @@ class PerceptionService(OfflineTimingAdvisor):
             self.scene.min_confidence,
         )
         with self._lock:
-            if isinstance(self.tracker, SimpleTracker):
-                pairs = self.tracker.update_for_scene(self.scene, detected, current.timestamp_ms)
+            tracker = self.tracker
+            if isinstance(tracker, SimpleTracker):
+                pairs = tracker.update_for_scene(self.scene, detected, current.timestamp_ms)
             else:
-                pairs = self.tracker.update(detected, current.timestamp_ms)
+                bind_external_tracker(tracker, self.scene)
+                pairs = tracker.update(detected, current.timestamp_ms)
 
             lamp: LampPhase | None = None
             if self.lamp_provider is not None:
