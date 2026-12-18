@@ -78,13 +78,48 @@ class A3UAudioAdapter:
             self._guard.audio_poll_interval_sec,
             monotonic_fn=monotonic_fn,
         )
+        self._status_gate.bind(self._client, self._get_status_url, 1.000001)
         self._lock = threading.Lock()
+        self._play_epoch = 0
+        self._online_epochs: OrderedDict[str, int | None] = OrderedDict()
+        self._stopping = 0
         self._statuses: OrderedDict[str, TTSStatus] = OrderedDict()
         self._pending_polls: dict[str, object] = {}
         # 仅用于拦截同一请求的离线回退。请求号不能充当设备的播放追踪号。
         self._unconfirmed_tts: OrderedDict[str, None] = OrderedDict()
         self._latest_probe: object | None = None
         self._audio_healthy: bool | None = None
+
+    def _play_ticket(self) -> int | None:
+        """停止期间拒绝新请求。播放前的慢核验不持锁。"""
+        with self._lock:
+            return None if self._stopping else self._play_epoch
+
+    def _submit_audio(self, epoch: int | None, url: str, payload: dict) -> RpcResponse | None:
+        """在提交边界复查代次。已进入传输的请求仍需按真实回执结算。"""
+        def commit() -> bool:
+            # 此处为提交线性化点。网络收发不占用停止锁。
+            with self._lock:
+                if self._stopping or epoch != self._play_epoch:
+                    return False
+                if self._hall and url == self._play_media_url:
+                    return self._hall.authorize_play(payload["file_name"], payload["trace_id"])
+                return True
+
+        return self._client.post_guarded(url, payload, commit)
+
+    def _stop_audio(self, url: str, payload: dict) -> RpcResponse:
+        """先作废旧请求，再发停音。失败或并发停止也不能恢复旧请求。"""
+        with self._lock:
+            self._play_epoch += 1
+            if self._hall:
+                self._hall.invalidate()
+            self._stopping += 1
+        try:
+            return self._client.post_json(url, payload)
+        finally:
+            with self._lock:
+                self._stopping -= 1
 
     def play_tts(
         self,
@@ -93,6 +128,7 @@ class A3UAudioAdapter:
         domain: str = "wuhan_traffic",
     ) -> tuple[bool, str]:
         """联网 TTS 播报，返回 (is_accepted, actual_trace_id)。"""
+        epoch = self._play_ticket()
         cleaned = text.strip()
         # 编排在没有离线文件时仍可能尝试 TTS，离线站点禁止向公网通道降级。
         if not cleaned or not self._tts_online:
@@ -108,10 +144,39 @@ class A3UAudioAdapter:
             "trace_id": trace_id,
             "is_interrupted": True,
         }
-        resp = self._client.post_json(self._play_tts_url, payload)
+        with self._lock:
+            self._online_epochs[trace_id] = epoch
+            self._online_epochs.move_to_end(trace_id)
+            if len(self._online_epochs) > _MAX_CACHED_TRACES:
+                self._online_epochs.popitem(last=False)
+        resp = self._submit_audio(epoch, self._play_tts_url, payload)
+        if resp is None:
+            # 防止编排把被抢占的在线请求重发为离线播报。
+            return False, _UNCONFIRMED
         return self._parse_tts_submit_response(resp.ok, resp.data, trace_id, online=True)
 
+    def action_media_ready(self, action_id: str, file_name: str) -> bool:
+        """同步动作预检。仅把本站审核过的动作和文件组合交给本次播放。"""
+        if self._hall is None:
+            return False
+        self._hall.record_preflight("")
+        self._hall.grant("", "")
+        if self._hall.actions.get(action_id) != file_name or not self.media_ready(file_name):
+            return False
+        return bool(self._hall.grant(file_name, f"action:{action_id}"))
+
     def media_ready(self, file_name: str) -> bool:
+        """动作前保存同一同步调用链的预检结果，最终核验不产生新授权。"""
+        generation = self._hall.generation if self._hall else None
+        ready = self._check_media(file_name)
+        if self._hall:
+            ready = ready and self._hall.generation is generation
+            self._hall.record_preflight(file_name if ready else "")
+            if not ready:
+                self._hall.revoke(file_name)
+        return ready
+
+    def _check_media(self, file_name: str) -> bool:
         """供同步执行器在动作前检查当次文件。每次询问 HDU，绝不触发播放或复用健康状态。"""
         if not valid_media_name(file_name) or not callable(self._media_ready):
             return False
@@ -130,17 +195,20 @@ class A3UAudioAdapter:
         domain: str = "wuhan_traffic",
     ) -> tuple[bool, str]:
         """离线音频文件播报（无 Wi-Fi 首选），返回 (is_accepted, actual_trace_id)。"""
+        epoch = self._play_ticket()
         cleaned = file_name.strip()
-        if not cleaned:
+        if epoch is None or not cleaned or not trace_id.strip():
             return False, trace_id
         # execute_unit 在在线播报返回 False 时会用原请求号回退，受理不明时禁止重播。
         with self._lock:
             if trace_id in self._unconfirmed_tts:
                 return False, _UNCONFIRMED
+            if self._online_epochs.get(trace_id, epoch) != epoch:
+                return False, trace_id
 
-        if not self.media_ready(cleaned):
-            return False, trace_id
-        if self._hall and not self._hall.authorize_play(cleaned, trace_id.strip()):
+        if not self._check_media(cleaned):
+            if self._hall:
+                self._hall.revoke(cleaned)
             return False, trace_id
 
         payload: dict[str, Any] = {
@@ -150,7 +218,9 @@ class A3UAudioAdapter:
             "trace_id": trace_id,
             "is_interrupted": True,
         }
-        resp = self._client.post_json(self._play_media_url, payload)
+        resp = self._submit_audio(epoch, self._play_media_url, payload)
+        if resp is None:
+            return False, trace_id
         return self._parse_tts_submit_response(resp.ok, resp.data, trace_id)
 
     def _remember_status_locked(self, trace: str, status: TTSStatus) -> None:
@@ -201,7 +271,7 @@ class A3UAudioAdapter:
         if not normalized_trace:
             return True
 
-        resp = self._client.post_json(self._stop_tts_url, {"trace_id": normalized_trace})
+        resp = self._stop_audio(self._stop_tts_url, {"trace_id": normalized_trace})
         if resp.status_code == 200:
             with self._lock:
                 self._remember_status_locked(normalized_trace, TTSStatus.STOP)
@@ -210,7 +280,7 @@ class A3UAudioAdapter:
 
     def stop_hal_audio(self) -> bool:
         """停止 HAL 底层所有正在播放的音频（急停/强制停止兜底）。"""
-        resp = self._client.post_json(self._hal_stop_url, {})
+        resp = self._stop_audio(self._hal_stop_url, {})
         if not resp.ok or resp.data.get("is_success") is not True:
             return False
         with self._lock:
@@ -232,7 +302,10 @@ class A3UAudioAdapter:
         pkg_name: str = "",
     ) -> bool:
         """通过 HAL 通道直接播放离线音频（官方字段名为 channles，.pcm 必传声道与采样率）。"""
+        epoch = self._play_ticket()
         cleaned_name = file_name.strip()
+        if self._hall is not None or self._require_offline_media:
+            return False
         if not cleaned_name:
             return False
         if cleaned_name.lower().endswith(".pcm") and (channels <= 0 or samplerate <= 0):
@@ -248,7 +321,9 @@ class A3UAudioAdapter:
             "channles": int(channels),  # 官方 AimDK V3.3 协议字面拼写
             "samplerate": int(samplerate),
         }
-        resp = self._client.post_json(self._hal_play_url, payload)
+        resp = self._submit_audio(epoch, self._hal_play_url, payload)
+        if resp is None:
+            return False
         return resp.ok and resp.data.get("is_success") is True
 
     def get_system_volume(self) -> int | None:
@@ -291,7 +366,7 @@ class A3UAudioAdapter:
             return False
         with self._lock:
             if not self._status_gate.try_acquire():
-                return self._audio_healthy is True
+                return self._status_gate.owns_latest() and self._audio_healthy is True
             token = self._latest_probe = object()
 
         resp = self._client.post_json(self._get_status_url, {"trace_id": _HEALTH_PROBE_TRACE_ID})

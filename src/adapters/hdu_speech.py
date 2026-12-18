@@ -68,10 +68,15 @@ class HduSpeechClient:
         site = self.hall.site_id
         if not site:
             return {}
-        response = self._client.post_json(self._base + route, {"site_id": site, **data})
+        data.setdefault("request_id", uuid.uuid4().hex)
+        envelope = {k: data[k] for k in ("purpose", "request_id")}
+        envelope["site_id"] = site
+        response = self._client.post_json(self._base + route, {**data, **envelope})
         if not response.ok or not isinstance(response.data, dict):
             return {}
-        return response.data if response.data.get("site_id") == site else {}
+        if any(response.data.get(k) != v for k, v in envelope.items()):
+            return {}
+        return response.data
 
     def media_ready(self, name: str) -> bool:
         """两端按各自清单独立判定用途，并核对文件、用途和完整文档集合。"""
@@ -79,7 +84,7 @@ class HduSpeechClient:
         if not purpose:
             return False
         docs = self.hall.document_ids(name)
-        request_id = self.hall.call_id(name) if purpose == "queue" else ""
+        request_id = self.hall.call_id(name) if purpose == "queue" else uuid.uuid4().hex
         if purpose == "queue" and not request_id:
             return False
         reply = self._post(
@@ -93,17 +98,18 @@ class HduSpeechClient:
 
     def health_check(self) -> bool:
         """由实际制备节点检查音频目录与共用素材。"""
-        return self._post("/health").get("ready") is True
+        return self._post("/health", purpose="health").get("ready") is True
 
     def resolve_hall_answer_audio(self, result: HallQueryResult) -> str:
         """只提交解析所需字段，不跨机传送问答内容。"""
+        self.hall.grant("", "")
         expected = self.hall.select(result)
         if not expected or not self.hall.site_id:
             return ""
         docs = self.hall.document_ids(expected)
         source = "" if result.needs_human_review else self.hall.answer_source(result)
         data = self._post(
-            "/hall", docs=docs, selected_doc_id=source,
+            "/hall", purpose=self.hall.purpose(expected), docs=docs, selected_doc_id=source,
             matched_doc_ids=result.matched_doc_ids,
             needs_human_review=result.needs_human_review,
             offline_audio_file=result.offline_audio_file,
@@ -113,7 +119,7 @@ class HduSpeechClient:
             or data.get("selected_doc_id") != source
         ):
             return ""
-        return expected
+        return self.hall.grant(expected, self.hall.purpose(expected))
 
     def prepare_queue_call_audio(
         self,
@@ -126,16 +132,18 @@ class HduSpeechClient:
         request_id = uuid.uuid4().hex
         self.hall.begin_call(record.ticket_no, request_id)
         data = self._post(
-            "/queue", ticket=record.ticket_no, window=record.window_id,
+            "/queue", purpose="queue", ticket=record.ticket_no, window=record.window_id,
             label=window_label, hint=direction_hint, request_id=request_id,
         )
         name = data.get("name")
         if (
             data.get("request_id") != request_id or not isinstance(name, str)
-            or not re.fullmatch(r"queue/call_[0-9a-f]{32}\.wav", name)
+            or name != f"queue/call_{request_id}.wav"
+            or data.get("ticket") != record.ticket_no or data.get("window") != record.window_id
         ):
             return ""
-        return self.hall.finish_call(record.ticket_no, request_id, name)
+        current = self.hall.finish_call(record.ticket_no, request_id, name)
+        return self.hall.grant(current, "queue")
 
 
 def create_hdu_server(
@@ -157,21 +165,30 @@ def create_hdu_server(
     if actual != assets.windows:
         raise ValueError("HDU 窗口表与资产站点不一致")
 
+    if assets.simulation_only and not IPv4Address(address[0]).is_loopback:
+        raise ValueError("未审核的模拟素材仅可用于本机回环")
+    recent: dict[str, None] = {}
+
     def dispatch(route: str, data: dict[str, Any]) -> dict[str, Any]:
-        if data.get("site_id") != site:
+        request_id = data.get("request_id")
+        if (
+            data.get("site_id") != site or not isinstance(request_id, str)
+            or not re.fullmatch("[0-9a-f]{32}", request_id)
+        ):
             return {"ready": False, "name": ""}
         if route == "/health":
-            return {"ready": assets.health_check()}
+            if data.get("purpose") != "health":
+                return {"ready": False}
+            return {"ready": assets.health_check(), "purpose": "health"}
         if route == "/ready":
             name = data["name"]
             purpose = assets.hall.purpose(name)
-            if not purpose or data.get("purpose", purpose) != purpose:
+            if not purpose or data.get("purpose") != purpose:
                 return {"ready": False}
-            request_id = assets.hall.call_id(name) if purpose == "queue" else ""
-            if data.get("request_id", "") != request_id or (purpose == "queue" and not request_id):
+            if purpose == "queue" and assets.hall.call_id(name) != request_id:
                 return {"ready": False}
             docs = assets.hall.document_ids(name)
-            if data.get("docs", []) != docs:
+            if data.get("docs") != docs:
                 return {"ready": False}
             return {
                 "ready": assets.media_ready(name), "name": name, "purpose": purpose,
@@ -179,7 +196,10 @@ def create_hdu_server(
             }
         if route == "/hall":
             human = data["needs_human_review"]
-            selected = data.get("selected_doc_id", "")
+            selected = data.get("selected_doc_id")
+            purpose = "fallback" if human else "answer"
+            if data.get("purpose") != purpose or (not human and not selected):
+                return {"name": ""}
             if type(human) is not bool or not isinstance(selected, str):
                 return {"name": ""}
             result = HallQueryResult(
@@ -196,11 +216,13 @@ def create_hdu_server(
             if not name or data.get("docs") != docs:
                 return {"name": ""}
             source = "" if human else assets.hall.answer_source(result)
-            return {"name": name, "docs": docs, "selected_doc_id": source}
+            return {"name": name, "docs": docs, "selected_doc_id": source, "purpose": purpose}
         if route == "/queue":
-            request_id = data.get("request_id", "")
-            if not isinstance(request_id, str) or not re.fullmatch("[0-9a-f]{32}", request_id):
+            if data.get("purpose") != "queue" or request_id in recent:
                 return {"name": ""}
+            recent[request_id] = None
+            if len(recent) > 4096:
+                recent.pop(next(iter(recent)))
             win = approved[data["window"]]
             if (data["label"], data["hint"]) != (win.label, win.direction_hint):
                 return {"name": ""}
@@ -210,7 +232,10 @@ def create_hdu_server(
             )
             text = format_queue_speech(record.ticket_no, win.label, win.direction_hint)
             name = assets.prepare_call(record, win.label, win.direction_hint, text, request_id)
-            return {"name": name, "request_id": request_id}
+            return {
+                "name": name, "purpose": "queue", "ticket": record.ticket_no,
+                "window": win.window_id,
+            }
         raise ValueError("未知请求")
 
     class Handler(BaseHTTPRequestHandler):
@@ -235,6 +260,8 @@ def create_hdu_server(
                     raise ValueError
                 result = dispatch(self.path, data)
                 result["site_id"] = site
+                if "purpose" in result:
+                    result["request_id"] = data["request_id"]
             except (ValueError, TypeError, KeyError, RecursionError):
                 self.send_error(400)
                 return

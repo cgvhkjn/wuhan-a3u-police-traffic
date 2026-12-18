@@ -8,6 +8,7 @@ A1 仅使用本站明确登记的文档录音。B2 在 clips/ 下按原文存放
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import re
@@ -42,17 +43,22 @@ def valid_media_name(name: str) -> bool:
     )
 
 
-def _wav_size(reader: wave.Wave_read, size: int) -> int:
-    """校验固定 44 字节头和实际数据长度，不能仅凭头部声明接受截断文件。"""
-    n = reader.getnframes()
-    if (
-        reader.getparams()[:3] != (1, 2, 16000)
-        or reader.getcomptype() != "NONE"
-        or n <= 0
-        or size != 44 + 2 * n
-    ):
-        raise ValueError("需要标准 16 kHz、16 bit、单声道 WAV")
-    return n
+def _pcm(data: bytes, wav: bool) -> bytes:
+    """严格核对标准 PCM16 文件头和完整采样区。"""
+    if wav:
+        size = len(data) - 44
+        header = struct.pack(
+            "<4sI4s4sIHHIIHH4sI", b"RIFF", size + 36, b"WAVE", b"fmt ", 16,
+            1, 1, 16000, 32000, 2, 16, b"data", size,
+        )
+        if data[:44] != header:
+            raise ValueError("音频头与实际数据不符")
+        data = data[44:]
+    elif data.startswith((b"RIFF", b"OggS", b"ID3", b"fLaC")):
+        raise ValueError("裸采样不能带容器头")
+    if not data or len(data) % 2:
+        raise ValueError("采样不完整")
+    return data
 
 
 def format_queue_speech(ticket: str, label: str, hint: str) -> str:
@@ -69,6 +75,14 @@ _DEFAULT_ACTION_AUDIO = {
     "traffic_stop_publicity": "traffic_red_publicity.pcm",
     "traffic_go_publicity": "traffic_green_publicity.pcm",
     "helmet_reminder": "helmet_reminder.pcm",
+}
+
+
+_MOTION_ROOT = "/agibot/data/resources/default/motion/"
+_DEFAULT_MOTIONS = {
+    _MOTION_ROOT + "stop_gesture.mcap": "traffic_stop_publicity",
+    _MOTION_ROOT + "go_gesture.mcap": "traffic_go_publicity",
+    _MOTION_ROOT + "remind_gesture.mcap": "helmet_reminder",
 }
 
 
@@ -107,6 +121,8 @@ class HallAudioManifest:
         self.names = frozenset(self.docs.values())
         self._calls: dict[str, tuple[str, str]] = {}
         self._call_lock = threading.Lock()
+        self._local = threading.local()
+        self._generation = object()
 
     @classmethod
     def from_site(
@@ -177,21 +193,72 @@ class HallAudioManifest:
             self._calls[ticket] = (request_id, name)
             return name
 
+    def invalidate(self) -> None:
+        """停音撤销本次装配各线程尚未使用的播放资格。"""
+        self._generation = object()
+
+    @property
+    def generation(self) -> object:
+        """返回当前装配的授权代次，用于跨慢调用复核。"""
+        return self._generation
+
+    def record_preflight(self, name: str) -> None:
+        """仅记录预检结果，不能凭文件名直接播放。"""
+        self._local.checked = (self._generation, name)
+
+    def revoke(self, name: str) -> None:
+        """旧文件的核验失败不得撤销新一轮的有效授权。"""
+        grant = getattr(self._local, "grant", None)
+        if grant and grant[1] == name:
+            self._local.grant = None
+
+    def admit_motion(self, motion: str, offline: bool) -> bool:
+        """旧编排只传文件名。提交动作时再用独立的动作资源表交叉比对。"""
+        generation, checked = getattr(self._local, "checked", (None, ""))
+        self._local.checked = (None, "")
+        if generation is not self._generation:
+            checked = ""
+        self._local.grant = None
+        action = _DEFAULT_MOTIONS.get(motion)
+        if not action:
+            return False
+        name = self.actions.get(action, "")
+        if any(name == path and action != key for key, path in _DEFAULT_ACTION_AUDIO.items()):
+            return False
+        if (offline or checked) and (not name or name != checked):
+            return False
+        return bool(self.grant(name, f"action:{action}"))
+
+    def grant(self, name: str, purpose: str) -> str:
+        """同步调用链仅保留一次核验结果。追踪号本身不能签发授权。"""
+        valid = name and self.purpose(name) == purpose
+        self._local.grant = (self._generation, name, purpose) if valid else None
+        return name if self._local.grant else ""
+
     def authorize_play(self, name: str, trace: str) -> bool:
-        """在最终核验后按业务追踪号限制用途，叫号产物只能由对应票号领取一次。"""
-        if trace.startswith("hall_qa_"):
-            return self.permits(name)
-        if trace.startswith("queue_"):
-            ticket, _, suffix = trace[6:].rpartition("_")
+        """消费同一同步调用链的授权。历史格式的追踪号仅作冲突检查。"""
+        purpose = self.purpose(name)
+        expected_grant = (self._generation, name, purpose)
+        if not purpose or getattr(self._local, "grant", None) != expected_grant:
+            return False
+        if purpose == "queue":
             with self._call_lock:
-                if not suffix or not name or self._calls.get(ticket, ("", ""))[1] != name:
+                for ticket, (_, path) in tuple(self._calls.items()):
+                    if path != name:
+                        continue
+                    if "_" in trace and trace.rpartition("_")[0] != f"queue_{ticket}":
+                        return False
+                    del self._calls[ticket]
+                    break
+                else:
                     return False
-                del self._calls[ticket]
-                return True
-        action = trace.rpartition("_")[0]
-        if action in self.actions:
-            return self.actions[action] == name
-        return name in self.actions.values()
+        elif "_" in trace:
+            prefix = trace.rpartition("_")[0]
+            expected = purpose[7:] if purpose.startswith("action:") else "hall_qa"
+            if prefix != expected:
+                return False
+        self._local.grant = None
+        return True
 
     @staticmethod
     def answer_source(result: HallQueryResult) -> str:
@@ -252,6 +319,11 @@ class OfflineSpeechAdapter:
         clips: Mapping[str, str] | None = None,
         synthesize: Callable[[str], bytes] | None = None,
         keep: int = 50,
+        reviewed_sha256: Mapping[str, str] | None = None,
+        inventory_version: str = "",
+        expected_version: str = "",
+        inventory_site: str = "",
+        simulation_only: bool = False,
         action_audio: Mapping[str, str] | None = None,
     ) -> None:
         if type(keep) is not int or keep < 1:
@@ -263,6 +335,14 @@ class OfflineSpeechAdapter:
         self._clips = dict(clips or {})
         self._synthesize = synthesize
         self._keep = keep
+        self._digests = dict(reviewed_sha256 or {})
+        self._approved = bool(
+            self._digests and expected_version.strip()
+            and inventory_version == expected_version and inventory_site.strip()
+        )
+        self._inventory_site = inventory_site
+        self.simulation_only = simulation_only is True and reviewed_sha256 is None
+        self._generated: dict[str, str] = {}
         self._lock = threading.Lock()
 
     def for_site(self, cfg: SiteConfig) -> OfflineSpeechAdapter:
@@ -306,43 +386,56 @@ class OfflineSpeechAdapter:
             return False
         return self._file_ready(name)
 
+    def _read_pcm(self, name: str) -> bytes:
+        """静态资产只信任外部审核摘要。动态叫号与制备时的原始采样比较。"""
+        path = self._path(name)
+        with path.open("rb") as stream:
+            size = os.fstat(stream.fileno()).st_size
+            if not 0 < size <= 32 * 1024 * 1024:
+                raise ValueError("音频长度无效")
+            data = stream.read(size + 1)
+            if len(data) != size:
+                raise ValueError("音频读取不完整")
+        pcm = _pcm(data, name.lower().endswith(".wav"))
+        if name.startswith("queue/"):
+            if hashlib.sha256(pcm).hexdigest() != self._generated.get(name):
+                raise ValueError("叫号产物失效")
+        elif not self.simulation_only:
+            if not self._approved or self.hall.site_id != self._inventory_site:
+                raise ValueError("缺少本站可信版本")
+            if hashlib.sha256(data).hexdigest() != self._digests.get(name):
+                raise ValueError("审核摘要缺失或不匹配")
+        return pcm
+
     def _file_ready(self, name: str) -> bool:
-        """内部校验也用于词干和发布前的暂存文件，不授予对外播放权限。"""
+        """校验文件结构与可信摘要，不授予播放权限。"""
         try:
-            path = self._path(name)
-            with path.open("rb") as stream:
-                size = os.fstat(stream.fileno()).st_size
-                if path.suffix.lower() == ".pcm":
-                    return size > 0 and size % 2 == 0
-                with wave.open(stream, "rb") as reader:
-                    n = _wav_size(reader, size)
-                    reader.setpos(n - 1)
-                    return len(reader.readframes(1)) == 2
+            self._read_pcm(name)
+            return True
         except _AUDIO_ERRORS:
             return False
 
     def resolve_hall_answer_audio(self, result: HallQueryResult) -> str:
         """仅返回本站已登记且当前仍可读取的问答素材。"""
         name = self.hall.select(result)
-        return name if self.media_ready(name) else ""
+        purpose = "fallback" if result.needs_human_review else "answer"
+        return self.hall.grant(name if self.media_ready(name) else "", purpose)
 
     def _clip(self, token: str) -> str:
         if not token or "/" in token or "\\" in token:
             raise ValueError("无效片段")
-        return self._clips.get(token, f"clips/{token}.wav")
+        name = self._clips.get(token, f"clips/{token}.wav")
+        if self.hall.purpose(name) or name.casefold().startswith("queue/"):
+            raise ValueError("词片不能复用业务录音")
+        return name
 
     def _join(self, tokens: list[str]) -> bytes:
         pcm = bytearray()
         for token in tokens:
-            path = self._path(self._clip(token))
-            with path.open("rb") as stream, wave.open(stream, "rb") as reader:
-                n = _wav_size(reader, os.fstat(stream.fileno()).st_size)
-                if len(pcm) + n * 2 > _MAX_PCM:
-                    raise ValueError("叫号音频超过一分钟")
-                chunk = reader.readframes(n)
-                if len(chunk) != n * 2:
-                    raise ValueError("片段数据不完整")
-                pcm.extend(chunk)
+            chunk = self._read_pcm(self._clip(token))
+            if len(pcm) + len(chunk) > _MAX_PCM:
+                raise ValueError("叫号音频超过一分钟")
+            pcm.extend(chunk)
         return bytes(pcm)
 
     def _queue_dir(self) -> Path:
@@ -354,6 +447,10 @@ class OfflineSpeechAdapter:
 
     def health_check(self) -> bool:
         """检查目录和共用词干，具体票号和窗口素材在制备时逐一核验。"""
+        if not self.simulation_only and (
+            not self._approved or self._inventory_site != self.hall.site_id
+        ):
+            return False
         try:
             return os.access(self._queue_dir(), os.W_OK) and (
                 self._synthesize is not None
@@ -362,22 +459,27 @@ class OfflineSpeechAdapter:
         except _AUDIO_ERRORS:
             return False
 
-    def _publish(self, pcm: bytes) -> str:
+    def _publish(self, pcm: bytes, request_id: str) -> str:
         """同目录临时写入，校验后原子发布。只清理本服务命名的历史叫号。"""
         folder = self._queue_dir()
-        name = f"queue/call_{uuid.uuid4().hex}.wav"
+        name = f"queue/call_{request_id}.wav"
         final = self.root / name
+        if final.exists():
+            return ""
         with tempfile.NamedTemporaryFile(dir=folder, suffix=".wav", delete=False) as tmp:
             staging = Path(tmp.name)
         try:
             with wave.open(str(staging), "wb") as output:
                 output.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
                 output.writeframes(pcm)
-            if not self._file_ready(f"queue/{staging.name}"):
+            if _pcm(staging.read_bytes(), True) != pcm:
                 raise ValueError("无法确认叫号音频落盘")
             # 清理失败时停止发布，避免每次失败仍多留一条无人使用的音频。
             self._prune(folder)
             staging.replace(final)
+            self._generated[name] = hashlib.sha256(pcm).hexdigest()
+            while len(self._generated) > self._keep:
+                self._generated.pop(next(iter(self._generated)))
         finally:
             staging.unlink(missing_ok=True)
         return name if self._file_ready(name) else ""
@@ -391,6 +493,7 @@ class OfflineSpeechAdapter:
         history.sort(key=lambda item: item.stat().st_mtime_ns, reverse=True)
         for old in history[self._keep - 1:]:
             old.unlink(missing_ok=True)
+            self._generated.pop(f"queue/{old.name}", None)
 
     def prepare_queue_call_audio(
         self,
@@ -408,7 +511,13 @@ class OfflineSpeechAdapter:
         self, record: QueueCallRecord, window_label: str, direction_hint: str,
         speech_text: str, request_id: str,
     ) -> str:
-        """本机或回环使用同一制备流程。请求号仅绑定授权，不参与生成磁盘路径。"""
+        """本机和回环共用制备流程，文件名仅接受规范化的请求编号。"""
+        if not isinstance(request_id, str) or not re.fullmatch("[0-9a-f]{32}", request_id):
+            return ""
+        if not self.simulation_only and (
+            not self._approved or self._inventory_site != self.hall.site_id
+        ):
+            return ""
         if self.hall.site_id:
             self.hall.begin_call(record.ticket_no, request_id)
         if self.windows is not None:
@@ -437,9 +546,10 @@ class OfflineSpeechAdapter:
             with self._lock:
                 if self.hall.site_id and not self.hall.is_pending(ticket, request_id):
                     return ""
-                name = self._publish(pcm)
+                name = self._publish(pcm, request_id)
                 if self.hall.site_id:
-                    return self.hall.finish_call(ticket, request_id, name)
+                    current = self.hall.finish_call(ticket, request_id, name)
+                    return self.hall.grant(current, "queue")
                 return name
         except Exception as exc:
             # 外接 B1 后端也可能抛出异常，不记录票号、文本或路径。

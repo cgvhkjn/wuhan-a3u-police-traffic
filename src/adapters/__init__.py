@@ -100,6 +100,11 @@ def build_adapters_from_site_config(
     else:
         hall = HallAudioManifest.from_site(site_config)
     check = getattr(offline_speech_port, "media_ready", None)
+
+    def guard(motion: str) -> bool:
+        offline = site_config.prefer_offline_audio or site_config.network_mode != "online_lan"
+        return hall.admit_motion(motion, offline)
+
     if site_config.mode == "hardware":
         if (
             isinstance(offline_speech_port, HduSpeechClient)
@@ -107,11 +112,17 @@ def build_adapters_from_site_config(
         ):
             raise ValueError("语音制备与播放必须指向同一台 HDU")
         client = rpc_client or AimDKRpcClient(timeout_sec=1.5)
+        if (
+            isinstance(offline_speech_port, OfflineSpeechAdapter)
+            and offline_speech_port.simulation_only and not client.uses_custom_transport
+        ):
+            raise ValueError("未审核的模拟素材禁止装配到真实传输")
         return AdapterBundle(
             motion_port=A3UMotionAdapter(
                 endpoints=site_config.aimdk,
                 rpc_client=client,
                 require_motion_mode_for_health=require_motion_mode_for_health,
+                media_guard=guard,
             ),
             offline_speech_port=offline_speech_port,
             audio_port=A3UAudioAdapter(
@@ -139,7 +150,7 @@ def build_adapters_from_site_config(
     if site_config.mode == "simulation":
         tts_online = site_config.network_mode == "online_lan"
         return AdapterBundle(
-            motion_port=SimMotionAdapter(),
+            motion_port=SimMotionAdapter(media_guard=guard),
             offline_speech_port=offline_speech_port,
             audio_port=SimAudioAdapter(tts_online=tts_online, media_ready=check, hall=hall),
             nav_port=SimNavAdapter(),

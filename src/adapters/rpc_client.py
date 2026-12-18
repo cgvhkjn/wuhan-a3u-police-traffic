@@ -12,11 +12,13 @@ from __future__ import annotations
 import http.client
 import json
 import logging
+import math
 import socket
 import threading
 import time
 import urllib.error
 import urllib.request
+import weakref
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -53,6 +55,20 @@ class RpcResponse:
 RpcTransport = Callable[[str, str, dict[str, Any] | None, float], RpcResponse]
 
 
+class _PollWindow:
+    """同一设备服务的调用窗口，不共享设备状态或业务回执。"""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.last: float | None = None
+        self.interval = 0.0
+        self.owner: object | None = None
+
+
+_windows = weakref.WeakKeyDictionary()
+_registry_lock = threading.Lock()
+
+
 class MinIntervalGate:
     """基于单调时钟的最小调用间隔门控（用于兜底守卫 AimDK 轮询频控红线）。"""
 
@@ -63,8 +79,22 @@ class MinIntervalGate:
     ) -> None:
         self._min_interval_sec = max(0.0, float(min_interval_sec))
         self._monotonic = monotonic_fn or time.monotonic
-        self._last_ts: float | None = None
-        self._lock = threading.Lock()
+        self._window = _PollWindow()
+        self._bound = False
+        self._owner = object()
+
+    def bind(self, client: AimDKRpcClient, url: str, minimum: float) -> None:
+        """进程内按设备与 RPC 地址共享冷却期。模拟设备独立于真实设备。"""
+        self._bound = True
+        self._min_interval_sec = max(minimum, self._min_interval_sec)
+        with _registry_lock:
+            scope = client.poll_scope
+            try:
+                services = _windows.setdefault(scope, {})
+            except TypeError:
+                # 不可弱引用的测试传输保守地与真实地址共用窗口。
+                services = _windows.setdefault(AimDKRpcClient, {})
+            self._window = services.setdefault(url, _PollWindow())
 
     @property
     def min_interval_sec(self) -> float:
@@ -72,17 +102,32 @@ class MinIntervalGate:
 
     def try_acquire(self) -> bool:
         """若已达到最小间隔则更新时间戳并返回 True，否则返回 False。"""
-        with self._lock:
+        window = self._window
+        with window.lock:
             now = self._monotonic()
-            if self._last_ts is not None and (now - self._last_ts) < self._min_interval_sec:
+            if not math.isfinite(now):
                 return False
-            self._last_ts = now
+            if window.last is not None:
+                if now - window.last < max(window.interval, self._min_interval_sec):
+                    return False
+            window.owner = self._owner
+            window.last = now
+            window.interval = self._min_interval_sec
             return True
 
+    def owns_latest(self) -> bool:
+        """其他实例发起更新后，本实例不能继续沿用旧的健康结论。"""
+        with self._window.lock:
+            return self._window.owner is self._owner
+
     def reset(self) -> None:
-        """重置门控记录（仅用于测试或显式状态复位）。"""
-        with self._lock:
-            self._last_ts = None
+        """只允许独立测试门控清空记录。"""
+        with self._window.lock:
+            if not self._bound:
+                self._window.last = None
+
+
+_CANCELLED = RpcResponse(False, 0, error="提交前已取消")
 
 
 class AimDKRpcClient:
@@ -126,6 +171,20 @@ class AimDKRpcClient:
         """当前客户端是否注入了自定义传输层（单测桩等）。"""
         return self._transport is not None
 
+    @property
+    def poll_scope(self) -> object:
+        """默认设备以 URL 区分，注入传输以其模拟设备实例区分。"""
+        if self._transport is None:
+            return AimDKRpcClient
+        return getattr(self._transport, "__self__", self._transport)
+
+    def post_guarded(
+        self, url: str, payload: dict[str, Any], commit: Callable[[], bool],
+    ) -> RpcResponse | None:
+        """在传输入口提交。None 仅表示未提交，进入传输后保留真实回执。"""
+        reply = self._request("POST", url, payload, commit=commit)
+        return None if reply is _CANCELLED else reply
+
     def post_json(
         self,
         url: str,
@@ -162,21 +221,24 @@ class AimDKRpcClient:
         method: str,
         url: str,
         payload: dict[str, Any] | None,
-        timeout_sec: float | None,
+        timeout_sec: float | None = None,
+        commit: Callable[[], bool] | None = None,
     ) -> RpcResponse:
         timeout = self._timeout_sec if timeout_sec is None else float(timeout_sec)
 
         if self._transport is not None:
             try:
+                if commit is not None and not commit():
+                    return _CANCELLED
                 return self._transport(method, url, payload, timeout)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("自定义 RPC 传输层异常 (%s %s): %s", method, url, exc)
                 return RpcResponse(ok=False, status_code=0, error=str(exc))
 
         if self._httpx_client is not None:
-            return self._request_via_httpx(method, url, payload, timeout)
+            return self._request_via_httpx(method, url, payload, timeout, commit)
 
-        return self._request_via_urllib(method, url, payload, timeout)
+        return self._request_via_urllib(method, url, payload, timeout, commit)
 
     def _request_via_httpx(
         self,
@@ -184,6 +246,7 @@ class AimDKRpcClient:
         url: str,
         payload: dict[str, Any] | None,
         timeout: float,
+        commit: Callable[[], bool] | None = None,
     ) -> RpcResponse:
         try:
             kwargs: dict[str, Any] = {
@@ -193,6 +256,8 @@ class AimDKRpcClient:
             }
             if payload is not None:
                 kwargs["json"] = payload
+            if commit is not None and not commit():
+                return _CANCELLED
             resp = self._httpx_client.request(method, url, **kwargs)
             status_code = int(resp.status_code)
             raw_bytes = getattr(resp, "content", None)
@@ -223,6 +288,7 @@ class AimDKRpcClient:
         url: str,
         payload: dict[str, Any] | None,
         timeout: float,
+        commit: Callable[[], bool] | None = None,
     ) -> RpcResponse:
         body: bytes | None = None
         headers = {"Accept": "application/json"}
@@ -236,6 +302,8 @@ class AimDKRpcClient:
             return RpcResponse(ok=False, status_code=0, error=str(exc))
 
         try:
+            if commit is not None and not commit():
+                return _CANCELLED
             with self._opener.open(req, timeout=timeout) as resp:
                 status_code = int(getattr(resp, "status", 200))
                 expected_bytes = getattr(resp, "length", None)

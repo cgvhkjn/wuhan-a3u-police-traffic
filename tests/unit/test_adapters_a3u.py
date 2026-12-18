@@ -100,7 +100,7 @@ def assets(tmp_path):
         "test", "fallback",
     ):
         (tmp_path / f"{stem}.pcm").write_bytes(bytes(32))
-    return OfflineSpeechAdapter(tmp_path, synthesize=lambda _: bytes(32))
+    return OfflineSpeechAdapter(tmp_path, synthesize=lambda _: bytes(32), simulation_only=True)
 
 
 def test_all_adapters_satisfy_runtime_checkable_protocols():

@@ -1,6 +1,7 @@
 """离线装配、逐文件预检、问答跨站隔离和交付清单核对。只用模拟 RPC 与回环。"""
 
 import threading
+from functools import partial
 import wave
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -12,7 +13,7 @@ from adapters import (
     A3UAudioAdapter,
     AimDKRpcClient,
     HduSpeechClient,
-    OfflineSpeechAdapter,
+    OfflineSpeechAdapter as LocalAssets,
     RpcResponse,
     build_adapters_from_site_config,
     check_hall_inventory,
@@ -29,6 +30,7 @@ from tests.scenarios.helpers import (
     TIMING_PLANS_YAML,
 )
 
+OfflineSpeechAdapter = partial(LocalAssets, simulation_only=True)
 SITES = [SITE_1F_RAMP, SITE_8F_HALL]
 GUIDE = "KB_GUIDE_W03"
 OLD = "hall/KB_GUIDE_W03.pcm"
@@ -100,6 +102,7 @@ def test_live_preflight_and_final_recheck(tmp_path, site):
     assert not audio.play_media_file(RED, "req")[0]
     assert not calls
     (tmp_path / RED).write_bytes(bytes(32))
+    assert audio.action_media_ready("traffic_stop_publicity", RED)
     assert audio.play_media_file(RED, "req") == (True, "req")
     assert calls == ["PlayMediaFile"]
 
@@ -151,8 +154,11 @@ def test_site_switch_rejects_stale_files_and_explicit_paths(tmp_path, hardware):
     for name in (OLD, "legacy.pcm"):
         assert not current.audio_port.play_media_file(name, "hall_qa_stale")[0]
     assert not calls
+    assert current.offline_speech_port.resolve_hall_answer_audio(_answer("D")) == "hall/shared.pcm"
     assert current.audio_port.play_media_file("hall/shared.pcm", "hall_qa_current")[0]
-    assert bind(eight).audio_port.play_media_file(OLD, "hall_qa_restored")[0]
+    restored = bind(eight)
+    assert restored.offline_speech_port.resolve_hall_answer_audio(_answer(GUIDE)) == OLD
+    assert restored.audio_port.play_media_file(OLD, "hall_qa_restored")[0]
     assert original.audio_port.media_ready(OLD)
 
 
@@ -330,22 +336,29 @@ def test_all_routes_check_site_even_with_identical_windows(tmp_path, site, other
             assert not _prepare_ticket(port, win)
         rpc = AimDKRpcClient()
         requests = {
-            "/health": {},
-            "/ready": {"name": RED},
-            "/hall": {"matched_doc_ids": ["A"], "needs_human_review": False, "docs": ["A"]},
+            "/health": {"purpose": "health"},
+            "/ready": {"name": RED, "purpose": "action:traffic_stop_publicity", "docs": []},
+            "/hall": {
+                "matched_doc_ids": ["A"], "selected_doc_id": "A", "purpose": "answer",
+                "needs_human_review": False, "docs": ["A"],
+            },
             "/queue": {
                 "ticket": "A109", "window": win.window_id, "label": win.label,
-                "hint": win.direction_hint, "request_id": "a" * 32,
+                "hint": win.direction_hint, "purpose": "queue",
             },
         }
         for route, payload in requests.items():
             for missing in ({}, {"site_id": ""}, {"site_id": wrong.site_id}):
-                reply = rpc.post_json(base + route, {**payload, **missing})
+                data = {**payload, **missing, "request_id": "a" * 32}
+                reply = rpc.post_json(base + route, data)
                 assert reply.ok and reply.data["site_id"] == cfg.site_id
                 assert not reply.data["ready"] and not reply.data["name"]
         synth.assert_not_called()
         for name, allowed in [(RED, True), ("legacy.pcm", False)]:
-            data = {"site_id": cfg.site_id, "name": name}
+            data = {
+                "site_id": cfg.site_id, "name": name, "request_id": "e" * 32,
+                "purpose": "action:traffic_stop_publicity", "docs": [],
+            }
             assert rpc.post_json(base + "/ready", data).data["ready"] is allowed
         current = remote.for_site(cfg)
         assert current.health_check() and current.media_ready(RED)
@@ -365,12 +378,13 @@ def test_missing_or_inconsistent_site_echo_fails_closed(echo):
         op = url.rsplit("/", 1)[-1]
         seen.append((op, payload["site_id"]))
         data = {
-            "ready": True, "name": RED, "purpose": "action:traffic_stop_publicity", "docs": [],
+            **payload, "ready": True, "name": RED, "docs": [],
         }
         if op == "hall":
             data.update(name="a.pcm", docs=["A"], selected_doc_id="A")
         if op == "queue":
-            data.update(name="queue/call_" + "1" * 32 + ".wav", request_id=payload["request_id"])
+            data.update(name=f'queue/call_{payload["request_id"]}.wav')
+        data.pop("site_id")
         if echo is not None:
             data["site_id"] = echo
         return RpcResponse(True, 200, data)
@@ -411,6 +425,7 @@ def test_hall_full_associations_and_final_source(tmp_path, site):
                 wrong = result.model_copy(update={"matched_doc_ids": ids, "selected_doc_id": "A"})
                 assert not port.resolve_hall_answer_audio(wrong)
         data = {
+            "purpose": "answer", "request_id": "c" * 32,
             "site_id": cfg.site_id, "matched_doc_ids": ["B"], "selected_doc_id": "A",
             "docs": ["A", "C"], "needs_human_review": False,
         }
@@ -457,6 +472,7 @@ def test_purpose_isolation_and_queue_grants(tmp_path, hardware):
     assert audio.play_media_file(second, "queue_A109_test")[0]
     assert not audio.play_media_file(second, "queue_A109_repeat")[0]
     for key, unit in actions.items():
+        assert audio.action_media_ready(key, unit.offline_audio_file)
         assert audio.play_media_file(unit.offline_audio_file, f"{key}_test")[0]
     if hardware:
         assert calls == ["PlayMediaFile"] * (len(actions) + 1)
@@ -516,6 +532,7 @@ def test_hdu_ready_requires_current_queue_request(tmp_path):
         def prepare(request_id):
             data = {
                 "site_id": cfg.site_id, "request_id": request_id, "window": win.window_id,
+                "purpose": "queue",
                 "ticket": "A109", "label": win.label, "hint": win.direction_hint,
             }
             reply = rpc.post_json(base + "/queue", data).data
@@ -523,7 +540,9 @@ def test_hdu_ready_requires_current_queue_request(tmp_path):
             return reply["name"]
 
         def ready(name, **fields):
-            data = {"site_id": cfg.site_id, "name": name, **fields}
+            data = {
+                "site_id": cfg.site_id, "name": name, "purpose": "queue", "docs": [], **fields,
+            }
             return rpc.post_json(base + "/ready", data).data["ready"]
 
         first = prepare("a" * 32)

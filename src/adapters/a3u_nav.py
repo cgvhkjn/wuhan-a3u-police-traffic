@@ -61,6 +61,7 @@ class A3UNavAdapter:
             self._guard.nav_poll_interval_sec,
             monotonic_fn=monotonic_fn,
         )
+        self._state_gate.bind(self._client, self._get_state_url, 1.000001)
         self._lock = threading.Lock()
         self._last_task_id: str = ""
         self._cached_states: OrderedDict[str, NavTaskState] = OrderedDict()
@@ -155,7 +156,7 @@ class A3UNavAdapter:
         """通过 ActionGetState(task_id=0) 探测 ADU PNC 服务在线状态（遵守 < 1 Hz 门控）。"""
         with self._lock:
             if not self._state_gate.try_acquire():
-                return self._last_health_ok is True
+                return self._state_gate.owns_latest() and self._last_health_ok is True
             token = self._latest_probe = object()
 
         resp = self._client.post_json(self._get_state_url, {"task_id": 0})

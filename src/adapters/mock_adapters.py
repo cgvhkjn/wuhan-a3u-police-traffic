@@ -32,8 +32,11 @@ class SimMotionRecord:
 class SimMotionAdapter:
     """本地仿真动作适配器（实现 RobotMotionPort）。"""
 
-    def __init__(self, healthy: bool = True) -> None:
+    def __init__(
+        self, healthy: bool = True, media_guard: Callable[[str], bool] | None = None,
+    ) -> None:
         self.healthy = healthy
+        self._media_guard = media_guard
         self._lock = threading.Lock()
         self.active_motion_id: str | None = None
         self.paused: bool = False
@@ -42,6 +45,8 @@ class SimMotionAdapter:
 
     def play_motion(self, motion_id: str, duration_ms: int, auto_reset: bool = True) -> bool:
         if not self.healthy or not motion_id.strip() or duration_ms <= 0:
+            return False
+        if self._media_guard and not self._media_guard(motion_id.strip()):
             return False
         with self._lock:
             self.active_motion_id = motion_id.strip()
@@ -100,6 +105,7 @@ class SimAudioAdapter:
         self.media_history: list[tuple[str, str, str]] = []
         self.stopped_traces: list[str] = []
         self.hal_stop_count: int = 0
+        self._play_epoch = 0
 
     def play_tts(
         self,
@@ -119,7 +125,28 @@ class SimAudioAdapter:
             self._statuses[actual_trace] = TTSStatus.PLAYING
         return True, actual_trace
 
+    def action_media_ready(self, action_id: str, file_name: str) -> bool:
+        """同步动作预检。仅把本站审核过的动作和文件组合交给本次播放。"""
+        if self._hall is None:
+            return False
+        self._hall.record_preflight("")
+        self._hall.grant("", "")
+        if self._hall.actions.get(action_id) != file_name or not self.media_ready(file_name):
+            return False
+        return bool(self._hall.grant(file_name, f"action:{action_id}"))
+
     def media_ready(self, file_name: str) -> bool:
+        """动作前保存同一同步调用链的预检结果，最终核验不产生新授权。"""
+        generation = self._hall.generation if self._hall else None
+        ready = self._check_media(file_name)
+        if self._hall:
+            ready = ready and self._hall.generation is generation
+            self._hall.record_preflight(file_name if ready else "")
+            if not ready:
+                self._hall.revoke(file_name)
+        return ready
+
+    def _check_media(self, file_name: str) -> bool:
         """模拟动作前预检，注入素材服务时使用实际核验结果。"""
         if not self.healthy or not valid_media_name(file_name):
             return False
@@ -142,11 +169,17 @@ class SimAudioAdapter:
         if not self.healthy or not cleaned or not actual_trace:
             return False, trace_id
 
-        if not self.media_ready(cleaned):
-            return False, trace_id
-        if self._hall and not self._hall.authorize_play(cleaned, trace_id.strip()):
+        with self._lock:
+            epoch = self._play_epoch
+        if not self._check_media(cleaned):
+            if self._hall:
+                self._hall.revoke(cleaned)
             return False, trace_id
         with self._lock:
+            if epoch != self._play_epoch:
+                return False, trace_id
+            if self._hall and not self._hall.authorize_play(cleaned, actual_trace):
+                return False, trace_id
             self.media_history.append((cleaned, actual_trace, domain))
             self._statuses[actual_trace] = TTSStatus.PLAYING
         return True, actual_trace
@@ -162,18 +195,24 @@ class SimAudioAdapter:
                 self._statuses[trace_id] = TTSStatus.NOT_IN_QUE
 
     def stop_tts(self, trace_id: str) -> bool:
-        if not self.healthy:
-            return False
         with self._lock:
+            self._play_epoch += 1
+            if self._hall:
+                self._hall.invalidate()
+            if not self.healthy:
+                return False
             self.stopped_traces.append(trace_id)
             if trace_id in self._statuses:
                 self._statuses[trace_id] = TTSStatus.STOP
         return True
 
     def stop_hal_audio(self) -> bool:
-        if not self.healthy:
-            return False
         with self._lock:
+            self._play_epoch += 1
+            if self._hall:
+                self._hall.invalidate()
+            if not self.healthy:
+                return False
             self.hal_stop_count += 1
             for trace, status in self._statuses.items():
                 if status in (TTSStatus.BEGIN, TTSStatus.IN_QUE, TTSStatus.PLAYING):

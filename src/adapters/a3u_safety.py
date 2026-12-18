@@ -96,6 +96,7 @@ class A3USafetyAdapter:
             self._guard.alert_poll_interval_sec,
             monotonic_fn=self._monotonic,
         )
+        self._hds_gate.bind(self._client, self._hds_url, 5.0)
         self._lock = threading.Lock()
         self._cached_alerts: list[HDSAlert] = []
         self._last_confirmed_alerts: list[HDSAlert] = []
@@ -337,7 +338,10 @@ class A3USafetyAdapter:
 
     def _monitor_healthy_locked(self) -> bool:
         """通信恢复不等于失联事件已经处置。"""
-        return not self._hds_polling and self._hds_available is True and not self._monitor_pending
+        return (
+            self._hds_gate.owns_latest() and not self._hds_polling
+            and self._hds_available is True and not self._monitor_pending
+        )
 
     def _visible_alerts_locked(self) -> list[HDSAlert]:
         """合并当前快照和未处置关键告警。向调用者返回副本，避免外部改写。"""
