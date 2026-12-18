@@ -540,3 +540,173 @@ def test_online_cancel_at_transport_boundary(interrupt):
     assert calls == ["StopPlay"]
     assert audio.play_tts("新请求", "fresh") == (True, "accepted")
     assert calls == ["StopPlay", "PlayTTS"]
+
+
+@pytest.mark.parametrize("site", SITES)
+@pytest.mark.parametrize("online", [False, True])
+@pytest.mark.parametrize("interrupt", ["stop", "estop", "manual", "control"])
+@pytest.mark.parametrize("pause_at", ["authorized", "invoke"])
+def test_revocation_after_authorization(site, online, interrupt, pause_at):
+    """真实动作执行入口，令已获授权的旧请求在传输接收前暂停。"""
+    _exercise_handoff(site, online, interrupt, "custom", pause_at)
+
+
+@pytest.mark.parametrize("backend", ["httpx", "urllib"])
+@pytest.mark.parametrize("online", [False, True])
+@pytest.mark.parametrize("interrupt", ["stop", "estop", "manual", "control"])
+@pytest.mark.parametrize("pause_at", ["authorized", "invoke"])
+def test_http_handoff(backend, online, interrupt, pause_at):
+    """纯语音的网络入口使用内存替身，不访问外部服务。"""
+    _exercise_handoff(SITES[0], online, interrupt, backend, pause_at)
+
+
+def _exercise_handoff(site, online, interrupt, backend, pause_at):
+    import dis
+    import json
+    import sys
+    from io import BytesIO
+    from types import SimpleNamespace
+
+    from adapters.rpc_client import RpcHandoff
+
+    dispatch = RpcHandoff.dispatch.__code__
+    last_call = [
+        op.offset for op in dis.get_instructions(dispatch) if op.opname.startswith("CALL")
+    ][-1]
+    armed = False
+    entered, release = threading.Event(), threading.Event()
+    events = []
+    expired = threading.Event()
+    target = "PlayTTS" if online and backend != "custom" else "PlayMediaFile"
+
+    def receive(url, payload):
+        op = url.rsplit("/", 1)[-1]
+        events.append(op)
+        return {
+            "is_success": not (backend == "custom" and op == "PlayTTS"),
+            "trace_id": "actual", "state": "CommonState_SUCCESS",
+        }
+
+    def transport(method, url, payload, timeout):
+        return RpcResponse(True, 200, receive(url, payload))
+
+    def request(method, url, **kwargs):
+        raw = json.dumps(receive(url, kwargs["json"])).encode()
+        return SimpleNamespace(status_code=200, content=raw)
+
+    def open_request(req, timeout):
+        return BytesIO(json.dumps(receive(req.full_url, json.loads(req.data))).encode())
+
+    if backend == "custom":
+        rpc = AimDKRpcClient(transport=transport)
+    elif backend == "httpx":
+        rpc = AimDKRpcClient(httpx_client=SimpleNamespace(request=request))
+    else:
+        rpc = AimDKRpcClient()
+        rpc._opener = SimpleNamespace(open=open_request)
+    audio = A3UAudioAdapter(rpc_client=rpc, media_ready=lambda _: True)
+    orch, _ = build_scenario_orchestrator(site, port_overrides={"audio": audio})
+    orch.executor._prefer_offline = not online
+    unit = load_approved_actions(APPROVED_ACTIONS_YAML)[STOP]
+
+    def trace(frame, event, arg):
+        nonlocal armed
+        if frame.f_code is dispatch:
+            frame.f_trace_opcodes = True
+        if (
+            event == "return" and frame.f_code.co_name == "commit" and arg is True
+            and frame.f_locals.get("url", "").endswith("/" + target)
+        ):
+            armed = True
+        at_call = event == "opcode" and frame.f_code is dispatch and frame.f_lasti == last_call
+        if armed and (pause_at == "authorized" or at_call) and not entered.is_set():
+            entered.set()
+            if not release.wait(4):
+                expired.set()
+        return trace
+
+    def run():
+        previous = sys.gettrace()
+        # Python 3.12 在开启追踪时需已有帧请求逐指令事件。
+        frame = sys._getframe()
+        frame.f_trace_opcodes = True
+        sys.settrace(trace)
+        try:
+            if backend == "custom":
+                return orch.executor.execute_unit(unit, online).audio_accepted
+            return orch.executor.speak_only("测试", RED, online)[0]
+        finally:
+            frame.f_trace_opcodes = False
+            sys.settrace(previous)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        task = pool.submit(run)
+        try:
+            assert entered.wait(2)
+            assert target not in events
+            if interrupt == "stop":
+                orch.executor.stop_immediately()
+            elif interrupt == "estop":
+                orch.trigger_estop("模拟", 11000, "op")
+            elif interrupt == "manual":
+                orch.takeover_manual("op", "模拟", 11000)
+            events.append("returned")
+        finally:
+            release.set()
+        accepted = task.result(timeout=3)
+    assert not expired.is_set()
+    if interrupt != "control":
+        assert events.index("StopPlay") < events.index("returned")
+    assert events.count(target) == int(interrupt == "control"), events
+    assert accepted is (interrupt == "control")
+    if online and backend != "custom":
+        assert "PlayMediaFile" not in events
+
+
+@pytest.mark.parametrize("sim", [False, True])
+@pytest.mark.parametrize("interrupt", ["stop", "estop", "manual", "control"])
+def test_scope_before_online_adapter(sim, interrupt):
+    """模拟编排接入请求作用域，暂停在执行器编码文本时，尚未进入音频端口。"""
+    entered, release = threading.Event(), threading.Event()
+    ops = []
+
+    class Text(str):
+        def encode(self, *args, **kwargs):
+            entered.set()
+            assert release.wait(4)
+            return super().encode(*args, **kwargs)
+
+    def transport(method, url, payload, timeout):
+        ops.append(url.rsplit("/", 1)[-1])
+        return RpcResponse(True, 200, {"is_success": True, "trace_id": "actual"})
+
+    audio = SimAudioAdapter(tts_online=True) if sim else A3UAudioAdapter(
+        rpc_client=AimDKRpcClient(transport=transport),
+    )
+    orch, _ = build_scenario_orchestrator(port_overrides={"audio": audio})
+    orch.executor._prefer_offline = False
+
+    def run():
+        with audio.playback_scope() as cancelled:
+            accepted = orch.executor.speak_only(Text("模拟"), "", True)[0]
+            assert cancelled() is (interrupt != "control")
+            with audio.playback_scope() as nested:
+                assert nested() is cancelled()
+        return accepted
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        old = pool.submit(run)
+        try:
+            assert entered.wait(2)
+            if interrupt == "stop":
+                orch.executor.stop_immediately()
+            elif interrupt == "estop":
+                orch.trigger_estop("模拟", 11000, "op")
+            elif interrupt == "manual":
+                orch.takeover_manual("op", "模拟", 11000)
+        finally:
+            release.set()
+        assert old.result(timeout=3) is (interrupt == "control")
+        count = len(audio.tts_history) if sim else ops.count("PlayTTS")
+        assert count == int(interrupt == "control")
+        assert pool.submit(audio.play_tts, "新请求", "fresh").result(timeout=3)[0]

@@ -14,11 +14,13 @@ from __future__ import annotations
 import logging
 import threading
 from collections import OrderedDict
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any, Callable
 
 from contracts.models import AimDKEndpointsConfig, PollingGuardConfig, TTSStatus
 from .offline_speech import HallAudioManifest, valid_media_name
-from .rpc_client import AimDKRpcClient, MinIntervalGate, RpcResponse
+from .rpc_client import AimDKRpcClient, MinIntervalGate, RpcHandoff, RpcResponse
 
 logger = logging.getLogger(__name__)
 
@@ -35,7 +37,42 @@ def _as_clean_str(value: Any) -> str:
     return str(value).strip()
 
 
-class A3UAudioAdapter:
+class PlaybackScopeMixin:
+    """供同步编排在首次取消检查前固定播放代次，仿真与设备共用。"""
+
+    _lock: threading.Lock
+    _preflight: threading.local
+    _play_epoch: int
+    _stopping: int = 0
+
+    def _play_ticket(self) -> int | None:
+        with self._lock:
+            epoch = getattr(self._preflight, "scope", self._play_epoch)
+            return None if self._stopping or epoch != self._play_epoch else epoch
+
+    @contextmanager
+    def playback_scope(self) -> Iterator[Callable[[], bool]]:
+        """在同一线程包住整个业务请求。嵌套调用继承外层停止状态。"""
+        previous = getattr(self._preflight, "scope", None)
+        nested = hasattr(self._preflight, "scope")
+        epoch = self._play_ticket()
+        self._preflight.scope = epoch
+
+        def cancelled() -> bool:
+            with self._lock:
+                return bool(self._stopping) or epoch != self._play_epoch
+
+        try:
+            yield cancelled
+        finally:
+            if nested:
+                self._preflight.scope = previous
+            else:
+                del self._preflight.scope
+                self._preflight.ticket = None
+
+
+class A3UAudioAdapter(PlaybackScopeMixin):
     """AimDK V3.3 语音播报与 HAL 音频真机适配器（对应 RobotAudioPort）。"""
 
     def __init__(
@@ -81,6 +118,7 @@ class A3UAudioAdapter:
         self._status_gate.bind(self._client, self._get_status_url, 1.000001)
         self._lock = threading.Lock()
         self._play_epoch = 0
+        self._handoffs: set[RpcHandoff] = set()
         self._preflight = threading.local()
         self._online_epochs: OrderedDict[str, int | None] = OrderedDict()
         self._stopping = 0
@@ -91,15 +129,10 @@ class A3UAudioAdapter:
         self._latest_probe: object | None = None
         self._audio_healthy: bool | None = None
 
-    def _play_ticket(self) -> int | None:
-        """停止期间拒绝新请求。播放前的慢核验不持锁。"""
-        with self._lock:
-            return None if self._stopping else self._play_epoch
-
     def _submit_audio(self, epoch: int | None, url: str, payload: dict) -> RpcResponse | None:
         """在提交边界复查代次。已进入传输的请求仍需按真实回执结算。"""
         def commit() -> bool:
-            # 此处为提交线性化点。网络收发不占用停止锁。
+            # 授权只核对业务资格，尚未领取的传输可以继续撤销。
             with self._lock:
                 if self._stopping or epoch != self._play_epoch:
                     return False
@@ -107,12 +140,24 @@ class A3UAudioAdapter:
                     return self._hall.authorize_play(payload["file_name"], payload["trace_id"])
                 return True
 
-        return self._client.post_guarded(url, payload, commit)
+        handoff = RpcHandoff(commit)
+        with self._lock:
+            if self._stopping or epoch != self._play_epoch:
+                return None
+            self._handoffs.add(handoff)
+        try:
+            return self._client.post_guarded(url, payload, handoff)
+        finally:
+            with self._lock:
+                self._handoffs.discard(handoff)
 
     def _stop_audio(self, url: str, payload: dict) -> RpcResponse:
         """先作废旧请求，再发停音。失败或并发停止也不能恢复旧请求。"""
         with self._lock:
             self._play_epoch += 1
+            for handoff in self._handoffs:
+                handoff.revoke()
+            self._handoffs.clear()
             if self._hall:
                 self._hall.invalidate()
             self._stopping += 1
@@ -168,11 +213,10 @@ class A3UAudioAdapter:
 
     def media_ready(self, file_name: str) -> bool:
         """动作前保存同一同步调用链的预检结果，最终核验不产生新授权。"""
-        with self._lock:
-            epoch = self._play_epoch
-            self._preflight.ticket = None
-            if self._stopping:
-                return False
+        epoch = self._play_ticket()
+        self._preflight.ticket = None
+        if epoch is None:
+            return False
         ready = self._check_media(file_name)
         # 预检可能早于播放入口。停止后返回的旧结果不能获得新代次。
         with self._lock:

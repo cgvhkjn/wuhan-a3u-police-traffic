@@ -20,6 +20,8 @@ import urllib.error
 import urllib.request
 import weakref
 from dataclasses import dataclass, field
+from functools import partial
+from operator import methodcaller
 from typing import Any, Callable
 
 logger = logging.getLogger(__name__)
@@ -130,6 +132,46 @@ class MinIntervalGate:
 _CANCELLED = RpcResponse(False, 0, error="提交前已取消")
 
 
+def _cancelled() -> RpcResponse:
+    return _CANCELLED
+
+
+# 延迟到调用时才读取接收方。CPython 的原生 methodcaller 在一次调用中完成查找和调用，
+# 避免线程暂停时 Python 求值栈已经持有无法撤销的 send。这里不能改回先取函数再调用。
+_deliver = methodcaller("receive")
+
+
+class RpcHandoff:
+    """每次播放独占一个可撤销入口，停止只替换入口，不等待网络回执。"""
+
+    def __init__(self, authorize: Callable[[], bool]) -> None:
+        self._authorize = authorize
+        self.receive: Callable[[], Any] = _cancelled
+
+    def __call__(self) -> bool:
+        return self._authorize()
+
+    def revoke(self) -> None:
+        """尚未交付的调用改为取消，已进入接收方的调用继续按设备回执结算。"""
+        self.receive = _cancelled
+
+    def dispatch(self, send: Callable[[], Any]) -> Any:
+        # 绑定前或绑定中发生的停止由代次检查拦截。核验通过后禁止重新绑定。
+        self.receive = send
+        if not self._authorize():
+            return _CANCELLED
+        return _deliver(self)
+
+
+def _dispatch(commit: Callable[[], bool] | None, send: Callable[[], Any]) -> Any:
+    """让三类同步传输共用交接路径，兼容无守卫的查询和旧布尔回调。"""
+    if isinstance(commit, RpcHandoff):
+        return commit.dispatch(send)
+    if commit is not None and not commit():
+        return _CANCELLED
+    return send()
+
+
 class AimDKRpcClient:
     """远征 A3 Ultra AimDK V3.3 同步 HTTP JSON 客户端。"""
 
@@ -228,9 +270,7 @@ class AimDKRpcClient:
 
         if self._transport is not None:
             try:
-                if commit is not None and not commit():
-                    return _CANCELLED
-                return self._transport(method, url, payload, timeout)
+                return _dispatch(commit, partial(self._transport, method, url, payload, timeout))
             except Exception as exc:  # noqa: BLE001
                 logger.warning("自定义 RPC 传输层异常 (%s %s): %s", method, url, exc)
                 return RpcResponse(ok=False, status_code=0, error=str(exc))
@@ -256,9 +296,9 @@ class AimDKRpcClient:
             }
             if payload is not None:
                 kwargs["json"] = payload
-            if commit is not None and not commit():
+            resp = _dispatch(commit, partial(self._httpx_client.request, method, url, **kwargs))
+            if resp is _CANCELLED:
                 return _CANCELLED
-            resp = self._httpx_client.request(method, url, **kwargs)
             status_code = int(resp.status_code)
             raw_bytes = getattr(resp, "content", None)
             if isinstance(raw_bytes, (bytes, bytearray)):
@@ -302,9 +342,10 @@ class AimDKRpcClient:
             return RpcResponse(ok=False, status_code=0, error=str(exc))
 
         try:
-            if commit is not None and not commit():
+            opened = _dispatch(commit, partial(self._opener.open, req, timeout=timeout))
+            if opened is _CANCELLED:
                 return _CANCELLED
-            with self._opener.open(req, timeout=timeout) as resp:
+            with opened as resp:
                 status_code = int(getattr(resp, "status", 200))
                 expected_bytes = getattr(resp, "length", None)
                 raw_bytes = resp.read(self._max_response_bytes + 1)

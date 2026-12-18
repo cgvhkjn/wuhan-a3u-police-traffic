@@ -14,6 +14,7 @@ from dataclasses import dataclass
 
 from contracts.models import AlertLevel, EmergencyState, HDSAlert, NavTaskState, TTSStatus
 
+from .a3u_audio import PlaybackScopeMixin
 from .a3u_safety import is_blocking_alert
 from .offline_speech import HallAudioManifest, valid_media_name
 
@@ -84,7 +85,7 @@ class SimMotionAdapter:
         return self.healthy
 
 
-class SimAudioAdapter:
+class SimAudioAdapter(PlaybackScopeMixin):
     """本地仿真语音适配器（实现 RobotAudioPort）。"""
 
     def __init__(
@@ -114,8 +115,9 @@ class SimAudioAdapter:
         trace_id: str,
         domain: str = "wuhan_traffic",
     ) -> tuple[bool, str]:
-        with self._lock:
-            epoch = self._play_epoch
+        epoch = self._play_ticket()
+        if epoch is None:
+            return False, "UNCONFIRMED"
         cleaned = text.strip()
         if not (self.healthy and self.tts_online) or not cleaned:
             return False, trace_id
@@ -142,9 +144,10 @@ class SimAudioAdapter:
 
     def media_ready(self, file_name: str) -> bool:
         """动作前保存同一同步调用链的预检结果，最终核验不产生新授权。"""
-        with self._lock:
-            epoch = self._play_epoch
-            self._preflight.ticket = None
+        epoch = self._play_ticket()
+        self._preflight.ticket = None
+        if epoch is None:
+            return False
         ready = self._check_media(file_name)
         # 预检可能早于播放入口。停止后返回的旧结果不能获得新代次。
         with self._lock:
@@ -180,8 +183,9 @@ class SimAudioAdapter:
         if not self.healthy or not cleaned or not actual_trace:
             return False, trace_id
 
-        with self._lock:
-            epoch = self._play_epoch
+        epoch = self._play_ticket()
+        if epoch is None:
+            return False, trace_id
         ticket = getattr(self._preflight, "ticket", None)
         self._preflight.ticket = None
         if ticket and ticket[0] == cleaned and ticket[1] != epoch:
