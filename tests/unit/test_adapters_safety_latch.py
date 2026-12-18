@@ -64,6 +64,9 @@ def test_health_probe_does_not_consume_one_cycle_risk(site, code):
     source.hds = _batch(code)
     assert port.health_check()
     assert not source.commands
+    pending = port.peek_safety_snapshot()
+    event_id = pending.hardware_event_id if code == HARDWARE else pending.software_event_id
+    assert event_id and [a.alert_code for a in pending.pending_critical_alerts] == [code]
     source.now = 9.999
     source.hds = _batch()
     port.get_active_alerts()[0].state = "AlertState_CLEARED"
@@ -72,6 +75,10 @@ def test_health_probe_does_not_consume_one_cycle_risk(site, code):
     assert port.health_check()
     assert [a.alert_code for a in port.get_active_alerts()] == [code]
     assert port.get_emergency_state().is_triggered is (code == HARDWARE)
+    latest = port.peek_safety_snapshot()
+    assert latest.snapshot_seq > pending.snapshot_seq
+    assert latest.risk_version == pending.risk_version
+    assert event_id == (latest.hardware_event_id if code == HARDWARE else latest.software_event_id)
     source.now = 10.2
     assert OrchestratorSupervisor(orch, poll_interval_sec=10).poll_once(20200)
     assert orch.scene == SceneMode.ESTOP and orch.control_owner.name == "HUMAN"
@@ -90,8 +97,10 @@ def test_health_probe_does_not_consume_one_cycle_risk(site, code):
         else:
             assert not port.release_software_estop()
             assert port.acknowledge_hardware_estop(port.pending_hardware_estop_id)
+        assert not port.acknowledge_hardware_estop(event_id)
         assert not port.get_emergency_state().is_triggered
-        assert orch.scene == SceneMode.ESTOP
+        assert orch.scene == SceneMode.ESTOP and orch.control_owner.name == "HUMAN"
+        assert orch.metrics.estop_count == 1
         assert orch.confirm_recovery("op", "底层急停已核验", 20300)
 
 
@@ -137,6 +146,10 @@ def test_recovery_rejection_blocks_new_work_and_separates_cancel(code, running):
         else:
             assert source.safety.pending_hardware_estop_id
         assert source.safety.pending_software_estop_id is None
+        assert not source.safety.release_software_estop()
+        assert not orch.confirm_recovery("op", "持续硬停不可恢复", 26100)
+        assert orch.scene == SceneMode.ESTOP and orch.control_owner.name == "HUMAN"
+        assert ports["nav"].cancelled_tasks == (["101"] if running else [])
 
 
 @pytest.mark.parametrize("bad", [

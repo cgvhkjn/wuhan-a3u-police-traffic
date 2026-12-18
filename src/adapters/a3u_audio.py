@@ -174,7 +174,7 @@ class A3UAudioAdapter(PlaybackScopeMixin):
                     return self._hall.authorize_play(payload["file_name"], payload["trace_id"])
                 return True
 
-        handoff = RpcHandoff(commit)
+        handoff = RpcHandoff(commit, self._cancelled)
         with self._lock:
             if self._stopping or epoch != self._play_epoch:
                 return None

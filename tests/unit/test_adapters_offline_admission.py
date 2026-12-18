@@ -68,20 +68,27 @@ def start_mock_hardware(request):
     from orchestrator.runtime import OrchestratorSupervisor
 
     def start(orch, now):
-        if not hasattr(orch, "get_business_readiness"):
-            return orch.run_self_check(now, "op")
+        assert orch.config.mode == "hardware"
         supervisor = OrchestratorSupervisor(orch, now_ms_fn=lambda: now)
-        request.addfinalizer(supervisor.stop)
+        def finish():
+            supervisor.stop()
+            assert not supervisor.is_running
+
+        request.addfinalizer(finish)
         report = supervisor.start()
         assert report.passed, report.details
-        assert orch.get_business_readiness() == (True, {})
+        assert supervisor.is_running and supervisor._orch is orch
+        if hasattr(orch, "get_business_readiness"):
+            assert orch.get_business_readiness() == (True, {})
         return report
 
     return start
 
 
 def _orch(site, bundle, audit, **ports):
-    ports.setdefault("hall_kb_port", FakeHallKnowledgePort())
+    kb = ports.setdefault("hall_kb_port", FakeHallKnowledgePort())
+    kb.site_id = _config(site).site_id
+    kb.supports_site = lambda site_id: site_id == kb.site_id
     actions = {
         key: unit.model_copy(update={"approved_by": "TEST_ONLY_IN_MEMORY"})
         for key, unit in load_approved_actions(APPROVED_ACTIONS_YAML).items()
@@ -580,3 +587,39 @@ def test_hdu_ready_requires_current_queue_request(tmp_path):
         assert not ready(first, request_id="a" * 32)
         assert not ready(second, request_id="a" * 32)
         assert ready(second, request_id="b" * 32)
+
+
+@pytest.mark.parametrize("site", SITES)
+@pytest.mark.parametrize("route", ["publicity", "hall", "queue"])
+def test_missing_offline_media_never_sends_tts(tmp_path, site, route, start_mock_hardware):
+    from contracts.models import LampPhase
+
+    calls = []
+    cfg = _config(site)
+    assert cfg.network_mode == "offline_lan"
+    # 自检所需词干齐备，故意缺少票号、窗口、问答和宣传文件。
+    (tmp_path / "clips").mkdir()
+    for stem in ("请", "号办理人前往"):
+        with wave.open(str(tmp_path / "clips" / f"{stem}.wav"), "wb") as writer:
+            writer.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+            writer.writeframes(bytes(16))
+    assets = OfflineSpeechAdapter(tmp_path)
+    bundle = build_adapters_from_site_config(
+        cfg, rpc_client=_rpc(calls), offline_speech_port=assets,
+    )
+    audit = FakeAuditLogPort()
+    orch = _orch(site, bundle, audit)
+    assert start_mock_hardware(orch, 9000).passed
+    calls.clear()
+    if route == "publicity":
+        bundle.signal_port.set_phase(LampPhase.RED, timestamp_ms=10000)
+        assert not orch.handle_traffic_publicity_step(10100).executed
+    elif route == "hall":
+        orch.handle_hall_query(HallQueryRequest(query_text="换证", timestamp_ms=10100))
+    else:
+        record = QueueCallRecord(
+            ticket_no="A109", window_id="W01", source=QueueSource.MANUAL, timestamp_ms=10100
+        )
+        orch.handle_queue_call(10100, record)
+    print(cfg.site_id, route, calls, audit.order[-1].result)
+    assert not {"PlayTTS", "PlayMediaFile", "SendMotionCommand"}.intersection(calls)

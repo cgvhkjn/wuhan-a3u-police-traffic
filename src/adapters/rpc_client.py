@@ -139,25 +139,35 @@ def _cancelled() -> RpcResponse:
 # 延迟到调用时才读取接收方。CPython 的原生 methodcaller 在一次调用中完成查找和调用，
 # 避免线程暂停时 Python 求值栈已经持有无法撤销的 send。这里不能改回先取函数再调用。
 _deliver = methodcaller("receive")
+_invoke = methodcaller("send")
 
 
 class RpcHandoff:
     """每次播放独占一个可撤销入口，停止只替换入口，不等待网络回执。"""
 
-    def __init__(self, authorize: Callable[[], bool]) -> None:
+    def __init__(
+        self, authorize: Callable[[], bool], cancelled: Callable[[], bool] | None = None,
+    ) -> None:
         self._authorize = authorize
-        self.receive: Callable[[], Any] = _cancelled
+        self._cancelled = cancelled
+        self.send: Callable[[], Any] = _cancelled
+
+    def receive(self) -> Any:
+        # 一次性素材授权与任务许可分开，后者在交接时仍可撤销。
+        if self._cancelled is not None and self._cancelled():
+            return _CANCELLED
+        return _invoke(self)
 
     def __call__(self) -> bool:
         return self._authorize()
 
     def revoke(self) -> None:
         """尚未交付的调用改为取消，已进入接收方的调用继续按设备回执结算。"""
-        self.receive = _cancelled
+        self.send = _cancelled
 
     def dispatch(self, send: Callable[[], Any]) -> Any:
         # 绑定前或绑定中发生的停止由代次检查拦截。核验通过后禁止重新绑定。
-        self.receive = send
+        self.send = send
         if not self._authorize():
             return _CANCELLED
         return _deliver(self)
@@ -270,7 +280,13 @@ class AimDKRpcClient:
 
         if self._transport is not None:
             try:
-                return _dispatch(commit, partial(self._transport, method, url, payload, timeout))
+                reply = _dispatch(commit, partial(self._transport, method, url, payload, timeout))
+                if (
+                    not isinstance(reply, RpcResponse) or type(reply.ok) is not bool
+                    or not isinstance(reply.data, dict)
+                ):
+                    return RpcResponse(False, 0, error="无有效传输回执")
+                return reply
             except Exception as exc:  # noqa: BLE001
                 logger.warning("自定义 RPC 传输层异常 (%s %s): %s", method, url, exc)
                 return RpcResponse(ok=False, status_code=0, error=str(exc))
