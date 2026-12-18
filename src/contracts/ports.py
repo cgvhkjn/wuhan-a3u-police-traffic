@@ -10,7 +10,7 @@
 from __future__ import annotations
 
 from contextlib import AbstractContextManager
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Callable, Protocol, runtime_checkable
 
 from .models import (
     AuditLogEntry,
@@ -67,6 +67,18 @@ class OfflineMediaCheckPort(Protocol):
     def media_ready(self, file_name: str) -> bool:
         """无副作用实时核验目标离线文件在 HDU 上就绪且属本站合法用途；异常或非布尔 True 视作未就绪。"""
         ...
+
+
+@runtime_checkable
+class AudioCancelScopePort(Protocol):
+    """吴鑫（src/adapters/）音频端口可选取消域协议（P0-05）：将编排控制代次失效信号透传至提交点。
+
+    实现方应在提交临界区检查当前绑定的 `is_cancelled()`：
+    - 若在进入传输前已取消，应拒绝进入传输并返回 `(False, "CANCELLED")`（编排层不降级重发、叫号按未播报 INTERRUPTED 结算）；
+    - 已进入传输后超时/异常/缺号仍返回 `(False, "UNCONFIRMED")`，由上层按已受理不明留票或补停。
+    """
+
+    def cancel_scope(self, is_cancelled: Callable[[], bool]) -> AbstractContextManager[None]: ...
 
 
 @runtime_checkable

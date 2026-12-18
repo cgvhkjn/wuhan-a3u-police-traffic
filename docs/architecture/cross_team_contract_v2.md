@@ -34,16 +34,18 @@
 ### 2. 动作/语音/导航三态回执、媒体预检与失效取消信号（吴鑫 ↔ 任玉印｜协作 P0-05 / P0-07 / P1-05 / P2-05）
 
 - **契约位置**：
-  - `src/contracts/ports.py`：`OfflineMediaCheckPort`（`media_ready(file_name: str) -> bool`）、`RobotAudioPort`、`RobotMotionPort`、`RobotNavPort`
-- **统一三态语义**：
+  - `src/contracts/ports.py`：`OfflineMediaCheckPort`（`media_ready(file_name: str) -> bool`）、`AudioCancelScopePort`（`cancel_scope(is_cancelled: Callable[[], bool])`）、`RobotAudioPort`、`RobotMotionPort`、`RobotNavPort`
+- **统一回执语义**：
   1. **明确受理（ACCEPTED）**：动作返回 `True`；语音/导航返回 `(True, non_empty_id)` → 登记活跃任务/追踪号并承担停机取消责任。
-  2. **明确拒绝（REJECTED）**：动作返回 `False`；语音返回 `(False, trace)` 且 `trace.strip().upper() != "UNCONFIRMED"`；导航返回 `(False, ...)` → 允许按规则执行动作补偿复位或显式记录 `REJECTED`，不得盲目当成功。
-  3. **结果未知（UNCONFIRMED）**：返回 `(True, "")`（缺号）、`(False, "UNCONFIRMED")` 或调用超时/抛异常 → **严禁盲目重发**；导航锁定缺号未知态，语音按 `UNCONFIRMED` 留票待人工核实。
+  2. **明确拒绝（REJECTED）**：动作返回 `False`；语音返回 `(False, trace)` 且 `trace.strip().upper() not in ("UNCONFIRMED", "CANCELLED")`；导航返回 `(False, ...)` → 允许按规则执行动作补偿复位或显式记录 `REJECTED`，不得盲目当成功。
+  3. **提交前取消拦截（CANCELLED）**：音频端口在进入传输前于提交临界区确认已取消时返回 `(False, "CANCELLED")` → 编排层立即按 `"cancelled"` 结算（绝不降级离线，动作触发补偿复位，叫号按未播报 `INTERRUPTED` 结算、禁止按已播报结案）。
+  4. **结果未知（UNCONFIRMED）**：返回 `(True, "")`（缺号）、`(False, "UNCONFIRMED")` 或调用超时/抛异常 → **严禁盲目重发**；导航锁定缺号未知态，语音按 `UNCONFIRMED` 留票待人工核实。
 - **离线媒体预检（P0-07 / P2-05）**：
   - `hardware` 模式下且 `network_mode != "online_lan"` 或 `prefer_offline_audio=True` 时，必须注入 `offline_speech_port` 且 `audio_port.media_ready` 必须可调用；
   - `media_ready` 缺失、不可调用、返回非字面布尔 `True` 或抛异常时，**严禁静默跳过**，必须在 `play_motion` 前直接拦截（业务 RPC 为 0）。
-- **失效信号与补偿（P0-05 / P1-05）**：
-  - 编排层通过 `cancel_scope` 将停止/急停/接管失效信号传递至动作派发、在线 TTS、离线回退与 `play_media_file` 每一处最终派发点前；
+- **失效信号、提交边界与补偿（P0-05 / P1-05）**：
+  - 编排层在每次 `play_tts` / `play_media_file` 紧邻调用前（含读取 `_clock_ms()` 后）再次复检取消状态，并通过可选 `AudioCancelScopePort.cancel_scope(is_cancelled)` 将当前控制代次失效信号透传至音频适配层提交临界区；
+  - 适配层同步 `transport`/`httpx.request` 传输调用以 `commit()` 临界区为线性化点，严禁持锁等待网络收发（以免慢网络阻塞急停）；对于极端调度或真实网络下晚于 `StopPlay` 到达对端的请求，由编排层已受理回执强制补停（`StopTTSTraceId(actual)`）及补停失败留痕 `STOP_INCOMPLETE` 锁死恢复收口；
   - 同步单元动作已受理而音频明确拒绝时，执行器立即执行补偿 `reset_motion(unit.motion_id)`，若补偿复位失败则由编排锁定 `motion_reset` 未确认并写 `STOP_INCOMPLETE` 审计。
 - **最小正反例**：
   - 正例：`audio_port.media_ready("traffic_red_publicity.pcm")` 抛 `TimeoutError` → `execute_unit` 返回 `audio_mode="offline_media_unavailable", motion_accepted=False, audio_accepted=False`，`SendMotionCommand`/`PlayMediaFile` 均为 0。
@@ -100,7 +102,7 @@
 ### 发给吴鑫（`src/adapters/`）
 1. **安全告警跨周期锁存与事件级急停确认（PR #41 已合入 `main`｜P0-01 / P1-02）**：
    - 编排层已直接对接 PR #41 新增的 `pending_software_estop_id`、`pending_hardware_estop_id` 与 `acknowledge_hardware_estop(event_id)`（同时兼容 `SafetySnapshotPort`）：同码风险在正常快照后换号重现必触发新一轮处置；仅在编排确认锁定且本地停机通道无未确认残留后调用 `acknowledge_hardware_estop(event_id)`。
-2. **剩余待补项（P0-05 / P1-05 / P1-17 / P2-06 / P2-07）**：保持 `A3UAudioAdapter.media_ready(file_name)` 无副作用实时核验，确保急停/接管返回后在最终提交前拦截旧音频请求，补齐跨实例共享频控、音频完整性校验与站点/用途/请求编号隔离；适配侧单测中 `mode="hardware"` 用例请对齐新硬门禁或显式走 `mode="simulation"`。
+2. **P0-05 取消透传对接（PR #44 协同）**：编排层已在 `SyncActionAudioExecutor` 的每次音频调用前复检取消并通过可选 `AudioCancelScopePort.cancel_scope(is_cancelled)` 透传当前控制代次取消函数；请在 `A3UAudioAdapter` 实现可选 `cancel_scope(is_cancelled)` 并在 `commit()` 临界区内联合核对 `is_cancelled()`，被提交前取消拦截时返回 `(False, "CANCELLED")`（禁止回退离线且避免叫号误判为 `UNCONFIRMED`）。
 
 ### 发给尹文卓（`src/perception/`）
 1. **帧级来源绑定（PR #40 Draft 已核对｜P1-09 / P2-04）**：
