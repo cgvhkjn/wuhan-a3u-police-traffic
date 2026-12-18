@@ -28,8 +28,10 @@ from pydantic import BaseModel, Field
 
 from contracts.models import (
     AuditLogEntry,
+    ControlOwner,
     HallQueryRequest,
     QueueCallRecord,
+    SceneMode,
     SiteConfig,
     TimingPlanOption,
 )
@@ -268,18 +270,72 @@ def create_app(
 
     def _knowledge_count() -> int:
         kb = app.state.knowledge_base
-        if audit_site_id:
-            with site_knowledge_scope(audit_site_id):
-                return getattr(kb, "doc_count", 0)
-        return getattr(kb, "doc_count", 0)
+        try:
+            if audit_site_id:
+                with site_knowledge_scope(audit_site_id):
+                    count = getattr(kb, "doc_count", 0)
+            else:
+                count = getattr(kb, "doc_count", 0)
+        except Exception:  # noqa: BLE001 - 知识库异常时按本站无可用条目处理。
+            return 0
+        return count if isinstance(count, int) and not isinstance(count, bool) else 0
 
-    def _business_ready(audit_writable: bool, kb_docs: int) -> bool:
+    def _business_ready(
+        audit_writable: bool, kb_docs: int, *, runtime_snapshot: Mapping[str, Any] | None = None,
+        runtime_available: bool = True,
+    ) -> tuple[bool, dict[str, str]]:
+        """合并编排就绪结论和看板本地依赖，硬件模式缺少可信结论时保持未就绪。"""
         orch = app.state.orchestrator
         queue = app.state.queue_service
-        return bool(
-            orch is not None and orch.config.mode == "simulation" and audit_site_id
-            and audit_writable and kb_docs > 0 and queue is not None and queue.health_check()
-        )
+        issues: dict[str, str] = {}
+        if orch is None:
+            issues["dashboard_orchestrator"] = "编排器未装配"
+        if not audit_site_id or (orch is not None and orch.config.site_id != audit_site_id):
+            issues["dashboard_site"] = "看板缺少本站配置或站点与编排器不一致"
+        if not audit_writable:
+            issues["dashboard_audit"] = "本地审计不可写或未装配"
+        if kb_docs <= 0:
+            issues["dashboard_knowledge"] = "本站看板无可用审核知识条目"
+        try:
+            queue_ready = queue is not None and queue.health_check() is True
+        except Exception:  # noqa: BLE001 - 队列依赖异常不得标为业务就绪。
+            queue_ready = False
+        if not queue_ready:
+            issues["dashboard_queue"] = "叫号服务不可用或未装配"
+
+        if orch is None:
+            return False, issues
+        if not runtime_available:
+            issues["orchestrator_readiness"] = "编排器运行快照不可用"
+            return False, issues
+
+        try:
+            readiness = getattr(orch, "get_business_readiness", None)
+            if runtime_snapshot is not None and {"business_ready", "readiness_issues"} <= runtime_snapshot.keys():
+                ready = runtime_snapshot["business_ready"]
+                reported = runtime_snapshot["readiness_issues"]
+            elif callable(readiness):
+                ready, reported = readiness()
+            elif orch.config.mode == "simulation":
+                # 旧版编排器仍可用于离线演示；不能据此确认硬件准入。
+                ready = (
+                    orch.scene not in (SceneMode.ESTOP, SceneMode.FAULT, SceneMode.MANUAL_OVERRIDE, SceneMode.SELF_CHECK)
+                    and orch.control_owner == ControlOwner.AUTO
+                )
+                reported = {}
+            else:
+                ready = False
+                reported = {"orchestrator_readiness": "硬件模式缺少编排器可信业务就绪接口"}
+            if type(ready) is not bool or not isinstance(reported, dict) or any(
+                not isinstance(key, str) or not isinstance(value, str) for key, value in reported.items()
+            ):
+                raise ValueError("编排器就绪接口返回格式无效")
+            issues.update(reported)
+            if not ready and not reported:
+                issues["orchestrator_readiness"] = "编排器当前未达到业务就绪条件"
+        except Exception:  # noqa: BLE001 - 就绪接口异常或格式错误均不可视作硬件准入。
+            issues["orchestrator_readiness"] = "编排器业务就绪状态不可用"
+        return not issues, issues
 
     @app.get("/api/health")
     def health() -> dict[str, Any]:
@@ -294,10 +350,12 @@ def create_app(
         except sqlite3.Error:
             audit_writable = False
             audit_stats = {}
+        business_ready, readiness_issues = _business_ready(audit_writable, kb_docs)
         return {
             "status": "degraded" if store is not None and not audit_writable else "ok",
             "service_alive": True,
-            "business_ready": _business_ready(audit_writable, kb_docs),
+            "business_ready": business_ready,
+            "readiness_issues": readiness_issues,
             "orchestrator_bound": app.state.orchestrator is not None,
             "audit_store": audit_writable,
             "audit_stats": audit_stats,
@@ -326,15 +384,23 @@ def create_app(
     @app.get("/api/snapshot")
     def snapshot() -> dict[str, Any]:
         store = app.state.audit_store
+        orch = app.state.orchestrator
+        runtime_snapshot: Mapping[str, Any] | None = None
+        runtime_available = True
         base: dict[str, Any] = {
             "scene": "UNBOUND",
             "control_owner": "UNKNOWN",
             "pending_audit_logs": 0,
             "metrics": {},
         }
-        if app.state.orchestrator is not None:
-            base.update(app.state.orchestrator.get_runtime_snapshot())
-            base["pending_audit_logs"] = 0
+        if orch is not None:
+            try:
+                runtime_snapshot = orch.get_runtime_snapshot()
+                base.update(runtime_snapshot)
+                base["pending_audit_logs"] = 0
+            except Exception:  # noqa: BLE001 - 无法读取运行快照时保持业务未就绪。
+                runtime_available = False
+                base["scene"] = "UNKNOWN"
         if store:
             audit_stats = store.stats(site_id=audit_site_id)
             base["pending_audit_logs"] = audit_stats["pending"]
@@ -346,10 +412,15 @@ def create_app(
             base["review_items"] = store.query_recent(limit=8, only_review=True, site_id=audit_site_id)
         base["timing"] = app.state.timing
         base["mode_label"] = mode_label
-        base["orchestrator_bound"] = app.state.orchestrator is not None
-        base["business_ready"] = _business_ready(
+        base["mode"] = orch.config.mode if orch is not None else ""
+        base["orchestrator_bound"] = orch is not None
+        base["service_alive"] = True
+        business_ready, readiness_issues = _business_ready(
             store is not None and store.health_check(), _knowledge_count(),
+            runtime_snapshot=runtime_snapshot, runtime_available=runtime_available,
         )
+        base["business_ready"] = business_ready
+        base["readiness_issues"] = readiness_issues
         base["synthetic_frame"] = reset_simulated_estop is not None
         base["frame_configured"] = bool(
             source_frame and source_frame.suffix.lower() in image_types
