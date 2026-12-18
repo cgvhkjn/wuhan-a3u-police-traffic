@@ -8,6 +8,7 @@ PNC 64 位整数字符串 task_id、HDS 活跃告警与急停复位逻辑）。
 from __future__ import annotations
 
 import threading
+from contextvars import ContextVar
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -108,6 +109,7 @@ class SimAudioAdapter(PlaybackScopeMixin):
         self.hal_stop_count: int = 0
         self._play_epoch = 0
         self._preflight = threading.local()
+        self._cancel_fn = ContextVar("audio_cancel_fn", default=None)
 
     def play_tts(
         self,
@@ -116,8 +118,8 @@ class SimAudioAdapter(PlaybackScopeMixin):
         domain: str = "wuhan_traffic",
     ) -> tuple[bool, str]:
         epoch = self._play_ticket()
-        if epoch is None:
-            return False, "UNCONFIRMED"
+        if epoch is None or self._cancelled():
+            return self._not_sent("UNCONFIRMED")
         cleaned = text.strip()
         if not (self.healthy and self.tts_online) or not cleaned:
             return False, trace_id
@@ -126,8 +128,8 @@ class SimAudioAdapter(PlaybackScopeMixin):
 
         actual_trace = f"{trace_id}_simtts_{uuid.uuid4().hex[:6]}"
         with self._lock:
-            if epoch != self._play_epoch:
-                return False, "UNCONFIRMED"
+            if epoch != self._play_epoch or self._cancelled():
+                return self._not_sent("UNCONFIRMED")
             self.tts_history.append((cleaned, actual_trace, domain))
             self._statuses[actual_trace] = TTSStatus.PLAYING
         return True, actual_trace
@@ -184,8 +186,8 @@ class SimAudioAdapter(PlaybackScopeMixin):
             return False, trace_id
 
         epoch = self._play_ticket()
-        if epoch is None:
-            return False, trace_id
+        if epoch is None or self._cancelled():
+            return self._not_sent(trace_id)
         ticket = getattr(self._preflight, "ticket", None)
         self._preflight.ticket = None
         if ticket and ticket[0] == cleaned and ticket[1] != epoch:
@@ -195,8 +197,8 @@ class SimAudioAdapter(PlaybackScopeMixin):
                 self._hall.revoke(cleaned)
             return False, trace_id
         with self._lock:
-            if epoch != self._play_epoch:
-                return False, trace_id
+            if epoch != self._play_epoch or self._cancelled():
+                return self._not_sent(trace_id)
             if self._hall and not self._hall.authorize_play(cleaned, actual_trace):
                 return False, trace_id
             self.media_history.append((cleaned, actual_trace, domain))

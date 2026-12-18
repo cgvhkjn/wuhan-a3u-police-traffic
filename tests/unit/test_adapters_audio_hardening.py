@@ -710,3 +710,63 @@ def test_scope_before_online_adapter(sim, interrupt):
         count = len(audio.tts_history) if sim else ops.count("PlayTTS")
         assert count == int(interrupt == "control")
         assert pool.submit(audio.play_tts, "新请求", "fresh").result(timeout=3)[0]
+
+
+@pytest.mark.parametrize("sim", [False, True])
+@pytest.mark.parametrize("online", [False, True])
+@pytest.mark.parametrize("phase", ["early", "commit", "error", "control"])
+def test_orchestrator_cancel_scope(sim, online, phase):
+    """不调用停音，单独验证编排取消信号可阻断最终提交，并隔离嵌套请求。"""
+    calls = []
+    cancelled = threading.Event()
+
+    def check():
+        if phase == "error":
+            raise RuntimeError("模拟取消状态读取失败")
+        return cancelled.is_set()
+
+    def transport(method, url, payload, timeout):
+        calls.append(url)
+        return RpcResponse(True, 200, {"is_success": True, "trace_id": "actual"})
+
+    def ready(name):
+        if phase == "commit":
+            cancelled.set()
+        return True
+
+    class Text(str):
+        def strip(self):
+            if phase == "commit":
+                cancelled.set()
+            return super().strip()
+
+    audio = SimAudioAdapter(tts_online=True, media_ready=ready) if sim else A3UAudioAdapter(
+        rpc_client=AimDKRpcClient(transport=transport), media_ready=ready,
+    )
+    if phase == "early":
+        cancelled.set()
+    with audio.cancel_scope(check):
+        with audio.cancel_scope(lambda: False):
+            result = audio.play_tts(Text("测试"), "req") if online else (
+                audio.play_media_file(RED, "req")
+            )
+    if phase == "control":
+        assert result[0] is True
+    else:
+        assert result == (False, "CANCELLED")
+    sent = len(audio.tts_history) + len(audio.media_history) if sim else len(calls)
+    assert sent == int(phase == "control")
+    assert audio.play_tts("下一请求", "next")[0]
+
+
+def test_cancel_scope_inflight_preserves_reply():
+    """一旦传输接收请求，取消不能覆盖实际追踪号。"""
+    cancelled = threading.Event()
+
+    def transport(method, url, payload, timeout):
+        cancelled.set()
+        return RpcResponse(True, 200, {"is_success": True, "trace_id": "actual"})
+
+    audio = A3UAudioAdapter(rpc_client=AimDKRpcClient(transport=transport))
+    with audio.cancel_scope(cancelled.is_set):
+        assert audio.play_tts("测试", "req") == (True, "actual")

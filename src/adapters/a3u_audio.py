@@ -16,6 +16,7 @@ import threading
 from collections import OrderedDict
 from collections.abc import Iterator
 from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any, Callable
 
 from contracts.models import AimDKEndpointsConfig, PollingGuardConfig, TTSStatus
@@ -44,6 +45,38 @@ class PlaybackScopeMixin:
     _preflight: threading.local
     _play_epoch: int
     _stopping: int = 0
+
+    _cancel_fn: ContextVar[Callable[[], bool] | None]
+
+    @contextmanager
+    def cancel_scope(self, is_cancelled: Callable[[], bool]) -> Iterator[None]:
+        """绑定编排代次检查。内层不得屏蔽外层取消，退出时恢复原上下文。"""
+        outer = self._cancel_fn.get()
+        invalid = False
+
+        def check() -> bool:
+            nonlocal invalid
+            if not invalid:
+                try:
+                    invalid = (outer is not None and outer()) or is_cancelled() is not False
+                except Exception:
+                    # 无法确认控制权时拒绝新请求，不能回退重播。
+                    invalid = True
+            return invalid
+
+        token = self._cancel_fn.set(check)
+        try:
+            yield
+        finally:
+            self._cancel_fn.reset(token)
+
+    def _cancelled(self) -> bool:
+        check = self._cancel_fn.get()
+        return check is not None and check()
+
+    def _not_sent(self, legacy: str) -> tuple[bool, str]:
+        """旧编排不识别 CANCELLED，未绑定时保留原回执。"""
+        return False, "CANCELLED" if self._cancel_fn.get() is not None else legacy
 
     def _play_ticket(self) -> int | None:
         with self._lock:
@@ -120,6 +153,7 @@ class A3UAudioAdapter(PlaybackScopeMixin):
         self._play_epoch = 0
         self._handoffs: set[RpcHandoff] = set()
         self._preflight = threading.local()
+        self._cancel_fn = ContextVar("audio_cancel_fn", default=None)
         self._online_epochs: OrderedDict[str, int | None] = OrderedDict()
         self._stopping = 0
         self._statuses: OrderedDict[str, TTSStatus] = OrderedDict()
@@ -134,7 +168,7 @@ class A3UAudioAdapter(PlaybackScopeMixin):
         def commit() -> bool:
             # 授权只核对业务资格，尚未领取的传输可以继续撤销。
             with self._lock:
-                if self._stopping or epoch != self._play_epoch:
+                if self._stopping or epoch != self._play_epoch or self._cancelled():
                     return False
                 if self._hall and url == self._play_media_url:
                     return self._hall.authorize_play(payload["file_name"], payload["trace_id"])
@@ -175,6 +209,8 @@ class A3UAudioAdapter(PlaybackScopeMixin):
     ) -> tuple[bool, str]:
         """联网 TTS 播报，返回 (is_accepted, actual_trace_id)。"""
         epoch = self._play_ticket()
+        if self._cancelled():
+            return False, "CANCELLED"
         cleaned = text.strip()
         # 编排在没有离线文件时仍可能尝试 TTS，离线站点禁止向公网通道降级。
         if not cleaned or not self._tts_online:
@@ -198,7 +234,7 @@ class A3UAudioAdapter(PlaybackScopeMixin):
         resp = self._submit_audio(epoch, self._play_tts_url, payload)
         if resp is None:
             # 防止编排把被抢占的在线请求重发为离线播报。
-            return False, _UNCONFIRMED
+            return self._not_sent(_UNCONFIRMED)
         return self._parse_tts_submit_response(resp.ok, resp.data, trace_id, online=True)
 
     def action_media_ready(self, action_id: str, file_name: str) -> bool:
@@ -250,7 +286,9 @@ class A3UAudioAdapter(PlaybackScopeMixin):
         """离线音频文件播报（无 Wi-Fi 首选），返回 (is_accepted, actual_trace_id)。"""
         epoch = self._play_ticket()
         cleaned = file_name.strip()
-        if epoch is None or not cleaned or not trace_id.strip():
+        if epoch is None or self._cancelled():
+            return self._not_sent(trace_id)
+        if not cleaned or not trace_id.strip():
             return False, trace_id
         # execute_unit 在在线播报返回 False 时会用原请求号回退，受理不明时禁止重播。
         with self._lock:
@@ -277,6 +315,8 @@ class A3UAudioAdapter(PlaybackScopeMixin):
         }
         resp = self._submit_audio(epoch, self._play_media_url, payload)
         if resp is None:
+            if self._cancelled() or self._play_ticket() != epoch:
+                return self._not_sent(trace_id)
             return False, trace_id
         return self._parse_tts_submit_response(resp.ok, resp.data, trace_id)
 
