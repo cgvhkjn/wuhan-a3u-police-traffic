@@ -244,7 +244,6 @@ class ROS2TopicFrameSource:
                 node.destroy_node()
         except Exception:
             pass
-        should_shutdown = False
         if registered and rclpy is not None:
             with self._context_lock:
                 context_key = id(rclpy)
@@ -252,17 +251,17 @@ class ROS2TopicFrameSource:
                 if entry is not None:
                     if entry[1] == 1:
                         self._context_users.pop(context_key, None)
-                        should_shutdown = entry[2]
+                        # 新实例的 ok/init/create 必须等旧上下文完全退出。
+                        try:
+                            if entry[2] and rclpy.ok():
+                                rclpy.shutdown()
+                        except Exception:
+                            pass
                     else:
                         self._context_users[context_key] = (
                             rclpy,
                             entry[1] - 1,
                             entry[2],
                         )
-        try:
-            if should_shutdown and rclpy is not None and rclpy.ok():
-                rclpy.shutdown()
-        except Exception:
-            pass
         self._rclpy = None
         self._owns_context = False

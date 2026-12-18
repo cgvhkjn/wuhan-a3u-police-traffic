@@ -92,7 +92,10 @@ class PerceptionService(OfflineTimingAdvisor):
             self.scene.min_confidence,
         )
         with self._lock:
-            pairs = self.tracker.update(detected, current.timestamp_ms)
+            if isinstance(self.tracker, SimpleTracker):
+                pairs = self.tracker.update_for_scene(self.scene, detected, current.timestamp_ms)
+            else:
+                pairs = self.tracker.update(detected, current.timestamp_ms)
 
             lamp: LampPhase | None = None
             if self.lamp_provider is not None:

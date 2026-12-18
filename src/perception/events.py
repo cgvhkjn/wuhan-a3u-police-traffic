@@ -144,63 +144,28 @@ class EventJudger:
                 None,
             )
             previous_lane = None
+            crossing_lanes = []
             if len(track_points) >= 2:
-                previous_lane = next(
-                    (
-                        candidate
-                        for candidate in self.scene.lanes
-                        if point_in_polygon(track_points[-2], candidate.polygon)
-                        or segment_intersects_polygon(
-                            (track_points[-2], track_points[-1]), candidate.polygon
-                        )
-                    ),
-                    None,
-                )
-            trajectory_lane = next(
-                (
-                    candidate
-                    for candidate in self.scene.lanes
-                    if len(track_points) >= 2
-                    and any(
-                        segment_intersects_polygon((start, end), candidate.polygon)
-                        for start, end in zip(track_points, track_points[1:])
-                    )
-                ),
-                None,
-            )
-            line_lane_candidate = previous_lane or lane or trajectory_lane
-            line_key = (
-                f"{line_lane_candidate.roi_id}:"
-                f"{line_lane_candidate.stop_line!r}"
-                if line_lane_candidate is not None
-                else ""
-            )
-            crossing_memory = (
-                state.line_crossing_memory.setdefault(
-                    line_key,
-                    LineCrossingMemory(
-                        processed_observations=max(0, state.observation_count - 2)
-                    ),
-                )
-                if line_key
-                else None
-            )
-            crossing_lane = next(
-                (
-                    line_lane_candidate
-                    for _ in (0,)
-                    if line_lane_candidate is not None
-                    and crossed_line(
+                step = (track_points[-2], track_points[-1])
+                for candidate in self.scene.lanes:
+                    if not segment_intersects_polygon(step, candidate.polygon):
+                        continue
+                    if previous_lane is None and point_in_polygon(step[0], candidate.polygon):
+                        previous_lane = candidate
+                    if candidate.stop_line is None:
+                        continue
+                    # 同一步可能离开主道并穿越支道。每条线独立更新，不能在首个 ROI 停止。
+                    line_key = f"{candidate.roi_id}:{candidate.stop_line!r}"
+                    memory = state.line_crossing_memory.setdefault(line_key, LineCrossingMemory())
+                    if crossed_line(
                         track_points,
-                        line_lane_candidate.stop_line,
-                        crossing_memory=crossing_memory,
+                        candidate.stop_line,
+                        crossing_memory=memory,
                         observation_count=state.observation_count,
-                    )
-                ),
-                None,
-            )
+                    ):
+                        crossing_lanes.append(candidate)
             zone = self.scene.zone_for(center)
-            event_lane = crossing_lane or lane or previous_lane
+            event_lane = lane or previous_lane
             zone_id = event_lane.roi_id if event_lane else (zone.zone_id if zone else "unzoned")
 
             # 头盔关联：基于头盔自身面积重叠率，回写 state.helmet_seen，
@@ -219,11 +184,7 @@ class EventJudger:
                 point_in_polygon(center, z.polygon) for z in helmet_zones
             )
 
-            # 用运动起点所在车道关联停止线，车辆刚越线离开 ROI 时仍可判定。
-            crossing = crossing_lane is not None
             red_light = lamp_phase == LampPhase.RED
-            line_lane = crossing_lane or lane
-            line_kind = line_lane.stop_line_kind if line_lane else LINE_KIND_SIGNAL_STOP
 
             # 1. 未戴头盔：仅针对骑手/二轮车上乘员/no_helmet 标签。
             if (
@@ -240,19 +201,16 @@ class EventJudger:
             # 2/4. 闯红灯与越线互斥，且区分线类型：
             # - signal_stop：仅红灯期越线报 RED_LIGHT_RUN；绿灯正常通过不报违规。
             # - no_cross：禁越实线/警戒线，任意灯态越线均报 LINE_CROSSING。
-            if crossing and det.label in VEHICLE_LABELS | RIDER_LABELS:
-                if line_kind == LINE_KIND_SIGNAL_STOP:
-                    if red_light:
-                        events.append(
-                            self._emit(
-                                EventType.RED_LIGHT_RUN, zone_id, state, now_ms, det.confidence
-                            )
-                        )
-                else:
+            if det.label in VEHICLE_LABELS | RIDER_LABELS:
+                for crossed_lane in crossing_lanes:
+                    if crossed_lane.stop_line_kind == LINE_KIND_SIGNAL_STOP:
+                        if not red_light:
+                            continue
+                        event_type = EventType.RED_LIGHT_RUN
+                    else:
+                        event_type = EventType.LINE_CROSSING
                     events.append(
-                        self._emit(
-                            EventType.LINE_CROSSING, zone_id, state, now_ms, det.confidence
-                        )
+                        self._emit(event_type, crossed_lane.roi_id, state, now_ms, det.confidence)
                     )
 
             # 3. 逆行：车道许可方向 + 方向余弦约束，限定车辆/骑手类别。
@@ -281,10 +239,10 @@ class EventJudger:
                 det.label in VEHICLE_LABELS
                 and lane
                 and lane.stop_line
-                and not crossing
+                and not crossing_lanes
                 and distance_point_to_segment(center, lane.stop_line)
                 <= self.scene.line_press_tolerance_px
-                and (line_kind == LINE_KIND_NO_CROSS or red_light)
+                and (lane.stop_line_kind == LINE_KIND_NO_CROSS or red_light)
             ):
                 events.append(
                     self._emit(EventType.LINE_PRESSING, zone_id, state, now_ms, det.confidence)

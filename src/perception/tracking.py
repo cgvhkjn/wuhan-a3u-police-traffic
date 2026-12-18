@@ -8,9 +8,11 @@
 
 from __future__ import annotations
 
+import threading
 from typing import Iterable, Protocol
 
 from .anonymity import make_anonymous_track_id
+from .calibration import SceneConfig
 from .types import Detection, TrackState, bbox_iou
 
 
@@ -35,6 +37,20 @@ class SimpleTracker:
         self._prefix = id_prefix
         self._tracks: dict[str, TrackState] = {}
         self._counter = 0
+        self._scene: SceneConfig | None = None
+        self._scene_lock = threading.Lock()
+
+    def update_for_scene(
+        self, scene: SceneConfig, detections: Iterable[Detection], now_ms: int
+    ) -> list[tuple[TrackState, Detection]]:
+        """每帧核对标定，避免多个服务交替使用跟踪器时串用旧轨迹。"""
+
+        with self._scene_lock:
+            if self._scene != scene:
+                # 同站点换线也须丢弃旧轨迹及其越线记忆，保留递增的匿名 ID。
+                self._tracks.clear()
+                self._scene = scene
+            return self.update(detections, now_ms)
 
     @property
     def tracks(self) -> dict[str, TrackState]:

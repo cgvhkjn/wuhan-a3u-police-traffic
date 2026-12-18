@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
-from .types import bbox_center
+from .types import LineCrossingMemory, bbox_center
 
 Point = tuple[float, float]
 Segment = tuple[Point, Point]
@@ -376,7 +376,7 @@ def crossed_line(
     line: Segment | None,
     latest_step_only: bool = True,
     *,
-    crossing_memory: Any | None = None,
+    crossing_memory: LineCrossingMemory | None = None,
     observation_count: int | None = None,
 ) -> bool:
     """判定轨迹是否跨过有限停止线。
@@ -390,88 +390,50 @@ def crossed_line(
     points = list(trajectory)
     if len(points) < 2:
         return False
-    if crossing_memory is None and observation_count is None:
-        first_step = len(points) - 2 if latest_step_only else 0
-        prior_side = 0
-        touched = False
-        last_nonzero = None
-        for point in points[max(0, first_step - 1) :]:
-            side_value = _line_side(point, line)
-            side = 0 if abs(side_value) < 1e-9 else (1 if side_value > 0 else -1)
-            if side == 0:
-                touched = _point_on_segment(point, line)
-                if not touched:
-                    prior_side = 0
-                    last_nonzero = None
-                continue
-            if prior_side and side != prior_side:
-                if strictly_crosses_line((last_nonzero, point), line) or touched:
-                    return True
-            prior_side = side
-            last_nonzero = point
-            touched = False
-        return False
-    first_step = len(points) - 2 if latest_step_only else 0
+    # 无持久记忆时用同一套规则回放轨迹。历史步只恢复侧别，默认仅末步可触发。
+    memory = LineCrossingMemory()
+    start = 0
     if crossing_memory is not None and observation_count is not None:
-        dropped_points = max(0, observation_count - len(points))
-        first_step = min(
-            len(points),
-            max(0, crossing_memory.processed_observations - dropped_points),
-        )
-        previous_side = crossing_memory.last_side
-        touched = crossing_memory.touched_finite_segment
-        last_nonzero = crossing_memory.last_nonzero_point
-        for index in range(first_step, len(points)):
-            point = points[index]
-            side_value = _line_side(point, line)
-            side = 0 if abs(side_value) < 1e-9 else (1 if side_value > 0 else -1)
-            if side == 0:
-                touched = _point_on_segment(point, line)
-                crossing_memory.processed_observations = dropped_points + index + 1
-                if not touched:
-                    previous_side = 0
-                    last_nonzero = None
-                continue
-            if previous_side and side != previous_side:
-                if strictly_crosses_line((last_nonzero, point), line) or touched:
-                    crossing_memory.processed_observations = observation_count
-                    crossing_memory.last_nonzero_point = point
-                    crossing_memory.last_side = side
-                    crossing_memory.touched_finite_segment = False
-                    return True
-            previous_side = side
-            last_nonzero = point
-            touched = False
-            crossing_memory.processed_observations = dropped_points + index + 1
-        crossing_memory.processed_observations = observation_count
-        crossing_memory.last_nonzero_point = last_nonzero
-        crossing_memory.last_side = previous_side
-        crossing_memory.touched_finite_segment = touched
-        return False
-    for index in range(first_step, len(points) - 1):
-        start, end = points[index], points[index + 1]
-        if strictly_crosses_line((start, end), line):
-            return True
+        memory = crossing_memory
+        dropped = max(0, observation_count - len(points))
+        if not dropped <= memory.processed_observations <= observation_count:
+            # 缺失的轨迹已经滑出窗口，不能把断开的两段拼成一次越线。
+            memory.last_side = 0
+            memory.last_nonzero_point = None
+            memory.touched_finite_segment = False
+        else:
+            start = memory.processed_observations - dropped
 
-        end_side = _line_side(end, line)
-        if abs(end_side) < 1e-9:
-            continue
-        previous = index
-        while previous >= 0 and abs(_line_side(points[previous], line)) < 1e-9:
-            previous -= 1
-        if previous < 0:
+    crossed = False
+    for index in range(start, len(points)):
+        point = points[index]
+        value = _line_side(point, line)
+        if abs(value) < 1e-9:
+            memory.touched_finite_segment = _point_on_segment(point, line)
+            if not memory.touched_finite_segment:
+                # 沿停止线滑出端点后，不能跨过延长线追溯到先前的触线。
+                memory.last_side = 0
+                memory.last_nonzero_point = None
             continue
 
-        previous_side = _line_side(points[previous], line)
-        if previous_side * end_side >= 0:
-            continue
-        crossed_at_finite_touch = any(
-            _point_on_segment(points[point_index], line)
-            for point_index in range(previous + 1, index + 1)
-        )
-        if crossed_at_finite_touch:
-            return True
-    return False
+        side = 1 if value > 0 else -1
+        if (
+            (not latest_step_only or index == len(points) - 1)
+            and memory.last_side == -side
+            and memory.last_nonzero_point is not None
+            and (
+                memory.touched_finite_segment
+                or strictly_crosses_line((memory.last_nonzero_point, point), line)
+            )
+        ):
+            crossed = True
+        memory.last_nonzero_point = point
+        memory.last_side = side
+        memory.touched_finite_segment = False
+
+    if observation_count is not None:
+        memory.processed_observations = observation_count
+    return crossed
 
 
 def distance_point_to_segment(point: Point, line: Segment) -> float:
