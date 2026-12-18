@@ -112,6 +112,22 @@ def test_queue_receipt_must_match_current_audio(config, field, value):
     assert evaluate_soak_acceptance(summary)
 
 
+def test_virtual_reminder_follows_publicity_receipt(config):
+    """第 30 轮注入 220 ms 偏斜，提醒必须在宣传受理之后，不能吞掉工时。"""
+    audit = FakeAuditLogPort()
+    summary = run_soak_test(replace(config, duration_sec=310), ports={"audit": audit})
+    assert summary.completed_cycles == 31 and summary.unexpected_failures == 0
+    assert summary.sync_skew_samples == 31
+    publicity = [e for e in audit.order if e.category == "traffic_publicity"]
+    (reminder,) = [e for e in audit.order if e.category == "vision_event"]
+    assert reminder.metadata["motion_triggered"] and reminder.metadata["audio_triggered"]
+    skew = publicity[29].metadata["start_skew_ms"]
+    assert skew == 220
+    assert publicity[29].timestamp_ms + skew <= reminder.timestamp_ms < publicity[30].timestamp_ms
+    assert summary.unknown_duration_ms == 0
+    assert not evaluate_soak_acceptance(summary)
+
+
 def test_missing_planned_faults_reject_acceptance(config):
     class ReadOnlySignal:
         now = 1_000_000

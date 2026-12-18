@@ -1427,6 +1427,10 @@ def run_soak_test(
                         returned_ms = start_ms + math.ceil((returned - mono_origin) * 1000)
                         guard_start_ms = max(guard_start_ms, returned_ms)
                     action_busy_until_ms = guard_start_ms + dur_ms
+                    if not cfg.realtime:
+                        # 串行业务从本轮宣传回执时刻往后排，保留偏斜样本及原始轮询节拍。
+                        # 不钳制编排层时间，真正的回拨仍由工时核算单独记录。
+                        now_ts = guard_start_ms
                 elif not dec.executed:
                     action_busy_until_ms = now_ts
 

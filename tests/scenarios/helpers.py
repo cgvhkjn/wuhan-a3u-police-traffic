@@ -248,7 +248,8 @@ def build_scenario_orchestrator(
         "perception": FakePerceptionPort(),
         "timing": FakeTimingAdvisorPort(),
     }
-    ports.update(normalize_port_overrides(port_overrides))
+    overrides = normalize_port_overrides(port_overrides)
+    ports.update(overrides)
 
     kw = {kw_name: ports[short_key] for short_key, kw_name in _PORT_KEY_MAP.items()}
     statuses = verify_port_bindings(**kw)
@@ -262,4 +263,8 @@ def build_scenario_orchestrator(
         timing_plans_path=TIMING_PLANS_YAML,
         **kw,
     )
+    # 只给本函数创建的同站模拟源赋值，不重写调用方注入的旧站或未知来源快照。
+    if "perception" not in overrides:
+        perception = ports["perception"]
+        perception.snapshot = perception.snapshot.model_copy(update={"source_site_id": orch.config.site_id})
     return orch, ports

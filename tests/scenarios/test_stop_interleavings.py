@@ -1,7 +1,9 @@
 """P0-1 / P0-2：在真实编排器与受控端口之间制造确定的回执顺序。"""
 
 from concurrent.futures import ThreadPoolExecutor
+from itertools import product
 from threading import Event
+from unittest.mock import Mock
 
 import pytest
 
@@ -181,3 +183,223 @@ def test_publicity_cleanup_cannot_lose_failure(ramp_orchestrator, monkeypatch, b
         f"在途={during['stop_in_flight']}，场景={after['scene']}，"
         f"导航调用={len(attempts)}，晚到审计={[e.result for e in late_events]}"
     )
+
+
+@pytest.mark.parametrize("channel", ["stop_tts", "stop_hal_audio", "reset_motion"])
+@pytest.mark.parametrize("interleave", ["recover", "estop", "takeover"])
+def test_stale_success_preserves_preemption(ramp_orchestrator, monkeypatch, channel, interleave):
+    """先建立真实活动 trace，逐个挂起三个通道的首次成功回执。"""
+    orch, ports = ramp_orchestrator
+    assert orch.run_self_check(9000, "qa").passed
+    assert orch.handle_traffic_publicity_step(10000).executed
+    port = ports["motion" if channel == "reset_motion" else "audio"]
+    original = getattr(port, channel)
+    entered, release, expired = Event(), Event(), Event()
+    receipts = []
+
+    def delayed(*args, **kwargs):
+        first = not entered.is_set()
+        if first:
+            entered.set()
+            if not release.wait(5):
+                expired.set()
+        result = original(*args, **kwargs)
+        receipts.append((first, result))
+        return result
+
+    monkeypatch.setattr(port, channel, delayed)
+    nav = ports["nav"]
+    attempts = []
+    submit = nav.navigate_to_goal
+
+    def observe(*args, **kwargs):
+        attempts.append((args, kwargs))
+        return submit(*args, **kwargs)
+
+    monkeypatch.setattr(nav, "navigate_to_goal", observe)
+    recovered = dispatched = False
+    with ThreadPoolExecutor(1) as pool:
+        future = pool.submit(orch.handle_traffic_publicity_step, 19000)
+        try:
+            assert entered.wait(3), channel
+            during = orch.get_runtime_snapshot()["stop_in_flight"]
+            if interleave == "recover":
+                recovered = orch.confirm_recovery("qa", "清理中", 19001)
+                try:
+                    dispatched, _ = orch.dispatch_patrol_waypoint(1, 2, "qa", 19002)
+                except RuntimeError:
+                    pass
+            elif interleave == "estop":
+                orch.trigger_estop("急停优先", 19001, operator_id="qa")
+            else:
+                orch.takeover_manual("qa", "人工优先", 19001)
+            before = orch.get_runtime_snapshot()
+        finally:
+            release.set()
+        try:
+            decision = future.result(timeout=5)
+        except RuntimeError:
+            # 允许旧任务报告被抢占，恢复请求本身不得抢占清理。
+            assert interleave != "recover" or recovered or dispatched
+        else:
+            assert not decision.executed
+    assert not expired.is_set() and receipts[-1] == (True, True)
+    after = orch.get_runtime_snapshot()
+    expected = {"estop": SceneMode.ESTOP, "takeover": SceneMode.MANUAL_OVERRIDE}
+    if interleave in expected:
+        for state in (before, after):
+            assert state["scene"] == expected[interleave].value
+            assert state["control_owner"] == ControlOwner.HUMAN.value
+    assert not after["stop_unconfirmed_reason"] and after["stop_in_flight"] == 0
+    assert all(e.result != "STOP_INCOMPLETE" for e in ports["audit"].order)
+    observed = (
+        during,
+        before["stop_in_flight"],
+        recovered,
+        dispatched,
+        len(attempts),
+        after["scene"],
+    )
+    assert (
+        during > 0
+        and before["stop_in_flight"] > 0
+        and not recovered
+        and not dispatched
+        and not attempts
+        and not nav.active_tasks
+        and after["scene"] == expected.get(interleave, SceneMode.FAULT).value
+    ), observed
+
+
+# 顺序与 docs/acceptance/a3u_review_32/stop_225.csv 一致。每组都要先建立活动宣传。
+_BRANCHES = {
+    "rejected": "command_rejected",
+    "stale": "signal_stale",
+    "conflict": "command_conflict",
+    "missing": "action_missing",
+    "switch": "traffic_publicity",
+}
+_CHANNELS = {
+    "stop_tts": ("tts_stopped", "tts"),
+    "stop_hal_audio": ("hal_audio_stopped", "hal_audio"),
+    "reset_motion": ("motion_reset", "motion_reset"),
+}
+
+
+def _stop_matrix():
+    rows = product(
+        _BRANCHES, _CHANNELS, ("ok", "false", "raise"),
+        ("control", "stop", "estop", "takeover", "estop_failure"),
+    )
+    for index, row in enumerate(rows, 1):
+        yield pytest.param(*row, id=f"M{index:03d}")
+
+
+@pytest.mark.parametrize("branch,channel,reply,interrupt", list(_stop_matrix()))
+def test_stop_matrix(ramp_orchestrator, monkeypatch, branch, channel, reply, interrupt):
+    """挂起清理的首个目标回执，独立控制抢占方回执，再核对通道、归属和终态。"""
+    orch, ports = ramp_orchestrator
+    assert orch.run_self_check(9000, "qa").passed
+    if branch in {"stale", "conflict"}:
+        assert orch.handle_traffic_publicity_step(10000).executed
+    now, command = _cleanup_request(branch, orch, ports)
+    if branch == "switch":
+        ports["audio"].healthy = False  # 新相位双拒，保留原活动 trace 和动作。
+    trace, motion = orch.executor.active_trace_id, orch.executor.active_motion_id
+    assert trace and motion
+    expected_args = {"stop_tts": (trace,), "reset_motion": (motion,), "stop_hal_audio": ()}
+    port = ports["motion" if channel == "reset_motion" else "audio"]
+    original = getattr(port, channel)
+    field, label = _CHANNELS[channel]
+    entered, release, expired = Event(), Event(), Event()
+    calls = []
+
+    def controlled(*args):
+        calls.append(args)
+        if len(calls) == 1:
+            entered.set()
+            if not release.wait(5):
+                expired.set()
+            if reply == "raise":
+                raise OSError("模拟首次通道异常")
+            if reply == "false":
+                return False
+        return original(*args)
+
+    monkeypatch.setattr(port, channel, controlled)
+    nav = ports["nav"]
+    submit = Mock(wraps=nav.navigate_to_goal)
+    monkeypatch.setattr(nav, "navigate_to_goal", submit)
+    emergency = interrupt in {"estop", "estop_failure"}
+    # 急停自己的失败必须与旧回执来自不同通道，才能检测互相覆盖。
+    other = "reset_motion" if channel != "reset_motion" else "stop_hal_audio"
+    other_port = ports["motion" if other == "reset_motion" else "audio"]
+    emergency_failures = set()
+    with ThreadPoolExecutor(1) as pool:
+        future = pool.submit(orch.handle_traffic_publicity_step, now, command)
+        try:
+            assert entered.wait(3), (branch, channel, calls)
+            assert calls == [expected_args[channel]]
+            assert orch.get_runtime_snapshot()["stop_in_flight"] > 0
+            if interrupt == "estop_failure":
+                rejected = Mock(return_value=False)
+                with monkeypatch.context() as patch:
+                    patch.setattr(other_port, other, rejected)
+                    orch.trigger_estop("急停", now + 1, operator_id="qa")
+                rejected.assert_called_once_with(*expected_args[other])
+                emergency_failures.add(_CHANNELS[other][1])
+            elif emergency:
+                orch.trigger_estop("急停", now + 1, operator_id="qa")
+            elif interrupt == "takeover":
+                orch.takeover_manual("qa", "人工接管", now + 1)
+            elif interrupt == "stop":
+                orch.stop_current_execution("qa", now + 1)
+            assert len(calls) == (1 if interrupt == "control" else 2)
+            assert not orch.confirm_recovery("qa", "仍在清理", now + 2)
+            with pytest.raises(RuntimeError):
+                orch.dispatch_patrol_waypoint(1, 2, "qa", now + 3)
+            submit.assert_not_called()
+            before = orch.get_runtime_snapshot()
+            offset = len(ports["audit"].order)
+        finally:
+            release.set()
+        if interrupt == "control":
+            assert not future.result(timeout=5).executed
+        else:
+            with pytest.raises(RuntimeError, match="急停|接管|故障|中止|未完全确认"):
+                future.result(timeout=5)
+
+    after = orch.get_runtime_snapshot()
+    assert not expired.is_set() and before["stop_in_flight"] > 0 and after["stop_in_flight"] == 0
+    if emergency or interrupt == "takeover":
+        expected = SceneMode.ESTOP if emergency else SceneMode.MANUAL_OVERRIDE
+        for state in (before, after):
+            assert state["scene"] == expected.value and state["control_owner"] == ControlOwner.HUMAN.value
+    else:
+        fault = reply != "ok" or (branch == "stale" and interrupt == "control")
+        assert orch.scene == (SceneMode.FAULT if fault else SceneMode.PAUSED)
+
+    final_failures = emergency_failures | ({label} if reply != "ok" else set())
+    for state, expected_labels in ((before, emergency_failures), (after, final_failures)):
+        reason = state["stop_unconfirmed_reason"] or ""
+        assert bool(reason) == bool(expected_labels)
+        assert {name for _, name in _CHANNELS.values() if name in reason} == expected_labels, reason
+    late = ports["audit"].order[offset:]
+    failures = [e for e in late if e.result == "STOP_INCOMPLETE"]
+    if reply == "ok":
+        assert not failures
+    else:
+        (event,) = failures
+        assert event.category == _BRANCHES[branch] and event.human_review_required
+        info = event.metadata.get("phase_switch_cleanup", event.metadata)
+        for key, _ in _CHANNELS.values():
+            assert info[key] is (key != field), info
+    if interrupt == "control" and reply == "ok":
+        (event,) = [e for e in late if e.category == _BRANCHES[branch]]
+        info = event.metadata.get("phase_switch_cleanup", event.metadata)
+        assert all(info[key] is True for key, _ in _CHANNELS.values())
+    if final_failures:
+        if emergency:
+            ports["safety"].emergency.software_emergency_stop = False
+        ports["audio"].healthy = ports["motion"].healthy = True
+        assert not orch.confirm_recovery("qa", "未核清", now + 4)

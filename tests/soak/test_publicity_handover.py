@@ -5,7 +5,7 @@ from threading import Event
 
 import pytest
 
-from contracts.models import EventType, VisionEvent
+from contracts.models import EventType, LampPhase, VisionEvent
 from orchestrator import MissionOrchestrator, load_approved_actions, load_site_config
 from tests.fakes.in_memory_ports import (
     FakeAudioPort,
@@ -86,6 +86,23 @@ def test_reminder_replaces_only_accepted_channels(motion, audio):
     assert result == expected
 
 
+def test_reminder_before_prior_receipt_is_unknown(monkeypatch):
+    run = PublicityRun(SITE_1F_RAMP)
+    play = run.motion.play_motion
+
+    def delayed(*args, **kwargs):
+        accepted = play(*args, **kwargs)
+        run.now = 11000
+        return accepted
+
+    with monkeypatch.context() as patch:
+        patch.setattr(run.motion, "play_motion", delayed)
+        run.start(10000)
+    receipt = run.remind(10500)
+    assert receipt["motion_triggered"] and receipt["audio_triggered"]
+    assert run.stop(15000) == (0, 6000)
+
+
 def test_uncertain_replacement_is_not_known_worken(monkeypatch):
     run = PublicityRun(SITE_1F_RAMP)
     run.start(10000)
@@ -150,3 +167,30 @@ def test_virtual_eight_hours_of_repeated_handover(site):
     assert run.audit.pending_count() == 0
     expected = [(hour * 900_000, 0) for hour in range(1, 9)]
     assert cumulative == expected, f"每小时累计（有效、未知）ms={cumulative}"
+
+
+@pytest.mark.parametrize("site", [SITE_1F_RAMP, SITE_8F_HALL], ids=["1f", "8f"])
+@pytest.mark.parametrize("remind", [False, True], ids=["uninterrupted", "replaced"])
+def test_green_partial_after_reminder_does_not_resettle_red(site, remind):
+    run = PublicityRun(site)
+    run.start(10000)
+    if remind:
+        receipt = run.remind(11000)
+        assert receipt["motion_triggered"] and receipt["audio_triggered"]
+    run.signal.lamp.phase = LampPhase.GREEN
+    run.signal.lamp.timestamp_ms = run.now = 12000
+    run.motion.healthy = False
+    assert not run.orch.handle_traffic_publicity_step(run.now).executed
+    entry = run.audit.order[-1]
+    assert entry.result == "PARTIAL"
+    assert not entry.metadata["motion_accepted"] and entry.metadata["audio_accepted"]
+    cleanup = "phase_switch_cleanup" in entry.metadata
+    if not remind:
+        assert entry.metadata.get("phase_switch_cleanup_ok") is True
+    metrics = run.orch.get_runtime_snapshot()["metrics"]
+    actual = (cleanup, metrics["worken_active_ms"], metrics["unknown_duration_ms"])
+    run.motion.healthy = True
+    settled = run.stop(13000)
+    assert run.stop(14000) == settled == actual[1:]
+    # 允许新请求自身的保护性停止。只有未被接替的红灯宣传才有跨相位清理。
+    assert actual == (not remind, 1000 if remind else 2000, 0), actual
