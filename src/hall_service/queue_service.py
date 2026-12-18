@@ -17,7 +17,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
@@ -62,6 +62,8 @@ class QueueAttempt:
     fetching: bool = False
     retry_round_id: str | None = None
     round_id: str = field(default_factory=lambda: uuid4().hex)
+    receipt: AuditLogEntry | None = None
+    site_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -73,17 +75,38 @@ class PendingQueueRetry:
 
 
 class QueueRecoveryStore(Protocol):
-    def load_queue_recovery(self, site_id: str) -> list[PendingQueueRetry]: ...
+    def load_queue_recovery(
+        self, site_id: str, *, include_active: bool = True,
+    ) -> list[PendingQueueRetry]: ...
+
+    def load_manual_calls(self, site_id: str) -> list[QueueCallRecord]: ...
+
+    def save_manual_calls(
+        self, site_id: str, records: Iterable[QueueCallRecord], *, max_pending: int,
+        now_ms: int, dedup_window_ms: int, allow_existing: bool = False,
+    ) -> None: ...
+
+    def load_recent_calls(self, site_id: str, now_ms: int, dedup_window_ms: int) -> dict[str, int]: ...
+
+    def active_queue_tickets(self, site_id: str) -> set[str]: ...
+
+    def capture_queue_receipts(self, attempt: QueueAttempt) -> AbstractContextManager[list[AuditLogEntry]]: ...
 
     def reserve_queue_round(
-        self, site_id: str, pending: PendingQueueRetry, previous_round: str | None,
+        self, site_id: str, pending: PendingQueueRetry, previous_round: str | None, *,
+        now_ms: int, dedup_window_ms: int, require_manual: bool = False,
     ) -> None: ...
 
     def settle_queue_round(
         self, site_id: str, ticket_no: str, round_id: str, pending: PendingQueueRetry | None,
+        *, called_at_ms: int | None = None,
     ) -> None: ...
 
-    def resolve_queue_round(self, entry: AuditLogEntry, pending: PendingQueueRetry) -> None: ...
+    def release_queue_round(self, round_id: str, *, completed: bool = False) -> None: ...
+
+    def resolve_queue_round(
+        self, entry: AuditLogEntry, pending: PendingQueueRetry, *, called_at_ms: int | None = None,
+    ) -> None: ...
 
 
 def _default_clock() -> int:
@@ -125,6 +148,8 @@ class DualSourceQueueService:
         self._manual: deque[QueueCallRecord] = deque()
         # 保存原始事件时间和本机接收时间，异源时钟偏差不影响去重。
         self._recent: dict[str, tuple[int, int]] = {}
+        self._persisted_recent: dict[str, int] = {}
+        self._active_elsewhere: set[str] = set()
         self._in_flight: dict[str, QueueAttempt] = {}
         self._retry: dict[str, PendingQueueRetry] = {}
         self._recovery_store: QueueRecoveryStore | None = None
@@ -144,11 +169,15 @@ class DualSourceQueueService:
                 return
             if self._recovery_store is not None or self._in_flight or self._retry:
                 raise ValueError("请用新的叫号队列实例绑定本站恢复存储")
-            self._retry.update({
-                pending.record.ticket_no: pending for pending in store.load_queue_recovery(site_id)
-            })
+            store.load_queue_recovery(site_id, include_active=False)
+            if self._manual:
+                store.save_manual_calls(
+                    site_id, self._manual, max_pending=self._max_manual,
+                    now_ms=self._clock(), dedup_window_ms=self._dedup_window_ms, allow_existing=True,
+                )
             self._site_id = site_id
             self._recovery_store = store
+            self._refresh_persisted()
 
     # ---- QueueCallPort ----------------------------------------------------
 
@@ -157,6 +186,7 @@ class DualSourceQueueService:
         attempt = self._attempt.get()
         with self._lock:
             self._assert_unclaimed(attempt)
+            self._refresh_persisted()
             if attempt is not None:
                 if attempt.retry_ticket is not None:
                     retry = self._retry_for_round(attempt.retry_ticket, attempt.retry_round_id)
@@ -169,10 +199,13 @@ class DualSourceQueueService:
             api_record = self._fetch_from_api()
             with self._lock:
                 self._expire_recent()
+                self._refresh_persisted()
                 record = api_record
                 if record is None or self._is_reserved(record.ticket_no):
                     record = next((item for item in self._manual if not self._is_reserved(item.ticket_no)), None)
-                return self._claim(record, attempt) if record is not None else None
+                return self._claim(
+                    record, attempt, require_manual=record.source == QueueSource.MANUAL,
+                ) if record is not None else None
         finally:
             if attempt is not None:
                 with self._lock:
@@ -186,16 +219,22 @@ class DualSourceQueueService:
         ticket = record.ticket_no
         with self._lock:
             self._expire_recent()
-            if ticket in self._in_flight:
+            self._refresh_persisted()
+            if ticket in self._in_flight or ticket in self._active_elsewhere:
                 raise QueueValidationError("该票正在处理，请等待播报结果")
             if ticket in self._retry:
                 raise QueueValidationError("该票已保留，请在待重试列表核对后操作")
-            if ticket in self._recent:
+            if ticket in self._recent or ticket in self._persisted_recent:
                 raise QueueValidationError("该票近期已叫号，请勿重复录入")
             if any(item.ticket_no == ticket for item in self._manual):
                 raise QueueValidationError(f"票号 {ticket} 已在人工队列中排队，请勿重复录入")
             if len(self._manual) >= self._max_manual:
                 raise QueueValidationError("人工叫号队列已满，请先处理积压票号")
+            if self._recovery_store is not None:
+                self._recovery_store.save_manual_calls(
+                    self._site_id, [record], max_pending=self._max_manual,
+                    now_ms=self._clock(), dedup_window_ms=self._dedup_window_ms,
+                )
             self._manual.append(record)
         return record
 
@@ -246,14 +285,23 @@ class DualSourceQueueService:
         )
         token = self._attempt.set(attempt)
         try:
-            yield attempt
+            receipts = (
+                self._recovery_store.capture_queue_receipts(attempt)
+                if self._recovery_store is not None else nullcontext()
+            )
+            with receipts:
+                yield attempt
         finally:
             self._attempt.reset(token)
             with self._lock:
-                self._settle_attempt(
-                    attempt, retry_reason=attempt.settled_retry_reason or "UNCONFIRMED",
-                    audit_event_id=None,
-                )
+                try:
+                    self._settle_attempt(
+                        attempt, retry_reason=attempt.settled_retry_reason or "UNCONFIRMED",
+                        audit_event_id=attempt.receipt.event_id if attempt.receipt is not None else None,
+                    )
+                finally:
+                    if self._recovery_store is not None and attempt.record is not None:
+                        self._recovery_store.release_queue_round(attempt.round_id)
 
     def claim_manual_call(self, manual_call: QueueCallRecord) -> QueueCallRecord | None:
         """在本次叫号中认领直传票，已占用、待核对或近期已叫票返回空。"""
@@ -268,6 +316,7 @@ class DualSourceQueueService:
         )
         with self._lock:
             self._expire_recent()
+            self._refresh_persisted()
             if self._is_reserved(record.ticket_no):
                 return None
             self._assert_unclaimed(attempt)
@@ -295,6 +344,13 @@ class DualSourceQueueService:
                 ):
                     attempt.settled_retry_reason = retry_reason
                 return
+            if self._recovery_store is not None and not receipt_confirmed:
+                receipt = attempt.receipt
+                expected = retry_reason or "CALLED"
+                if receipt is not None and receipt.result == expected:
+                    audit_event_id = receipt.event_id
+                elif retry_reason != "INTERRUPTED":
+                    retry_reason = "UNCONFIRMED"
             self._settle_attempt(attempt, retry_reason=retry_reason, audit_event_id=audit_event_id)
 
     def _settle_attempt(
@@ -307,10 +363,11 @@ class DualSourceQueueService:
             PendingQueueRetry(record, retry_reason, attempt.round_id, audit_event_id)
             if retry_reason is not None else None
         )
-        if self._recovery_store is not None and (retry_reason != "UNCONFIRMED" or audit_event_id is not None):
+        if self._recovery_store is not None:
             try:
                 self._recovery_store.settle_queue_round(
                     self._site_id, record.ticket_no, attempt.round_id, pending,
+                    called_at_ms=self._clock() if pending is None else None,
                 )
             except (sqlite3.Error, QueueValidationError):
                 # 认领时已落盘为 UNCONFIRMED。写入失败时继续保留票并提示人工核对。
@@ -331,10 +388,11 @@ class DualSourceQueueService:
         self, ticket_no: str, persist_resolution: Callable[[QueueCallRecord], None]
     ) -> QueueCallRecord | None:
         """现场确认未确认票已播报。审计持久化后再结案并纳入去重。"""
+        if self._recovery_store is not None:
+            raise QueueValidationError("持久化叫号请使用带原轮次和审计记录的结案入口")
+
         def complete(pending: PendingQueueRetry) -> None:
             persist_resolution(pending.record)
-            if self._recovery_store is not None:
-                self._recovery_store.settle_queue_round(self._site_id, ticket_no, pending.round_id, None)
 
         return self._resolve_retry(ticket_no, None, complete)
 
@@ -350,7 +408,7 @@ class DualSourceQueueService:
             entry = make_resolution(pending)
             if entry.site_id != self._site_id:
                 raise QueueValidationError("该待核对票据不属于本站")
-            store.resolve_queue_round(entry, pending)
+            store.resolve_queue_round(entry, pending, called_at_ms=self._clock())
 
         return self._resolve_retry(ticket_no, round_id, complete)
 
@@ -358,6 +416,7 @@ class DualSourceQueueService:
         self, ticket_no: str, round_id: str | None, persist_resolution: Callable[[PendingQueueRetry], None],
     ) -> QueueCallRecord | None:
         with self._lock:
+            self._refresh_persisted()
             pending = self._retry_for_round(ticket_no, round_id)
             if pending is None:
                 return None
@@ -379,15 +438,21 @@ class DualSourceQueueService:
 
     def pending_retry_details(self) -> list[PendingQueueRetry]:
         with self._lock:
+            self._refresh_persisted()
             return list(self._retry.values())
 
     def pending_manual_count(self) -> int:
         with self._lock:
+            self._refresh_persisted()
             return len(self._manual)
 
     def recent_calls(self) -> dict[str, int]:
         with self._lock:
-            return {ticket: timestamp for ticket, (timestamp, _) in self._recent.items()}
+            self._expire_recent()
+            self._refresh_persisted()
+            return {
+                **self._persisted_recent, **{ticket: timestamp for ticket, (timestamp, _) in self._recent.items()},
+            }
 
     def health_check(self) -> bool:
         """人工通道始终可用；授权接口只作附加能力，不可达不算故障。"""
@@ -475,13 +540,24 @@ class DualSourceQueueService:
 
     def _claim(
         self, record: QueueCallRecord, attempt: QueueAttempt | None, *, previous_round: str | None = None,
+        require_manual: bool = False,
     ) -> QueueCallRecord:
         ticket = record.ticket_no
-        if attempt is not None and self._recovery_store is not None:
+        if self._recovery_store is not None:
+            reservation = attempt if attempt is not None else QueueAttempt()
+            reservation.site_id = self._site_id
             self._recovery_store.reserve_queue_round(
-                self._site_id, PendingQueueRetry(record, "UNCONFIRMED", attempt.round_id, None),
-                previous_round,
+                self._site_id, PendingQueueRetry(record, "UNCONFIRMED", reservation.round_id, None),
+                previous_round, now_ms=self._clock(), dedup_window_ms=self._dedup_window_ms,
+                require_manual=require_manual,
             )
+            if attempt is None:
+                try:
+                    self._recovery_store.settle_queue_round(
+                        self._site_id, ticket, reservation.round_id, None, called_at_ms=self._clock(),
+                    )
+                finally:
+                    self._recovery_store.release_queue_round(reservation.round_id)
         if previous_round is not None:
             del self._retry[ticket]
         # 授权接口、人工队列和直传共用一次认领，认领后即移除同票的人工副本。
@@ -500,7 +576,29 @@ class DualSourceQueueService:
             self._recent[record.ticket_no] = (record.timestamp_ms, time.monotonic_ns() // 1_000_000)
 
     def _is_reserved(self, ticket: str) -> bool:
-        return ticket in self._recent or ticket in self._in_flight or ticket in self._retry
+        return (
+            ticket in self._recent or ticket in self._persisted_recent or ticket in self._in_flight
+            or ticket in self._retry or ticket in self._active_elsewhere
+        )
+
+    def _refresh_persisted(self) -> None:
+        store = self._recovery_store
+        if store is None:
+            return
+        pending = store.load_queue_recovery(self._site_id, include_active=False)
+        self._active_elsewhere = store.active_queue_tickets(self._site_id)
+        self._retry = {
+            item.record.ticket_no: item for item in pending
+            if item.record.ticket_no not in self._active_elsewhere
+        }
+        known = {item.ticket_no: item for item in self._manual}
+        self._manual = deque(
+            known[item.ticket_no] if known.get(item.ticket_no) == item else item
+            for item in store.load_manual_calls(self._site_id)
+        )
+        self._persisted_recent = store.load_recent_calls(
+            self._site_id, self._clock(), self._dedup_window_ms,
+        )
 
     def _expire_recent(self) -> None:
         cutoff = time.monotonic_ns() // 1_000_000 - self._dedup_window_ms

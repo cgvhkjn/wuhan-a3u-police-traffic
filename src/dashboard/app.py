@@ -14,7 +14,7 @@ import os
 import sqlite3
 import time
 from collections.abc import Callable, Mapping
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from functools import partial
 from pathlib import Path
 from threading import Lock
@@ -96,6 +96,7 @@ def create_app(
     orchestrator: Any = None,
     orchestrator_options: Mapping[str, Any] | None = None,
     audit_store: Any = None,
+    audit_site_id: str | None = None,
     knowledge_base: Any = None,
     queue_service: Any = None,
     live_interval_s: float = 2.0,
@@ -124,6 +125,12 @@ def create_app(
                 raise ValueError(f"{port_name} 必须与看板使用同一实例")
             options[port_name] = shared
         orchestrator = MissionOrchestrator(**options)
+
+    if orchestrator is not None:
+        bound_site = orchestrator.config.site_id
+        if audit_site_id is not None and audit_site_id != bound_site:
+            raise ValueError("看板审计站点与编排器站点不一致")
+        audit_site_id = bound_site
 
     if (
         orchestrator is not None
@@ -259,27 +266,43 @@ def create_app(
 
     # ---- 健康与状态 -------------------------------------------------------
 
+    def _knowledge_count() -> int:
+        kb = app.state.knowledge_base
+        if audit_site_id:
+            with site_knowledge_scope(audit_site_id):
+                return getattr(kb, "doc_count", 0)
+        return getattr(kb, "doc_count", 0)
+
+    def _business_ready(audit_writable: bool, kb_docs: int) -> bool:
+        orch = app.state.orchestrator
+        queue = app.state.queue_service
+        return bool(
+            orch is not None and orch.config.mode == "simulation" and audit_site_id
+            and audit_writable and kb_docs > 0 and queue is not None and queue.health_check()
+        )
+
     @app.get("/api/health")
     def health() -> dict[str, Any]:
         store = app.state.audit_store
-        kb = app.state.knowledge_base
         audit_writable = store is not None and store.health_check()
+        kb_docs = _knowledge_count()
+        queue_pending = 0
         try:
-            audit_stats = store.stats() if store is not None else {}
+            audit_stats = store.stats(site_id=audit_site_id) if store is not None else {}
+            if app.state.queue_service is not None:
+                queue_pending = app.state.queue_service.pending_manual_count()
         except sqlite3.Error:
             audit_writable = False
             audit_stats = {}
         return {
             "status": "degraded" if store is not None and not audit_writable else "ok",
+            "service_alive": True,
+            "business_ready": _business_ready(audit_writable, kb_docs),
             "orchestrator_bound": app.state.orchestrator is not None,
             "audit_store": audit_writable,
             "audit_stats": audit_stats,
-            "kb_docs": getattr(kb, "doc_count", 0),
-            "queue_pending": (
-                app.state.queue_service.pending_manual_count()
-                if app.state.queue_service
-                else 0
-            ),
+            "kb_docs": kb_docs,
+            "queue_pending": queue_pending,
         }
 
     @app.get("/api/site")
@@ -306,22 +329,27 @@ def create_app(
         base: dict[str, Any] = {
             "scene": "UNBOUND",
             "control_owner": "UNKNOWN",
-            "pending_audit_logs": store.pending_count() if store else 0,
+            "pending_audit_logs": 0,
             "metrics": {},
         }
         if app.state.orchestrator is not None:
             base.update(app.state.orchestrator.get_runtime_snapshot())
+            base["pending_audit_logs"] = 0
         if store:
-            audit_stats = store.stats()
+            audit_stats = store.stats(site_id=audit_site_id)
+            base["pending_audit_logs"] = audit_stats["pending"]
             base["audit_stats"] = audit_stats
             base["metrics"] = {
                 **base["metrics"],
                 "human_review_pending_count": audit_stats["human_review"],
             }
-            base["review_items"] = store.query_recent(limit=8, only_review=True)
+            base["review_items"] = store.query_recent(limit=8, only_review=True, site_id=audit_site_id)
         base["timing"] = app.state.timing
         base["mode_label"] = mode_label
         base["orchestrator_bound"] = app.state.orchestrator is not None
+        base["business_ready"] = _business_ready(
+            store is not None and store.health_check(), _knowledge_count(),
+        )
         base["synthetic_frame"] = reset_simulated_estop is not None
         base["frame_configured"] = bool(
             source_frame and source_frame.suffix.lower() in image_types
@@ -337,16 +365,38 @@ def create_app(
         req = HallQueryRequest(
             query_text=body.query_text, session_id=body.session_id, timestamp_ms=_now_ms()
         )
-        with site_knowledge_scope(orch.config.site_id):
+        store = app.state.audit_store
+        capture = store.capture_hall_receipts() if isinstance(store, SQLiteAuditLogStore) else nullcontext([])
+        with site_knowledge_scope(orch.config.site_id), capture as receipts:
             result = _invoke(orch.handle_hall_query, req)
+        receipt = receipts[0] if len(receipts) == 1 else None
+        if receipt is not None and (receipt.site_id != orch.config.site_id or receipt.timestamp_ms != req.timestamp_ms):
+            receipt = None
+        audio_mode = "muted_display_only" if orch.config.hall_audio_muted else (
+            receipt.metadata.get("audio_mode") if receipt is not None else None
+        )
+        audio_accepted = None
+        if receipt is not None and not orch.config.hall_audio_muted:
+            reported = receipt.metadata.get("audio_accepted")
+            if isinstance(reported, bool):
+                audio_accepted = reported
+            elif receipt.result == "ANSWERED":
+                audio_accepted = True
+            elif receipt.result in ("AUDIO_FAIL", "AUDIO_TOO_LONG"):
+                audio_accepted = False
         return {
             "answer_text": result.answer_text,
             "confidence": result.confidence,
             "matched_doc_ids": result.matched_doc_ids,
+            "selected_doc_id": result.selected_doc_id,
             "checklist_items": result.checklist_items,
             "needs_human_review": result.needs_human_review,
             "fallback_reason": result.fallback_reason,
-            "audio_mode": "muted_display_only" if orch.config.hall_audio_muted else None,
+            "audio_mode": audio_mode,
+            "audio_accepted": audio_accepted,
+            "human_review_required": result.needs_human_review or bool(receipt and receipt.human_review_required),
+            "audit_result": receipt.result if receipt is not None else None,
+            "audit_event_id": receipt.event_id if receipt is not None else None,
         }
 
     # ---- WH-B2 双源叫号 ---------------------------------------------------
@@ -365,6 +415,8 @@ def create_app(
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except sqlite3.Error as exc:
+            raise HTTPException(status_code=503, detail="人工票写入失败，请稍后重试") from exc
         return _record_payload(record, pending=queue.pending_manual_count())
 
     @app.post("/api/queue/next")
@@ -510,8 +562,10 @@ def create_app(
         if store is None:
             raise HTTPException(status_code=503, detail="日志库未装配")
         return {
-            "stats": store.stats(),
-            "items": store.query_recent(limit=limit, only_pending=only_pending, include_review_status=True),
+            "stats": store.stats(site_id=audit_site_id),
+            "items": store.query_recent(
+                limit=limit, only_pending=only_pending, include_review_status=True, site_id=audit_site_id,
+            ),
         }
 
     @app.post("/api/audit/sync")
@@ -519,9 +573,10 @@ def create_app(
         store = app.state.audit_store
         if store is None:
             raise HTTPException(status_code=503, detail="日志库未装配")
-        synced = store.sync_pending()
+        synced = store.sync_pending(site_id=audit_site_id)
         return {
-            "synced": synced, "pending": store.pending_count(), "configured": store.sync_enabled,
+            "synced": synced, "pending": store.pending_count(site_id=audit_site_id),
+            "configured": store.sync_enabled,
         }
 
     @app.post("/api/audit/review/{event_id}/ack")
@@ -530,7 +585,9 @@ def create_app(
         if store is None:
             raise HTTPException(status_code=503, detail="日志库未装配")
         try:
-            status = store.acknowledge_review(event_id, _operator(request, body.operator_id), _now_ms())
+            status = store.acknowledge_review(
+                event_id, _operator(request, body.operator_id), _now_ms(), site_id=audit_site_id,
+            )
         except AuditConflictError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except sqlite3.Error as exc:
@@ -563,7 +620,9 @@ def create_app(
         try:
             _invoke(orch.trigger_estop, reason=reason, now_ms=when, operator_id=operator_id)
             store = app.state.audit_store
-            events = store.query_recent(limit=1, category="estop") if store is not None else []
+            events = store.query_recent(
+                limit=1, category="estop", site_id=orch.config.site_id,
+            ) if store is not None else []
             if events and events[0]["timestamp_ms"] == when:
                 accepted = events[0]["metadata"].get("software_estop_ok")
         except sqlite3.Error:
@@ -604,7 +663,9 @@ def create_app(
             if status is not None:
                 payload["queue_status"] = status
             if store:
-                payload["recent"] = store.query_recent(limit=8, include_review_status=True)
+                payload["recent"] = store.query_recent(
+                    limit=8, include_review_status=True, site_id=audit_site_id,
+                )
             return payload
 
         await ws.accept()
@@ -630,7 +691,7 @@ def _complete_queue_call(
     receipts: list[AuditLogEntry],
 ) -> JSONResponse:
     retained = attempt.record == record
-    receipt = receipts[0] if len(receipts) == 1 and retained else None
+    receipt = attempt.receipt if len(receipts) == 1 and retained else None
     event_id = receipt.event_id if receipt is not None else None
     if receipt is not None and receipt.result == "CALLED":
         queue.finish_attempt(attempt, retry_reason=None, receipt_confirmed=True)
@@ -756,6 +817,7 @@ def build_default_app() -> FastAPI:
             queue.bind_recovery_store(site.site_id, store)
         return create_app(
             audit_store=store, knowledge_base=kb, queue_service=queue,
+            audit_site_id=site.site_id if site is not None else "",
             frame_path=os.environ.get("DASHBOARD_FRAME_PATH"),
             operator_credentials=credentials, mode_label="只读预览 · 编排器未装配",
             owns_audit_store=True,

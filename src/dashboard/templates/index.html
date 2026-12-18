@@ -230,7 +230,8 @@ function renderSnapshot(snap) {
   $("kPending").textContent = snap.pending_audit_logs ?? 0;
   const stats = snap.audit_stats || {};
   $("kReview").textContent = stats.human_review ?? 0;
-  $("siteInfo").textContent = [snap.mode_label, snap.site_id, "本地运行"].filter(Boolean).join("｜");
+  $("siteInfo").textContent = [snap.mode_label, snap.site_id,
+    snap.business_ready ? "业务就绪（模拟）" : "服务可访问 · 业务未就绪"].filter(Boolean).join("｜");
   setControls(Boolean(snap.orchestrator_bound));
   $("safetyHint").textContent = "当前状态：" + (snap.scene || "-") + " / 控制权 " + (snap.control_owner || "-");
   const metrics = snap.metrics || {};
@@ -458,8 +459,10 @@ async function hallQuery() {
     const list = (res.checklist_items || []).length
       ? '<ul class="checklist">' + res.checklist_items.map((i) => "<li>" + escapeHtml(i) + "</li>").join("") + "</ul>"
       : "";
-    const muted = res.audio_mode === "muted_display_only" ? ' <span class="tag">静音，仅屏显</span>' : '';
-    box.innerHTML = tag + muted + '<span class="tag">置信度 ' + Number(res.confidence || 0).toFixed(2) + '</span>' +
+    const audioText = res.audio_mode === "muted_display_only" ? "静音，仅屏显"
+      : res.audio_accepted === true ? "播报已受理"
+      : res.audio_accepted === false ? "播报未受理" : "播报结果未确认";
+    box.innerHTML = tag + ' <span class="tag">' + audioText + '</span><span class="tag">置信度 ' + Number(res.confidence || 0).toFixed(2) + '</span>' +
       '<div style="margin-top:8px">' + escapeHtml(res.answer_text) + "</div>" + list;
   } catch (e) {
     box.innerHTML = '<span class="tag human">失败</span> ' + escapeHtml(e.message);
