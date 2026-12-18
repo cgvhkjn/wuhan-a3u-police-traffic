@@ -702,6 +702,11 @@ def test_a3u_safety_fail_closed_on_hds_disconnect_blocks_self_check():
     hds_online = False
 
     def handler(method: str, url: str, payload: dict[str, Any] | None) -> RpcResponse:
+        # 新编排失联后立即停音和复位，单独确认两条通道，避免混入停机失败。
+        if url.endswith("/SendMotionCommand") and payload.get("cmd_reset") is True:
+            return RpcResponse(True, 200, {"state": "CommonState_SUCCESS"})
+        if url.endswith("/StopPlay"):
+            return RpcResponse(True, 200, {"is_success": True})
         if url.endswith("/SetEmergencyCommand"):
             return RpcResponse(True, 200, {"state": "CommonState_SUCCESS"})
         if url.endswith("/rpc/aimdk.protocol.MotionControlActionService/GetAction"):
@@ -765,7 +770,11 @@ def test_a3u_safety_fail_closed_on_hds_disconnect_blocks_self_check():
     report_fail = orch.run_self_check(now_ms=10_000, operator_id="op_wx")
     assert report_fail.passed is False
     assert report_fail.checks["estop_clear"] is False
-    assert orch.scene == SceneMode.FAULT
+    if hasattr(orch, "get_business_readiness"):
+        assert orch.scene == SceneMode.ESTOP
+        assert orch.control_owner.name == "HUMAN"
+    else:
+        assert orch.scene == SceneMode.FAULT
 
     # 恢复 HDS 并推进满 5.0 s 门控后，人工恢复并重新自检通过
     hds_online = True
@@ -1955,7 +1964,11 @@ def test_normal_ros_cannot_mask_offline_hds(site, startup):
     safety.update_ros_emergency_state(EmergencyState())
     if startup:
         assert not orch.run_self_check(10000, "op").passed
-        assert orch.scene == SceneMode.FAULT
+        if hasattr(orch, "get_business_readiness"):
+            assert orch.scene == SceneMode.ESTOP
+            assert orch.control_owner.name == "HUMAN"
+        else:
+            assert orch.scene == SceneMode.FAULT
     else:
         assert not orch.confirm_recovery("op", "核验离线", 15000)
         assert orch.control_owner.name == "HUMAN"

@@ -216,8 +216,18 @@ def test_action_preflight_and_damage(tmp_path, defect):
     assets = _reviewed(tmp_path, cfg)
     if defect == "mismatch":
         assets = OfflineSpeechAdapter(tmp_path, simulation_only=True)
+    client = _rpc(calls)
+    resets = []
+    send = client.post_json
+
+    def record(url, payload):
+        if url.endswith("/SendMotionCommand"):
+            resets.append(payload["cmd_reset"])
+        return send(url, payload)
+
+    client.post_json = record
     bundle = build_adapters_from_site_config(
-        cfg, rpc_client=_rpc(calls), offline_speech_port=assets,
+        cfg, rpc_client=client, offline_speech_port=assets,
     )
     audio = bundle.audio_port
     assert not audio.action_media_ready(STOP, GREEN)
@@ -243,7 +253,12 @@ def test_action_preflight_and_damage(tmp_path, defect):
     started = defect not in ("missing", "mismatch")
     assert receipt.motion_accepted is started
     assert receipt.audio_accepted is (defect == "control")
-    assert calls.count("SendMotionCommand") == int(started)
+    expected = [False] if started else []
+    if hasattr(receipt, "compensation_reset_ok") and defect in ("delete", "replace"):
+        assert receipt.compensation_reset_ok is True
+        expected.append(True)
+    assert resets == expected
+    assert calls.count("SendMotionCommand") == len(expected)
     assert calls.count("PlayMediaFile") == int(defect == "control")
 
 
@@ -442,3 +457,86 @@ def test_inflight_unconfirmed_file_no_auto_retry(damage):
     assert receipt.motion_accepted and not receipt.audio_accepted
     assert receipt.audio_mode == "unconfirmed"
     assert log == ["PlayMediaFile"]
+
+
+@pytest.mark.parametrize("sim", [False, True])
+@pytest.mark.parametrize("stage", ["checking", "checked"])
+@pytest.mark.parametrize("interrupt", ["stop", "estop", "manual"])
+def test_stop_crosses_preflight(sim, stage, interrupt):
+    """预检中和预检已返回到调用方两处暂停，核对最后一跳。"""
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+
+    def pause():
+        entered.set()
+        assert release.wait(5)
+
+    def ready(name):
+        if stage == "checking":
+            pause()
+        return True
+
+    audio = SimAudioAdapter(media_ready=ready) if sim else A3UAudioAdapter(
+        rpc_client=_rpc(calls), media_ready=ready,
+    )
+    orch, _ = build_scenario_orchestrator(port_overrides={"audio": audio})
+
+    def run():
+        if not audio.media_ready(RED):
+            return False
+        if stage == "checked":
+            pause()
+        return audio.play_media_file(RED, "old")[0]
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        old = pool.submit(run)
+        try:
+            assert entered.wait(2)
+            if interrupt == "stop":
+                orch.executor.stop_immediately()
+            elif interrupt == "estop":
+                orch.trigger_estop("模拟", 11000, "op")
+            else:
+                orch.takeover_manual("op", "模拟", 11000)
+        finally:
+            release.set()
+        accepted = old.result(timeout=3)
+    assert not (audio.media_history if sim else calls.count("PlayMediaFile"))
+    assert not accepted
+
+
+@pytest.mark.parametrize("interrupt", ["stop", "estop", "manual"])
+def test_online_cancel_at_transport_boundary(interrupt):
+    """在线请求已经到达适配器，传输尚未提交时停止不能触发离线重播。"""
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+
+    class Client(AimDKRpcClient):
+        def post_guarded(self, url, payload, commit):
+            entered.set()
+            assert release.wait(4)
+            return super().post_guarded(url, payload, commit)
+
+    def transport(method, url, payload, timeout):
+        calls.append(url.rsplit("/", 1)[-1])
+        return RpcResponse(True, 200, {"is_success": True, "trace_id": "accepted"})
+
+    audio = A3UAudioAdapter(rpc_client=Client(transport=transport), media_ready=lambda _: True)
+    orch, _ = build_scenario_orchestrator(port_overrides={"audio": audio})
+    orch.executor._prefer_offline = False
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        old = pool.submit(orch.executor.speak_only, "模拟", RED, True)
+        try:
+            assert entered.wait(2)
+            if interrupt == "stop":
+                orch.executor.stop_immediately()
+            elif interrupt == "estop":
+                orch.trigger_estop("模拟", 11000, "op")
+            else:
+                orch.takeover_manual("op", "模拟", 11000)
+        finally:
+            release.set()
+        assert not old.result(timeout=3)[0]
+    assert calls == ["StopPlay"]
+    assert audio.play_tts("新请求", "fresh") == (True, "accepted")
+    assert calls == ["StopPlay", "PlayTTS"]

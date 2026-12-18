@@ -62,8 +62,34 @@ def _rpc(calls):
     return AimDKRpcClient(transport=transport)
 
 
+@pytest.fixture
+def start_mock_hardware(request):
+    """仅在内存测试中启动监控器，不修改正式审核配置。"""
+    from orchestrator.runtime import OrchestratorSupervisor
+
+    def start(orch, now):
+        if not hasattr(orch, "get_business_readiness"):
+            return orch.run_self_check(now, "op")
+        supervisor = OrchestratorSupervisor(orch, now_ms_fn=lambda: now)
+        request.addfinalizer(supervisor.stop)
+        report = supervisor.start()
+        assert report.passed, report.details
+        assert orch.get_business_readiness() == (True, {})
+        return report
+
+    return start
+
+
 def _orch(site, bundle, audit, **ports):
-    with patch("orchestrator.runtime.load_site_config", return_value=_config(site)):
+    ports.setdefault("hall_kb_port", FakeHallKnowledgePort())
+    actions = {
+        key: unit.model_copy(update={"approved_by": "TEST_ONLY_IN_MEMORY"})
+        for key, unit in load_approved_actions(APPROVED_ACTIONS_YAML).items()
+    }
+    with (
+        patch("orchestrator.runtime.load_site_config", return_value=_config(site)),
+        patch("orchestrator.runtime.load_approved_actions", return_value=actions),
+    ):
         return build_orchestrator_from_files(
             site, APPROVED_ACTIONS_YAML, TIMING_PLANS_YAML, audit_port=audit,
             **bundle.as_orchestrator_kwargs(), **ports,
@@ -84,7 +110,7 @@ def test_offline_hardware_without_assets_fails_self_check(site):
 
 
 @pytest.mark.parametrize("site", SITES)
-def test_live_preflight_and_final_recheck(tmp_path, site):
+def test_live_preflight_and_final_recheck(tmp_path, site, start_mock_hardware):
     """服务健康时仍逐文件核对。预检不派发，播放前删除或清空文件仍会被拒绝。"""
     calls = []
     assets = OfflineSpeechAdapter(tmp_path, synthesize=lambda _: bytes(16))
@@ -92,7 +118,7 @@ def test_live_preflight_and_final_recheck(tmp_path, site):
         _config(site), rpc_client=_rpc(calls), offline_speech_port=assets
     )
     audio = bundle.audio_port
-    assert _orch(site, bundle, FakeAuditLogPort()).run_self_check(10000, "op").passed
+    assert start_mock_hardware(_orch(site, bundle, FakeAuditLogPort()), 10000).passed
     calls.clear()
     assert not audio.media_ready(RED)
     (tmp_path / RED).write_bytes(bytes(32))
@@ -212,7 +238,7 @@ def test_hdu_site_identity_and_authorized_files(tmp_path):
 
 
 @pytest.mark.parametrize("site", SITES)
-def test_muted_hall_keeps_display_only(tmp_path, site):
+def test_muted_hall_keeps_display_only(tmp_path, site, start_mock_hardware):
     """合法静音问答和叫号不发播放或制备请求。"""
     cfg = _config(site)
     calls = []
@@ -227,7 +253,7 @@ def test_muted_hall_keeps_display_only(tmp_path, site):
     )
     orch = _orch(site, bundle, audit, hall_kb_port=kb)
     orch.config.hall_audio_muted = True
-    assert orch.run_self_check(9000, "op").passed
+    assert start_mock_hardware(orch, 9000).passed
     calls.clear()
     orch.handle_hall_query(HallQueryRequest(query_text="窗口", timestamp_ms=10000))
     assert audit.order[-1].metadata["muted"] is True
@@ -277,7 +303,7 @@ def test_stale_window_table_rejected_before_synthesis_or_bind(tmp_path):
 
 
 @pytest.mark.parametrize("site", SITES)
-def test_normal_publicity_still_dispatches_once(tmp_path, site):
+def test_normal_publicity_still_dispatches_once(tmp_path, site, start_mock_hardware):
     """提供真实可读的模拟红灯素材后，两站动作、播放和审计仍正常。"""
     from contracts.models import LampPhase
 
@@ -289,7 +315,7 @@ def test_normal_publicity_still_dispatches_once(tmp_path, site):
     )
     audit = FakeAuditLogPort()
     orch = _orch(site, bundle, audit)
-    assert orch.run_self_check(9000, "op").passed
+    assert start_mock_hardware(orch, 9000).passed
     bundle.signal_port.set_phase(LampPhase.RED, timestamp_ms=10000)
     assert orch.handle_traffic_publicity_step(10100).executed
     assert calls.count("SendMotionCommand") == calls.count("PlayMediaFile") == 1

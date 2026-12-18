@@ -81,6 +81,7 @@ class A3UAudioAdapter:
         self._status_gate.bind(self._client, self._get_status_url, 1.000001)
         self._lock = threading.Lock()
         self._play_epoch = 0
+        self._preflight = threading.local()
         self._online_epochs: OrderedDict[str, int | None] = OrderedDict()
         self._stopping = 0
         self._statuses: OrderedDict[str, TTSStatus] = OrderedDict()
@@ -167,13 +168,21 @@ class A3UAudioAdapter:
 
     def media_ready(self, file_name: str) -> bool:
         """动作前保存同一同步调用链的预检结果，最终核验不产生新授权。"""
-        generation = self._hall.generation if self._hall else None
+        with self._lock:
+            epoch = self._play_epoch
+            self._preflight.ticket = None
+            if self._stopping:
+                return False
         ready = self._check_media(file_name)
-        if self._hall:
-            ready = ready and self._hall.generation is generation
-            self._hall.record_preflight(file_name if ready else "")
-            if not ready:
-                self._hall.revoke(file_name)
+        # 预检可能早于播放入口。停止后返回的旧结果不能获得新代次。
+        with self._lock:
+            ready = ready and epoch == self._play_epoch
+            if ready:
+                self._preflight.ticket = (file_name, epoch)
+            if self._hall:
+                self._hall.record_preflight(file_name if ready else "")
+                if not ready:
+                    self._hall.revoke(file_name)
         return ready
 
     def _check_media(self, file_name: str) -> bool:
@@ -206,6 +215,10 @@ class A3UAudioAdapter:
             if self._online_epochs.get(trace_id, epoch) != epoch:
                 return False, trace_id
 
+        ticket = getattr(self._preflight, "ticket", None)
+        self._preflight.ticket = None
+        if ticket and ticket[0] == cleaned and ticket[1] != epoch:
+            return False, trace_id
         if not self._check_media(cleaned):
             if self._hall:
                 self._hall.revoke(cleaned)

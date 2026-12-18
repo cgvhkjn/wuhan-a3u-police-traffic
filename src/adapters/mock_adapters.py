@@ -106,6 +106,7 @@ class SimAudioAdapter:
         self.stopped_traces: list[str] = []
         self.hal_stop_count: int = 0
         self._play_epoch = 0
+        self._preflight = threading.local()
 
     def play_tts(
         self,
@@ -113,6 +114,8 @@ class SimAudioAdapter:
         trace_id: str,
         domain: str = "wuhan_traffic",
     ) -> tuple[bool, str]:
+        with self._lock:
+            epoch = self._play_epoch
         cleaned = text.strip()
         if not (self.healthy and self.tts_online) or not cleaned:
             return False, trace_id
@@ -121,6 +124,8 @@ class SimAudioAdapter:
 
         actual_trace = f"{trace_id}_simtts_{uuid.uuid4().hex[:6]}"
         with self._lock:
+            if epoch != self._play_epoch:
+                return False, "UNCONFIRMED"
             self.tts_history.append((cleaned, actual_trace, domain))
             self._statuses[actual_trace] = TTSStatus.PLAYING
         return True, actual_trace
@@ -137,13 +142,19 @@ class SimAudioAdapter:
 
     def media_ready(self, file_name: str) -> bool:
         """动作前保存同一同步调用链的预检结果，最终核验不产生新授权。"""
-        generation = self._hall.generation if self._hall else None
+        with self._lock:
+            epoch = self._play_epoch
+            self._preflight.ticket = None
         ready = self._check_media(file_name)
-        if self._hall:
-            ready = ready and self._hall.generation is generation
-            self._hall.record_preflight(file_name if ready else "")
-            if not ready:
-                self._hall.revoke(file_name)
+        # 预检可能早于播放入口。停止后返回的旧结果不能获得新代次。
+        with self._lock:
+            ready = ready and epoch == self._play_epoch
+            if ready:
+                self._preflight.ticket = (file_name, epoch)
+            if self._hall:
+                self._hall.record_preflight(file_name if ready else "")
+                if not ready:
+                    self._hall.revoke(file_name)
         return ready
 
     def _check_media(self, file_name: str) -> bool:
@@ -171,6 +182,10 @@ class SimAudioAdapter:
 
         with self._lock:
             epoch = self._play_epoch
+        ticket = getattr(self._preflight, "ticket", None)
+        self._preflight.ticket = None
+        if ticket and ticket[0] == cleaned and ticket[1] != epoch:
+            return False, trace_id
         if not self._check_media(cleaned):
             if self._hall:
                 self._hall.revoke(cleaned)

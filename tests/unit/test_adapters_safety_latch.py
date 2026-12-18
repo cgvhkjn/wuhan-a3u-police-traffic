@@ -85,8 +85,11 @@ def test_health_probe_does_not_consume_one_cycle_risk(site, code):
         assert port.pending_software_estop_id is None
         assert port.get_emergency_state().software_emergency_stop
     else:
-        assert not port.release_software_estop()
-        assert port.acknowledge_hardware_estop(port.pending_hardware_estop_id)
+        if hasattr(orch, "get_business_readiness"):
+            assert port.pending_hardware_estop_id is None
+        else:
+            assert not port.release_software_estop()
+            assert port.acknowledge_hardware_estop(port.pending_hardware_estop_id)
         assert not port.get_emergency_state().is_triggered
         assert orch.scene == SceneMode.ESTOP
         assert orch.confirm_recovery("op", "底层急停已核验", 20300)
@@ -128,7 +131,11 @@ def test_recovery_rejection_blocks_new_work_and_separates_cancel(code, running):
         assert orch.poll_safety_monitors(26000)
         assert source.commands == [True]
         assert orch.metrics.estop_count == 2
-        assert source.safety.pending_hardware_estop_id
+        if hasattr(orch, "get_business_readiness"):
+            assert source.safety.pending_hardware_estop_id is None
+            assert source.safety.get_emergency_state().is_triggered
+        else:
+            assert source.safety.pending_hardware_estop_id
         assert source.safety.pending_software_estop_id is None
 
 
