@@ -3,6 +3,7 @@
 import json
 import re
 from concurrent.futures import ThreadPoolExecutor
+from inspect import signature
 from io import BytesIO
 from threading import Event
 from unittest.mock import patch
@@ -176,7 +177,13 @@ def test_offline_receipt_and_display_only(hardware, business, start_hardware):
     else:
         record = queue.submit_manual_call("A001", cfg.windows[0].window_id, "qa", 999)
         assert orch.handle_queue_call(1000) == record
-        expected = "CALLED", QUEUE_FILE
+        queue_file = ""
+        if not muted:
+            (call,) = [p for route, p in rpc.calls if route == "queue"]
+            assert call["purpose"] == "queue" and call["site_id"] == cfg.site_id
+            assert re.fullmatch(r"[0-9a-f]{32}", call["request_id"])
+            queue_file = f"queue/call_{call['request_id']}.wav"
+        expected = "CALLED", queue_file
     entry = audit.order[-1]
     assert entry.site_id == cfg.site_id and entry.result == expected[0]
     assert not rpc.unexpected and len(rpc.motion) == int(business == "publicity")
@@ -188,9 +195,7 @@ def test_offline_receipt_and_display_only(hardware, business, start_hardware):
         assert request["file_name"] == expected[1]
         assert entry.trace_id == request["trace_id"] != ""
         if business == "queue":
-            (call,) = [p for route, p in rpc.calls if route == "queue"]
-            assert re.fullmatch(r"[0-9a-f]{32}", call["request_id"])
-            ready = [p for route, p in rpc.calls if route == "ready" and p["name"] == QUEUE_FILE]
+            ready = [p for route, p in rpc.calls if route == "ready" and p["name"] == queue_file]
             assert ready and all(
                 p["purpose"] == "queue" and p["request_id"] == call["request_id"] for p in ready
             )
@@ -199,7 +204,6 @@ def test_offline_receipt_and_display_only(hardware, business, start_hardware):
 PUBLICITY = "traffic_red_publicity.pcm"
 FALLBACK = "hall/hall_fallback_human.wav"
 DOCS = {"DOC_A": "hall/a.pcm", "DOC_B": "hall/b.pcm"}
-QUEUE_FILE = "queue/call_" + "a" * 32 + ".wav"
 REQUEST_ID = "b" * 32
 
 
@@ -217,19 +221,26 @@ class MemoryAssets(OfflineSpeechAdapter):
     """仅代替物理文件和合成器，保留文档解析与窗口校验。"""
 
     def __init__(self, *args, **kwargs):
+        # 仅内存回环使用模拟素材。旧版构造器尚未提供此开关。
+        if "simulation_only" in signature(OfflineSpeechAdapter).parameters:
+            kwargs["simulation_only"] = True
         super().__init__(*args, **kwargs)
         self.unavailable = set()
+        self.published = set()
 
     def health_check(self):
         return True
 
     def media_ready(self, name):
-        return name not in self.unavailable and name in {
-            PUBLICITY, FALLBACK, QUEUE_FILE, "legacy.pcm", *self.hall.docs.values()
-        }
+        return name not in self.unavailable and (
+            name in self.published
+            or name in {PUBLICITY, FALLBACK, "legacy.pcm", *self.hall.docs.values()}
+        )
 
-    def _publish(self, pcm):
-        return QUEUE_FILE
+    def _publish(self, pcm, request_id):
+        name = f"queue/call_{request_id}.wav"
+        self.published.add(name)
+        return name
 
 
 class SiteRPC(OfflineRPC):
@@ -309,13 +320,13 @@ def test_hdu_ready_authorization(same, identified, name, docs, allow):
     cfg = _site(SITE_1F_RAMP)
     rpc = SiteRPC(cfg if same else _site(SITE_8F_HALL))
     purpose = {PUBLICITY: "action:traffic_stop_publicity", FALLBACK: "fallback"}.get(name, "answer")
-    payload = {"name": name, "docs": docs, "purpose": purpose}
+    payload = {"name": name, "docs": docs, "purpose": purpose, "request_id": REQUEST_ID}
     if identified:
         payload["site_id"] = cfg.site_id
     response = rpc.post("ready", payload).data
     if allow:
         assert response.get("ready") is True and response.get("name") == name, response
-        assert response.get("site_id") == cfg.site_id
+        assert response.get("site_id") == cfg.site_id and response["request_id"] == REQUEST_ID
         assert response["purpose"] == purpose and response["docs"] == docs
     else:
         assert response.get("ready") is not True, response
@@ -329,15 +340,16 @@ def test_hdu_routes_require_site_even_with_identical_windows(route, identity):
     rpc = SiteRPC(server)
     win = cfg.windows[0]
     payload = {
-        "health": {},
+        "health": {"purpose": "health"},
         "queue": {
-            "request_id": REQUEST_ID,
+            "purpose": "queue",
             "ticket": "A001",
             "window": win.window_id,
             "label": win.label,
             "hint": win.direction_hint,
         },
         "hall": {
+            "purpose": "answer",
             "docs": ["DOC_A"],
             "selected_doc_id": "DOC_A",
             "matched_doc_ids": ["DOC_A"],
@@ -345,6 +357,7 @@ def test_hdu_routes_require_site_even_with_identical_windows(route, identity):
             "offline_audio_file": "",
         },
     }[route]
+    payload["request_id"] = REQUEST_ID
     if identity != "missing":
         payload["site_id"] = server.site_id if identity == "same" else cfg.site_id
     reply = rpc.post(route, payload).data
@@ -352,8 +365,10 @@ def test_hdu_routes_require_site_even_with_identical_windows(route, identity):
         if route == "health":
             assert reply.get("ready") is True
         else:
-            assert reply.get("name") == (QUEUE_FILE if route == "queue" else DOCS["DOC_A"])
+            expected = f"queue/call_{REQUEST_ID}.wav" if route == "queue" else DOCS["DOC_A"]
+            assert reply.get("name") == expected, reply
         assert reply.get("site_id") == server.site_id, reply
+        assert reply["request_id"] == REQUEST_ID and reply["purpose"] == payload["purpose"]
     else:
         assert not reply.get("name") and not reply.get("ready") and not rpc.synthesized, reply
 
@@ -621,29 +636,37 @@ def test_muted_hall_cannot_bypass_publicity_preflight(hardware, fault, start_har
     "echo,route",
     [
         (echo, route)
-        for echo in ("same", "missing", "wrong")
+        for echo in ("same", "missing", "wrong", "request_id", "purpose", "no-id", "no-purpose")
         for route in ("health", "ready", "queue", "hall")
     ] + [
-        ("request_id", "queue"), ("purpose", "ready"), ("docs", "ready"),
+        ("name", "queue"), ("docs", "ready"),
         ("selected_doc_id", "hall"), ("docs", "hall"),
     ],
 )
 def test_client_validates_hdu_identity_in_both_directions(route, echo):
     cfg = _site(SITE_1F_RAMP)
     requests = []
+    original_replies = []
     server = SiteRPC(cfg)
 
     def transport(method, url, payload, timeout):
         requests.append((url.rsplit("/", 1)[-1], payload))
         reply = server.post(requests[-1][0], payload).data
-        assert reply["site_id"] == cfg.site_id
+        # 在 RPC 外核对篡改前的正例，避免传输层捕获异常导致反例误通过。
+        original_replies.append(dict(reply))
         if echo == "missing":
             reply.pop("site_id")
         elif echo == "wrong":
             reply["site_id"] = "other"
+        elif echo == "no-id":
+            reply.pop("request_id")
+        elif echo == "no-purpose":
+            reply.pop("purpose")
         elif echo != "same":
+            wrong_id = "0" * 32 if payload["request_id"] != "0" * 32 else "1" * 32
             reply[echo] = {
-                "request_id": "0" * 32,
+                "name": f"queue/call_{wrong_id}.wav",
+                "request_id": wrong_id,
                 "purpose": "fallback",
                 "selected_doc_id": "DOC_B",
                 "docs": ["DOC_B"],
@@ -666,14 +689,28 @@ def test_client_validates_hdu_identity_in_both_directions(route, echo):
             HallQueryResult(answer_text="测试答复", confidence=0.9, matched_doc_ids=["DOC_A"])
         )
     (called,) = requests
-    expected = {"health": True, "ready": True, "queue": QUEUE_FILE, "hall": DOCS["DOC_A"]}[route]
+    (reply,) = original_replies
+    request_id = called[1]["request_id"]
+    assert re.fullmatch(r"[0-9a-f]{32}", request_id)
+    assert reply["site_id"] == cfg.site_id and reply["request_id"] == request_id
+    assert reply["purpose"] == called[1]["purpose"]
+    expected = {
+        "health": True,
+        "ready": True,
+        "queue": f"queue/call_{request_id}.wav",
+        "hall": DOCS["DOC_A"],
+    }[route]
+    if expected is True:
+        assert reply["ready"] is True
+    else:
+        assert reply["name"] == expected
     assert result == (expected if echo == "same" else (False if expected is True else "")), (
         called,
         result,
     )
     assert called[0] == route and called[1].get("site_id") == cfg.site_id, called
     if route == "queue":
-        assert re.fullmatch(r"[0-9a-f]{32}", called[1]["request_id"])
+        assert called[1]["purpose"] == "queue"
     elif route == "ready":
         assert called[1]["purpose"] == "action:traffic_stop_publicity"
         assert called[1]["docs"] == []
