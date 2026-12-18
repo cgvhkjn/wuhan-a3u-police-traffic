@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 import inspect
 import threading
+import time
 import uuid
 import weakref
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from contracts.models import (
     AlertLevel,
@@ -50,6 +52,7 @@ from .compliance import (
     ComplianceViolationError,
     find_placeholder_action_approvals,
     redact_audit_text,
+    redact_audit_value,
     verify_authorized_command,
     verify_compliance_config,
     verify_timing_recommendation,
@@ -70,6 +73,25 @@ class ArbitrationDecision:
 DEFAULT_VISION_ACTION_MAP: dict[EventType, str] = {
     EventType.NO_HELMET: "helmet_reminder",
 }
+
+# P0-R01 / P1-R17：禁止以匿名/占位默认身份绕过人工恢复确认
+_UNTRUSTED_DEFAULT_OPERATORS: frozenset[str] = frozenset(
+    {
+        "",
+        "default",
+        "operator",
+        "anonymous",
+        "guest",
+        "unknown",
+        "unknown_operator",
+        "dashboard",
+        "dashboard_operator",
+        "web",
+        "auto",
+        "system",
+        "admin",
+    }
+)
 
 
 class MissionOrchestrator:
@@ -96,6 +118,7 @@ class MissionOrchestrator:
         offline_timing_plans: list[TimingPlanOption] | None = None,
         vision_action_map: dict[EventType, str] | None = None,
         clock_ms_fn: Callable[[], int] | None = None,
+        recovery_authenticator: Callable[..., bool] | None = None,
     ) -> None:
         verify_compliance_config(config.compliance)
         self.config = config
@@ -116,6 +139,7 @@ class MissionOrchestrator:
             dict(vision_action_map) if vision_action_map is not None else dict(DEFAULT_VISION_ACTION_MAP)
         )
         self._clock_ms_fn = clock_ms_fn
+        self._recovery_authenticator = recovery_authenticator
 
         require_offline_media_check = (
             config.mode == "hardware"
@@ -127,9 +151,17 @@ class MissionOrchestrator:
             polling_guard=config.polling_guard,
             prefer_offline_audio=config.prefer_offline_audio,
             require_media_ready=require_offline_media_check,
+            admission_guard=self._assert_executor_allowed,
+            allow_online_tts=(
+                lambda: not (
+                    (self.config.mode == "hardware" and self.config.network_mode != "online_lan")
+                    or (self._offline_speech is not None and self.config.network_mode != "online_lan")
+                )
+            ),
         )
 
         self._lock = threading.RLock()
+        self._hds_rate_lock = threading.Lock()
         self._state_epoch: int = 0
         self._stop_in_flight: int = 0
         self._self_check_in_flight: int = 0
@@ -137,18 +169,26 @@ class MissionOrchestrator:
         self._self_check_passed: bool = config.mode != "hardware"
         self._failed_self_check_ports: set[str] = set()
         self._supervisor_ref: weakref.ref | None = None
+        self._prestart_supervisor_var: ContextVar[Any] = ContextVar(
+            "orch_prestart_supervisor", default=None
+        )
         self._nav_dispatch_seq: int = 0
         self._nav_dispatches_in_flight: dict[int, int] = {}
+        self._exec_dispatch_seq: int = 0
+        self._exec_in_flight: dict[int, int] = {}
         self._stop_op_seq: int = 0
         self._stop_unconfirmed_reason: str = ""
         self._unconfirmed_sw_estop: bool = False
         self._sw_estop_fail_seq: int = 0
         self._unconfirmed_tts: bool = False
         self._tts_fail_seq: int = 0
+        self._unconfirmed_tts_targets: dict[str, int] = {}
         self._unconfirmed_hal_audio: bool = False
         self._hal_audio_fail_seq: int = 0
         self._unconfirmed_motion_reset: bool = False
         self._motion_reset_fail_seq: int = 0
+        self._unconfirmed_motion_targets: dict[str, int] = {}
+        self._unconfirmed_extra_channels: dict[str, int] = {}
         self._unconfirmed_channels: bool = False
         self._unconfirmed_nav_tasks: set[str] = set()
         self._unconfirmed_nav_task_seqs: dict[str, int] = {}
@@ -164,29 +204,90 @@ class MissionOrchestrator:
         self._active_worken_planned_ms: int = 0
         self._active_worken_start_unknown: bool = False
         self._last_safety_poll_ms: int | None = None
+        self._last_hds_poll_mono_s: float | None = None
+        self._last_hds_poll_now_ms: int | None = None
         self._latched_safety_signature: tuple[str, tuple[str, ...]] | None = None
+        self._active_risk_tokens: set[tuple[str, str]] = set()
+        self._risk_active_currently: bool = False
         self._latched_sw_estop_sent: bool = False
         self._latched_sw_event_id: str | None = None
         self._latched_hw_event_id: str | None = None
         self._safety_lock_in_progress: int = 0
+        self._sw_estop_retry_in_flight: bool = False
+        self._pending_hw_ack_ids: set[str] = set()
+        self._pending_snap_ack_seqs: set[int] = set()
+        self._active_recovery_event_id: str | None = None
+        self._recovery_event_seq: int = 0
+        self._require_explicit_recovery_event: bool = False
+        self._max_seen_snapshot_seq: int = 0
+        self._last_snapshot_fingerprint: tuple[Any, ...] | None = None
+        self._seen_safety_event_ids: list[str] = []
         self._recent_vision_keys: dict[tuple[str, str, str], int] = {}
         self._max_vision_dedup_keys: int = 2048
         self._dispatched_queue_attempts: dict[int, weakref.ref] = {}
         self._windows = {w.window_id: w for w in config.windows}
         self.metrics = WorkenMetricsTracker()
 
-        # 协作 P1-13（对接汪佩琦 PR #42）：直接装配真实队列与 SQLite 审计时自动绑定本站恢复存储，确保直调与 HTTP 共享同实例
+        # P1-R13：核验队列既有站点与恢复存储绑定（异站或异库直接拒绝；未绑定时首次合法绑定）
+        self._verify_or_bind_queue_store()
+
+    def _verify_or_bind_queue_store(self) -> None:
+        """P1-R13：核验队列绑定站点与恢复存储身份，防止已绑定异站队列被装入当前编排器错站取票。"""
+        if self._queue is None:
+            return
+        existing_site_raw = (
+            getattr(self._queue, "recovery_site_id", None)
+            or getattr(self._queue, "bound_site_id", None)
+            or getattr(self._queue, "site_id", None)
+            or getattr(self._queue, "_site_id", None)
+        )
+        existing_site = (
+            existing_site_raw.strip()
+            if isinstance(existing_site_raw, str) and existing_site_raw.strip()
+            else ""
+        )
+        existing_store = getattr(self._queue, "recovery_store", None)
+        if existing_store is None:
+            existing_store = getattr(self._queue, "_recovery_store", None)
+
+        if existing_site and existing_site != self.config.site_id:
+            raise ValueError(
+                f"队列服务已绑定站点（{existing_site}），与当前编排站点（{self.config.site_id}）冲突，拒绝装配"
+            )
+        if existing_store is not None and existing_store is not self._audit:
+            raise ValueError("队列服务已绑定其他恢复存储实例，与当前编排审计存储不一致，拒绝装配")
+
         if (
-            self._queue is not None
+            existing_store is None
             and callable(getattr(self._queue, "bind_recovery_store", None))
             and callable(getattr(self._audit, "load_queue_recovery", None))
-            and getattr(self._queue, "_recovery_store", None) is None
         ):
             self._queue.bind_recovery_store(self.config.site_id, self._audit)
 
+    @contextmanager
+    def _supervisor_prestart_scope(self, supervisor: Any) -> Iterator[None]:
+        """P0-R09：将预启动主管豁免严格限定在绑定的 OrchestratorSupervisor.start() 启动自检期间。"""
+        token = self._prestart_supervisor_var.set(supervisor)
+        try:
+            yield
+        finally:
+            self._prestart_supervisor_var.reset(token)
+
     def attach_supervisor(self, supervisor: Any) -> None:
-        """绑定后台安全监控器引用（P0-07 硬件模式用于核验监控就绪）。"""
+        """P0-R09：绑定后台安全监控器引用，校验主管必须归属本实例且禁止重复挂接其他存活主管。"""
+        owner_orch = getattr(supervisor, "orchestrator", None)
+        if owner_orch is None:
+            owner_orch = getattr(supervisor, "_orch", None)
+        if owner_orch is not self:
+            raise ValueError("拒绝挂接非本编排器实例归属的 OrchestratorSupervisor")
         with self._lock:
+            existing = self._supervisor_ref() if self._supervisor_ref is not None else None
+            if (
+                existing is not None
+                and existing is not supervisor
+                and self._supervisor_instance_running(existing)
+            ):
+                raise RuntimeError("当前编排器已有其他存活监控器运行，禁止重复挂接")
             self._supervisor_ref = weakref.ref(supervisor)
 
     def detach_supervisor(self, supervisor: Any) -> None:
@@ -194,20 +295,39 @@ class MissionOrchestrator:
             if self._supervisor_ref is not None and self._supervisor_ref() is supervisor:
                 self._supervisor_ref = None
 
+    @staticmethod
+    def _supervisor_instance_running(sup: Any) -> bool:
+        """P0-R09：严格读取主管运行态；若 is_running 为方法则先调用，且仅承认字面布尔 True。"""
+        attr = getattr(sup, "is_running", False)
+        if callable(attr):
+            try:
+                attr = attr()
+            except Exception:
+                return False
+        return attr is True
+
     def _is_supervisor_ready_locked(self, *, allow_attached_prestart: bool = False) -> bool:
         sup = self._supervisor_ref() if self._supervisor_ref is not None else None
         if sup is None:
             return False
-        if allow_attached_prestart:
+        owner_orch = getattr(sup, "orchestrator", None)
+        if owner_orch is None:
+            owner_orch = getattr(sup, "_orch", None)
+        if owner_orch is not self:
+            return False
+        if self._supervisor_instance_running(sup):
             return True
-        return bool(getattr(sup, "is_running", False))
+        if allow_attached_prestart and self._prestart_supervisor_var.get() is sup:
+            return True
+        return False
 
-    def _evaluate_hardware_readiness(self, *, allow_attached_prestart: bool = False) -> dict[str, str]:
-        """P0-07 / P2-05：逐项隔离 hardware 模式下不允许放行自动业务的硬条件。返回 {项名: 失败原因}。"""
+    def _evaluate_hardware_readiness_local_locked(
+        self, *, allow_attached_prestart: bool = False
+    ) -> dict[str, str]:
+        """P0-R09 / P0-R11：锁内仅校验内存态硬件硬条件（不调用任何慢外部 I/O）。"""
         if self.config.mode != "hardware":
             return {}
         issues: dict[str, str] = {}
-        # 1. 动作审批不得为占位值
         if not self._actions:
             issues["approved_actions"] = "hardware 模式缺少审核动作表"
         else:
@@ -216,48 +336,8 @@ class MissionOrchestrator:
                 issues["approved_actions"] = (
                     f"hardware 模式禁止使用待确认审批占位动作：{', '.join(bad_approvals)}"
                 )
-        # 2. 正式审核知识库不得缺失或仅有演示数据
         if self._hall_kb is None:
             issues["formal_hall_kb"] = "hardware 模式缺少正式审核知识库端口（HallKnowledgePort）"
-        else:
-            is_demo = bool(
-                getattr(self._hall_kb, "is_demo_only", False)
-                or getattr(self._hall_kb, "_allow_unscoped", False)
-            )
-            doc_count = getattr(self._hall_kb, "doc_count", None)
-            kb_site = (
-                getattr(self._hall_kb, "site_id", None)
-                or getattr(self._hall_kb, "_site_id", None)
-                or ""
-            )
-            kb_site = str(kb_site).strip()
-            kb_supports_fn = getattr(self._hall_kb, "supports_site", None)
-            kb_supports_site: bool | None = None
-            if callable(kb_supports_fn):
-                try:
-                    kb_supports_site = bool(kb_supports_fn(self.config.site_id))
-                except Exception:
-                    kb_supports_site = False
-            kb_health_fn = getattr(self._hall_kb, "health_check", None)
-            kb_healthy = True
-            if callable(kb_health_fn):
-                try:
-                    kb_healthy = bool(kb_health_fn())
-                except Exception:
-                    kb_healthy = False
-            if is_demo:
-                issues["formal_hall_kb"] = "hardware 模式禁止使用 demo_only 演示知识库"
-            elif kb_supports_site is False:
-                issues["formal_hall_kb"] = (
-                    f"hardware 模式知识库不支持当前站点（{self.config.site_id}）或缺少本站已审核条目"
-                )
-            elif kb_site and kb_site != "*" and kb_site != self.config.site_id:
-                issues["formal_hall_kb"] = (
-                    f"hardware 模式知识库绑定站点（{kb_site}）与当前站点（{self.config.site_id}）不一致"
-                )
-            elif (isinstance(doc_count, int) and doc_count <= 0) or (not kb_healthy):
-                issues["formal_hall_kb"] = "hardware 模式当前站点无可用已审核正式知识库条目"
-        # 3. 必需离线能力与 media_ready 预检能力
         need_offline = (
             self.config.network_mode != "online_lan" or self.config.prefer_offline_audio
         )
@@ -268,15 +348,116 @@ class MissionOrchestrator:
                 issues["offline_capability"] = (
                     "hardware 离线/首选离线模式要求 audio_port.media_ready 可调用"
                 )
-        # 4. 安全监控能力与监控器就绪
         if not callable(getattr(self._safety, "health_check", None)) and not callable(
             getattr(self._safety, "get_safety_snapshot", None)
         ):
             issues["safety_monitor"] = "hardware 模式要求安全端口提供 health_check 或 get_safety_snapshot"
         elif not self._is_supervisor_ready_locked(allow_attached_prestart=allow_attached_prestart):
             issues["safety_monitor"] = (
-                "hardware 模式要求 OrchestratorSupervisor 已绑定并运行持续安全监控"
+                "hardware 模式要求归属本实例的 OrchestratorSupervisor 已启动运行持续安全监控"
             )
+        return issues
+
+    def _evaluate_hardware_kb_external(self) -> dict[str, str]:
+        """P0-R09 / P0-R11：锁外核验正式审核知识库（绝不持 self._lock 调慢外部检查，且缺证明一律拒）。"""
+        if self.config.mode != "hardware":
+            return {}
+        kb = self._hall_kb
+        if kb is None:
+            return {"formal_hall_kb": "hardware 模式缺少正式审核知识库端口（HallKnowledgePort）"}
+
+        raw_demo = getattr(kb, "is_demo_only", False)
+        if callable(raw_demo):
+            try:
+                raw_demo = raw_demo()
+            except Exception:
+                return {"formal_hall_kb": "hardware 模式知识库演示标记读取异常"}
+        if raw_demo is True or getattr(kb, "_allow_unscoped", False) is True:
+            return {"formal_hall_kb": "hardware 模式禁止使用 demo_only 演示知识库"}
+
+        proof_attr = getattr(kb, "has_formal_review_proof", None)
+        if proof_attr is not None:
+            try:
+                proof_ok = (proof_attr() if callable(proof_attr) else proof_attr) is True
+            except Exception:
+                proof_ok = False
+            if not proof_ok:
+                return {"formal_hall_kb": "hardware 模式知识库缺少有效正式审核证明"}
+
+        kb_site_raw = getattr(kb, "site_id", None)
+        if kb_site_raw is None:
+            kb_site_raw = getattr(kb, "_site_id", None)
+        kb_site = kb_site_raw.strip() if isinstance(kb_site_raw, str) else ""
+
+        kb_supports_fn = getattr(kb, "supports_site", None)
+        kb_supports_site: bool | None = None
+        if callable(kb_supports_fn):
+            try:
+                kb_supports_site = kb_supports_fn(self.config.site_id) is True
+            except Exception:
+                kb_supports_site = False
+
+        if kb_supports_site is False:
+            return {
+                "formal_hall_kb": (
+                    f"hardware 模式知识库不支持当前站点（{self.config.site_id}）或缺少本站已审核条目"
+                )
+            }
+        if kb_site and kb_site != "*" and kb_site != self.config.site_id:
+            return {
+                "formal_hall_kb": (
+                    f"hardware 模式知识库绑定站点（{kb_site}）与当前站点（{self.config.site_id}）不一致"
+                )
+            }
+
+        site_count_fn = getattr(kb, "site_doc_count", None)
+        doc_count: Any = None
+        if callable(site_count_fn):
+            try:
+                doc_count = site_count_fn(self.config.site_id)
+            except Exception:
+                doc_count = 0
+        else:
+            raw_dc = getattr(kb, "doc_count", None)
+            if callable(raw_dc):
+                try:
+                    doc_count = raw_dc()
+                except Exception:
+                    doc_count = 0
+            else:
+                doc_count = raw_dc
+
+        has_positive_count = (type(doc_count) is int and doc_count > 0)
+        has_site_proof = (kb_supports_site is True) or (kb_site == self.config.site_id)
+
+        kb_health_fn = getattr(kb, "health_check", None)
+        kb_healthy: bool | None = None
+        if callable(kb_health_fn):
+            try:
+                kb_healthy = kb_health_fn() is True
+            except Exception:
+                kb_healthy = False
+
+        if kb_healthy is False:
+            return {"formal_hall_kb": "hardware 模式知识库健康检查失败"}
+        if not has_site_proof or not has_positive_count:
+            return {
+                "formal_hall_kb": (
+                    "hardware 模式要求知识库提供可证实的本站支持与 >0 条已审核正式条目证明"
+                )
+            }
+        return {}
+
+    def _evaluate_hardware_readiness(self, *, allow_attached_prestart: bool = False) -> dict[str, str]:
+        """P0-R09 / P0-R11：锁外完成慢 KB 证明校验，锁内完成轻量内存态检查，不持状态锁阻塞急停。"""
+        if self.config.mode != "hardware":
+            return {}
+        kb_issues = self._evaluate_hardware_kb_external()
+        with self._lock:
+            issues = self._evaluate_hardware_readiness_local_locked(
+                allow_attached_prestart=allow_attached_prestart
+            )
+        issues.update(kb_issues)
         return issues
 
     def _next_stop_seq_locked(self) -> int:
@@ -286,15 +467,40 @@ class MissionOrchestrator:
     def _has_stale_nav_dispatch_locked(self) -> bool:
         return any(ep != self._state_epoch for ep in self._nav_dispatches_in_flight.values())
 
+    def _has_stale_exec_in_flight_locked(self) -> bool:
+        return any(ep != self._state_epoch for ep in self._exec_in_flight.values())
+
     def _sync_unconfirmed_channels_locked(self) -> None:
         self._unconfirmed_channels = (
             self._unconfirmed_tts
+            or bool(self._unconfirmed_tts_targets)
             or self._unconfirmed_hal_audio
             or self._unconfirmed_motion_reset
+            or bool(self._unconfirmed_motion_targets)
+            or bool(self._unconfirmed_extra_channels)
         )
 
+    @property
+    def pending_recovery_event_id(self) -> str | None:
+        """P0-R01 / P1-R17：当前锁定态等待人工确认恢复的绑定事件凭据。"""
+        with self._lock:
+            return self._active_recovery_event_id
+
+    def _issue_recovery_event_id_locked(
+        self, preferred_id: str | None = None, *, require_explicit: bool = False
+    ) -> str:
+        if preferred_id and preferred_id.strip():
+            self._active_recovery_event_id = preferred_id.strip()
+        elif not self._active_recovery_event_id:
+            self._recovery_event_seq += 1
+            self._active_recovery_event_id = f"rec_evt_{self._recovery_event_seq}"
+        if require_explicit:
+            self._require_explicit_recovery_event = True
+        return self._active_recovery_event_id
+
     def get_business_readiness(self) -> tuple[bool, dict[str, str]]:
-        """协作 P2-08（对接汪佩琦 PR #42）：向看板与健康接口提供可信业务就绪状态与未就绪明细。"""
+        """P0-R11 / P1-R17 / P2-08：离锁核验外部 KB 证明，提供与运行快照严格一致的权威业务就绪态。"""
+        kb_issues = self._evaluate_hardware_kb_external() if self.config.mode == "hardware" else {}
         with self._lock:
             issues: dict[str, str] = {}
             if self._scene in (SceneMode.ESTOP, SceneMode.FAULT, SceneMode.MANUAL_OVERRIDE, SceneMode.SELF_CHECK):
@@ -309,10 +515,15 @@ class MissionOrchestrator:
                 issues["recovery_in_flight"] = "恢复核查仍在执行中"
             if self._has_stale_nav_dispatch_locked():
                 issues["stale_nav_dispatch"] = "存在归属未定的旧在途导航"
+            if self._has_stale_exec_in_flight_locked():
+                issues["stale_exec_in_flight"] = "存在尚未结算的旧在途动作或语音"
             if self._stop_unconfirmed_reason:
                 issues["stop_unconfirmed"] = self._stop_unconfirmed_reason
             if self.config.mode == "hardware":
-                issues.update(self._evaluate_hardware_readiness(allow_attached_prestart=False))
+                issues.update(
+                    self._evaluate_hardware_readiness_local_locked(allow_attached_prestart=False)
+                )
+                issues.update(kb_issues)
                 if not self._self_check_passed:
                     issues["self_check"] = "hardware 模式尚未完成有效启动自检"
             return (len(issues) == 0), issues
@@ -327,15 +538,24 @@ class MissionOrchestrator:
             nav_tasks = list(self._active_nav_tasks)
             stop_in_flight = self._stop_in_flight
             stop_unconfirmed = self._stop_unconfirmed_reason
+            pending_rec_evt = self._active_recovery_event_id
+            rec_auth_req = bool(
+                self._require_explicit_recovery_event
+                or self.config.mode == "hardware"
+                or self._recovery_authenticator is not None
+            )
         pending_logs = self._audit.pending_count()
         snap: WorkenMetricsSnapshot = self.metrics.snapshot()
         return {
             "site_id": self.config.site_id,
             "robot_model": self.config.robot_model,
+            "service_alive": True,
             "scene": scene_val,
             "control_owner": owner_val,
             "business_ready": business_ready,
             "readiness_issues": readiness_issues,
+            "pending_recovery_event_id": pending_rec_evt,
+            "recovery_auth_required": rec_auth_req,
             "active_trace_id": self.executor.active_trace_id,
             "active_nav_task_id": nav_task_id,
             "active_nav_task_ids": nav_tasks,
@@ -421,24 +641,38 @@ class MissionOrchestrator:
     ) -> AuditLogEntry:
         with self._lock:
             log_scene = scene_override if scene_override is not None else self._scene
+        # P2-R04：首次输出前对摘要、备注、快照引用与全部嵌套 metadata 统一脱敏，明文命中数为 0
+        safe_summary = redact_audit_text(summary)
+        safe_annotation = redact_audit_text(human_annotation)
+        safe_snapshot_ref = redact_audit_text(snapshot_ref)
+        safe_metadata = redact_audit_value(metadata or {})
         entry = AuditLogEntry(
             event_id=f"evt_{uuid.uuid4().hex[:12]}",
             timestamp_ms=now_ms,
             site_id=self.config.site_id,
             scene=log_scene,
             category=category,
-            summary=summary,
+            summary=safe_summary,
             result=result,
             trace_id=trace_id,
-            snapshot_ref=snapshot_ref,
+            snapshot_ref=safe_snapshot_ref,
             human_review_required=human_review_required,
-            human_annotation=human_annotation,
-            metadata=metadata or {},
+            human_annotation=safe_annotation,
+            metadata=safe_metadata if isinstance(safe_metadata, dict) else {},
         )
         self._audit.append_event(entry)
         if human_review_required:
             self.metrics.record_human_review_item()
         return entry
+
+    def _assert_hardware_external_ready(self) -> None:
+        """P0-R11：锁外校验硬件模式外部 KB 证明，严禁持 self._lock 等待慢 I/O。"""
+        if self.config.mode != "hardware":
+            return
+        kb_issues = self._evaluate_hardware_kb_external()
+        if kb_issues:
+            summary = "；".join(f"{k}: {v}" for k, v in kb_issues.items())
+            raise RuntimeError(f"hardware 模式启动门禁未通过（{summary}）")
 
     def _assert_auto_ready_locked(self) -> None:
         if self._scene == SceneMode.ESTOP:
@@ -455,12 +689,14 @@ class MissionOrchestrator:
             raise RuntimeError("停机指令仍在执行中，禁止下发新的自动任务")
         if self._has_stale_nav_dispatch_locked():
             raise RuntimeError("存在尚未返回归属的旧导航提交，禁止下发新的自动任务")
+        if self._has_stale_exec_in_flight_locked():
+            raise RuntimeError("存在尚未结算的旧在途动作或语音，禁止下发新的自动任务")
         if self._stop_unconfirmed_reason:
             raise RuntimeError(
                 f"上次停机未完全确认（{self._stop_unconfirmed_reason}），须重新确认停机清除后方可继续"
             )
         if self.config.mode == "hardware":
-            hw_issues = self._evaluate_hardware_readiness(allow_attached_prestart=False)
+            hw_issues = self._evaluate_hardware_readiness_local_locked(allow_attached_prestart=False)
             if hw_issues:
                 summary = "；".join(f"{k}: {v}" for k, v in hw_issues.items())
                 raise RuntimeError(f"hardware 模式启动门禁未通过（{summary}）")
@@ -468,8 +704,21 @@ class MissionOrchestrator:
                 raise RuntimeError("hardware 模式尚未完成有效启动自检，禁止下发自动业务任务")
 
     def _assert_auto_ready(self) -> None:
+        self._assert_hardware_external_ready()
         with self._lock:
             self._assert_auto_ready_locked()
+
+    def _assert_executor_allowed(self) -> None:
+        """P0-R09：执行器入口准入守卫，防止绕过编排直调 executor.execute_unit/speak_only 突破门禁。"""
+        if self.executor._orchestrator_owned_var.get():
+            # 编排受控调用内仅在 hardware 模式复核主管与内存状态仍在运行（避免预检期间主管被停）
+            if self.config.mode == "hardware":
+                with self._lock:
+                    if not self._is_supervisor_ready_locked(allow_attached_prestart=False):
+                        raise RuntimeError("hardware 模式后台安全监控器已停止，拒绝继续派发动作或语音")
+            return
+        # 外部直接调用 orch.executor.execute_unit / speak_only 时须通过完整准入门禁
+        self._assert_auto_ready()
 
     def _assert_not_preempted_locked(self, expected_epoch: int) -> None:
         """在慢外部 IO 返回后严格核对控制版本，防止急停、接管或快恢复后旧请求继续改写状态。"""
@@ -484,6 +733,7 @@ class MissionOrchestrator:
             or self._self_check_in_flight > 0
             or self._recovery_in_flight > 0
             or self._has_stale_nav_dispatch_locked()
+            or self._has_stale_exec_in_flight_locked()
             or bool(self._stop_unconfirmed_reason)
             or self._scene in (
                 SceneMode.ESTOP,
@@ -499,9 +749,9 @@ class MissionOrchestrator:
             return self._is_preempted_locked(expected_epoch)
 
     @staticmethod
-    def _stop_info_confirmed(stop_info: dict[str, bool]) -> bool:
-        """严格校验停机通道字典：必须含全部三个核心停机通道且均为字面布尔 True。"""
-        if not stop_info:
+    def _stop_info_confirmed(stop_info: Any) -> bool:
+        """严格校验停机通道字典：必须为 dict、含全部三个核心停机通道且所有值均为字面布尔 True。"""
+        if not isinstance(stop_info, dict) or not stop_info:
             return False
         required = ("tts_stopped", "hal_audio_stopped", "motion_reset")
         return all(stop_info.get(k) is True for k in required) and all(
@@ -509,23 +759,112 @@ class MissionOrchestrator:
         )
 
     @staticmethod
+    def _parse_stop_info(
+        raw: Any,
+        *,
+        mark_missing_failed: bool = False,
+    ) -> tuple[dict[str, Any], bool, bool | None, bool | None, bool | None, list[str]]:
+        """P1-R08：统一解析任意形态停机回执（含 None/list/缺键/非布尔/额外失败键），杜绝假就绪与泄漏。
+
+        返回 (safe_meta_dict, confirmed, tts_ok, hal_ok, motion_ok, failed_extra_keys)。
+        """
+        required = ("tts_stopped", "hal_audio_stopped", "motion_reset")
+        if not isinstance(raw, dict):
+            safe_meta = {"raw_stop_info": repr(raw)} if raw is not None else {}
+            if mark_missing_failed:
+                return safe_meta, False, False, False, False, ["malformed_stop_info"]
+            return safe_meta, False, False, False, False, ["malformed_stop_info"]
+
+        safe_meta = {str(k): v for k, v in raw.items()}
+        if not raw:
+            if mark_missing_failed:
+                return safe_meta, False, False, False, False, ["empty_stop_info"]
+            return safe_meta, False, None, None, None, []
+
+        def _val(key: str) -> bool | None:
+            if key not in raw:
+                return False if mark_missing_failed else None
+            return raw[key] is True
+
+        tts_ok = _val("tts_stopped")
+        hal_ok = _val("hal_audio_stopped")
+        motion_ok = _val("motion_reset")
+        extra_failed = sorted(
+            str(k) for k, v in raw.items() if k not in required and (v is not True)
+        )
+        confirmed = (
+            tts_ok is True
+            and hal_ok is True
+            and motion_ok is True
+            and not extra_failed
+        )
+        return safe_meta, confirmed, tts_ok, hal_ok, motion_ok, extra_failed
+
+    @staticmethod
     def _extract_channel_results(
-        stop_info: dict[str, bool] | None,
+        stop_info: Any,
         *,
         mark_missing_failed: bool = False,
     ) -> tuple[bool | None, bool | None, bool | None]:
-        """从 stop_info 拆分三路独立回执：未检查键保持 None，异常/要求全检时缺键判 False。"""
-        if not stop_info:
-            if mark_missing_failed:
-                return False, False, False
-            return None, None, None
+        """兼容方法：拆分三路独立回执，异常/畸形回执一律保守判 False。"""
+        _, _, tts_ok, hal_ok, motion_ok, _ = MissionOrchestrator._parse_stop_info(
+            stop_info, mark_missing_failed=mark_missing_failed
+        )
+        return tts_ok, hal_ok, motion_ok
 
-        def _val(key: str) -> bool | None:
-            if key not in stop_info:
-                return False if mark_missing_failed else None
-            return stop_info[key] is True
+    def _invoke_executor_stop(
+        self,
+        *,
+        extra_trace_id: str = "",
+        extra_motion_id: str = "",
+        extra_trace_ids: list[str] | None = None,
+        extra_motion_ids: list[str] | None = None,
+        include_active: bool = True,
+        stop_hal: bool = True,
+    ) -> tuple[Any, dict[str, list[str]]]:
+        """P0-R06 / P0-R07：安全调用 executor.stop_immediately，兼容测试桩不同签名并返回逐目标结果。"""
+        fn = self.executor.stop_immediately
+        kwargs: dict[str, Any] = {}
+        try:
+            sig = inspect.signature(fn)
+            params = sig.parameters
+            accepts_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            if accepts_varkw or "extra_trace_id" in params:
+                if extra_trace_id:
+                    kwargs["extra_trace_id"] = extra_trace_id
+            if accepts_varkw or "extra_motion_id" in params:
+                if extra_motion_id:
+                    kwargs["extra_motion_id"] = extra_motion_id
+            if accepts_varkw or "extra_trace_ids" in params:
+                if extra_trace_ids:
+                    kwargs["extra_trace_ids"] = list(extra_trace_ids)
+            if accepts_varkw or "extra_motion_ids" in params:
+                if extra_motion_ids:
+                    kwargs["extra_motion_ids"] = list(extra_motion_ids)
+            if accepts_varkw or "include_active" in params:
+                if not include_active:
+                    kwargs["include_active"] = False
+            if accepts_varkw or "stop_hal" in params:
+                if not stop_hal:
+                    kwargs["stop_hal"] = False
+        except (TypeError, ValueError):
+            kwargs = {}
+        raw = fn(**kwargs)
+        targets = getattr(self.executor, "last_stop_targets", None)
+        if not isinstance(targets, dict):
+            targets = {
+                "tts_succeeded": [],
+                "tts_failed": [],
+                "motion_succeeded": [],
+                "motion_failed": [],
+            }
+        return raw, targets
 
-        return _val("tts_stopped"), _val("hal_audio_stopped"), _val("motion_reset")
+    def _collect_pending_stop_targets_locked(self) -> tuple[list[str], list[str]]:
+        """P0-R06：取出所有尚未核清的 TTS 与动作复位目标，确保后续停机真实重试原目标。"""
+        traces = [tid for tid in self._unconfirmed_tts_targets if tid]
+        motions = [mid for mid in self._unconfirmed_motion_targets if mid]
+        return traces, motions
 
     def _settle_stop_locked(
         self,
@@ -543,17 +882,22 @@ class MissionOrchestrator:
         cancelled_nav: list[str] | None = None,
         nav_checked: bool = False,
         unknown_nav_added_seq: int | None = None,
+        tts_succeeded: list[str] | None = None,
+        tts_failed: list[str] | None = None,
+        motion_succeeded: list[str] | None = None,
+        motion_failed: list[str] | None = None,
+        extra_failed_keys: list[str] | None = None,
+        extra_checked_ok: bool = False,
     ) -> None:
-        """P0-06：按单调操作序号 op_seq 分通道独立结算软件急停、TTS、HAL、复位、已知与缺号导航。
+        """P0-06 / P0-R06 / P1-R08：按单调 op_seq 与具体目标独立结算软件急停、TTS、HAL、复位、额外键、已知与缺号导航。
 
         - 旧操作（op_seq <= fail_seq）迟到成功绝不抹掉新操作失败；
-        - 未检查的通道（None）绝不视作成功；
-        - sw_ok=True 仅在 sw_seq > unknown_nav_seq 时才可清除缺号导航锁定。
+        - 按具体 trace_id / motion_id / nav_task_id 核销：空目标扫描或别的目标成功绝不核销既有失败目标；
+        - 缺号导航须有明确设备已停证据或人工确认（clear_unknown_nav=True）才可核销。
         """
         seq = op_seq if op_seq is not None else self._next_stop_seq_locked()
         eff_sw_seq = sw_seq if sw_seq is not None else seq
 
-        # 兼容仅传 channels_ok 的调用：仅当未细拆三通道且 channels_ok 非 None 时映射到三通道
         if tts_ok is None and hal_ok is None and motion_ok is None and channels_ok is not None:
             tts_ok = hal_ok = motion_ok = channels_ok
 
@@ -567,33 +911,89 @@ class MissionOrchestrator:
         elif sw_ok is True:
             if eff_sw_seq > self._sw_estop_fail_seq:
                 self._unconfirmed_sw_estop = False
-            if self._unconfirmed_unknown_nav and eff_sw_seq > self._unknown_nav_seq:
-                # 仅清除在本次软件急停发起之前登记的缺号导航；HAL 阻塞期间新增的缺号导航绝不误清
+            # P0-R06：软件急停能否核清既有缺号任务须设备明确证据，缺证据则保留人工核对
+            nav_evidence_fn = getattr(self._safety, "nav_stopped_by_software_estop", None)
+            has_nav_stop_evidence = False
+            if callable(nav_evidence_fn):
+                try:
+                    has_nav_stop_evidence = nav_evidence_fn() is True
+                except Exception:
+                    has_nav_stop_evidence = False
+            elif nav_evidence_fn is True:
+                has_nav_stop_evidence = True
+            if (
+                has_nav_stop_evidence
+                and self._unconfirmed_unknown_nav
+                and eff_sw_seq > self._unknown_nav_seq
+            ):
                 self._unconfirmed_unknown_nav = False
 
         if clear_unknown_nav:
             self._unconfirmed_unknown_nav = False
 
+        # 按目标结算 TTS
+        if tts_failed:
+            for tid in tts_failed:
+                key = tid.strip()
+                self._unconfirmed_tts_targets[key] = max(
+                    self._unconfirmed_tts_targets.get(key, 0), seq
+                )
+        if tts_succeeded:
+            for tid in tts_succeeded:
+                key = tid.strip()
+                if key in self._unconfirmed_tts_targets and seq > self._unconfirmed_tts_targets[key]:
+                    del self._unconfirmed_tts_targets[key]
         if tts_ok is False:
             self._unconfirmed_tts = True
             self._tts_fail_seq = max(self._tts_fail_seq, seq)
         elif tts_ok is True and seq > self._tts_fail_seq:
-            self._unconfirmed_tts = False
+            # 仅当不存在未核销具体 TTS 目标时才清除通用 TTS 失败标志
+            if not self._unconfirmed_tts_targets:
+                self._unconfirmed_tts = False
 
+        # 结算 HAL 全局停音
         if hal_ok is False:
             self._unconfirmed_hal_audio = True
             self._hal_audio_fail_seq = max(self._hal_audio_fail_seq, seq)
         elif hal_ok is True and seq > self._hal_audio_fail_seq:
             self._unconfirmed_hal_audio = False
 
+        # 按目标结算动作复位
+        if motion_failed:
+            for mid in motion_failed:
+                key = mid.strip()
+                self._unconfirmed_motion_targets[key] = max(
+                    self._unconfirmed_motion_targets.get(key, 0), seq
+                )
+        if motion_succeeded:
+            for mid in motion_succeeded:
+                key = mid.strip()
+                if key in self._unconfirmed_motion_targets and seq > self._unconfirmed_motion_targets[key]:
+                    del self._unconfirmed_motion_targets[key]
+                # 通用空 ID 复位成功不得核销具名失败动作；仅当未有具体失败目标时才清理空键
+                if "" in self._unconfirmed_motion_targets and key == "" and seq > self._unconfirmed_motion_targets[""]:
+                    del self._unconfirmed_motion_targets[""]
         if motion_ok is False:
             self._unconfirmed_motion_reset = True
             self._motion_reset_fail_seq = max(self._motion_reset_fail_seq, seq)
         elif motion_ok is True and seq > self._motion_reset_fail_seq:
-            self._unconfirmed_motion_reset = False
+            if not self._unconfirmed_motion_targets:
+                self._unconfirmed_motion_reset = False
+
+        # P1-R08：结算额外失败通道或畸形回执键
+        if extra_failed_keys:
+            for ek in extra_failed_keys:
+                self._unconfirmed_extra_channels[ek] = max(
+                    self._unconfirmed_extra_channels.get(ek, 0), seq
+                )
+        elif extra_checked_ok:
+            for ek in list(self._unconfirmed_extra_channels):
+                if seq > self._unconfirmed_extra_channels[ek]:
+                    del self._unconfirmed_extra_channels[ek]
 
         self._sync_unconfirmed_channels_locked()
 
+        # P0-R06：仅真正调用 cancel_task 成功且 op_seq > fail_seq 时核销对应 nav_task_id；禁止空扫描核销
         if cancelled_nav:
             for tid in cancelled_nav:
                 fail_seq = self._unconfirmed_nav_task_seqs.get(tid, 0)
@@ -607,26 +1007,22 @@ class MissionOrchestrator:
                 self._unconfirmed_nav_task_seqs[tid] = max(
                     self._unconfirmed_nav_task_seqs.get(tid, 0), seq
                 )
-        elif nav_checked:
-            active_set = set(self._active_nav_tasks)
-            for tid in list(self._unconfirmed_nav_tasks):
-                if tid not in active_set and seq > self._unconfirmed_nav_task_seqs.get(tid, 0):
-                    self._unconfirmed_nav_tasks.discard(tid)
-                    self._unconfirmed_nav_task_seqs.pop(tid, None)
 
         reasons: list[str] = []
         if self._unconfirmed_sw_estop:
             reasons.append("软件急停未确认")
         if self._unconfirmed_channels:
-            failed_ch = [
-                label
-                for flag, label in (
-                    (self._unconfirmed_tts, "tts"),
-                    (self._unconfirmed_hal_audio, "hal_audio"),
-                    (self._unconfirmed_motion_reset, "motion_reset"),
-                )
-                if flag
-            ]
+            failed_ch: list[str] = []
+            if self._unconfirmed_tts or self._unconfirmed_tts_targets:
+                t_labels = sorted(t for t in self._unconfirmed_tts_targets if t)
+                failed_ch.append(f"tts:{','.join(t_labels)}" if t_labels else "tts")
+            if self._unconfirmed_hal_audio:
+                failed_ch.append("hal_audio")
+            if self._unconfirmed_motion_reset or self._unconfirmed_motion_targets:
+                m_labels = sorted(m for m in self._unconfirmed_motion_targets if m)
+                failed_ch.append(f"motion_reset:{','.join(m_labels)}" if m_labels else "motion_reset")
+            for ek in sorted(self._unconfirmed_extra_channels):
+                failed_ch.append(ek)
             reasons.append(f"停音或动作复位未确认({','.join(failed_ch)})")
         if self._unconfirmed_unknown_nav:
             reasons.append("导航已受理但缺少 task_id，旧任务状态未核清")
@@ -640,6 +1036,7 @@ class MissionOrchestrator:
         if escalate_to_fault and self._scene not in (SceneMode.ESTOP, SceneMode.MANUAL_OVERRIDE):
             self._scene = SceneMode.FAULT
             self._state_epoch += 1
+            self._issue_recovery_event_id_locked()
 
     def _handle_preempted_late_stop(
         self,
@@ -650,29 +1047,50 @@ class MissionOrchestrator:
         late_trace_id: str = "",
         late_motion_id: str = "",
     ) -> None:
-        """P0-04 / P1-01：迟到回执补停统一入口。
-
-        - 显式传入迟到的 trace_id / motion_id 补停，避免主清理读到空 trace 时留下无主播放；
-        - 补停失败时按 op_seq 锁定对应通道并写入可人工处理的 STOP_INCOMPLETE 审计；
-        - 补停成功时不误报 STOP_INCOMPLETE，随后统一抛出抢占中止异常。
-        """
+        """P0-04 / P0-R07 / P1-01：按任务归属隔离补停迟到回执，绝不误停新任务。"""
         with self._lock:
             self._stop_in_flight += 1
             op_seq = self._next_stop_seq_locked()
-        stop_info: dict[str, bool] = {}
+            cur_active_trace = self.executor.active_trace_id
+            cur_active_motion = self.executor.active_motion_id
+        # 若测试或新流程已有不同的活跃任务，仅定向补停旧目标、不发 HAL 全局停音误杀新任务
+        has_distinct_new_task = bool(
+            (cur_active_trace and cur_active_trace != late_trace_id)
+            or (cur_active_motion and cur_active_motion != late_motion_id)
+        )
+        safe_meta: dict[str, Any] = {}
         channels_ok = False
+        tts_ok: bool | None = None
+        hal_ok: bool | None = None
+        motion_ok: bool | None = None
+        extra_failed: list[str] = []
+        targets: dict[str, list[str]] = {
+            "tts_succeeded": [],
+            "tts_failed": [],
+            "motion_succeeded": [],
+            "motion_failed": [],
+        }
         try:
-            stop_info = self.executor.stop_immediately(
+            raw_stop, targets = self._invoke_executor_stop(
                 extra_trace_id=late_trace_id,
                 extra_motion_id=late_motion_id,
+                include_active=not has_distinct_new_task,
+                stop_hal=not has_distinct_new_task,
             )
-            channels_ok = self._stop_info_confirmed(stop_info)
-        except Exception:
+            safe_meta, channels_ok, tts_ok, hal_ok, motion_ok, extra_failed = self._parse_stop_info(
+                raw_stop, mark_missing_failed=True
+            )
+        except Exception as exc:
             channels_ok = False
+            tts_ok = False if late_trace_id else None
+            hal_ok = False if not has_distinct_new_task else None
+            motion_ok = False if late_motion_id else None
+            extra_failed = [f"stop_exc:{type(exc).__name__}"]
+            if late_trace_id:
+                targets["tts_failed"].append(late_trace_id)
+            if late_motion_id:
+                targets["motion_failed"].append(late_motion_id)
         finally:
-            tts_ok, hal_ok, motion_ok = self._extract_channel_results(
-                stop_info, mark_missing_failed=not channels_ok
-            )
             with self._lock:
                 self._stop_in_flight = max(0, self._stop_in_flight - 1)
                 if not channels_ok:
@@ -684,6 +1102,11 @@ class MissionOrchestrator:
                         tts_ok=tts_ok if tts_ok is False else None,
                         hal_ok=hal_ok if hal_ok is False else None,
                         motion_ok=motion_ok if motion_ok is False else None,
+                        tts_succeeded=targets.get("tts_succeeded"),
+                        tts_failed=targets.get("tts_failed") or ([late_trace_id] if (tts_ok is False and late_trace_id) else []),
+                        motion_succeeded=targets.get("motion_succeeded"),
+                        motion_failed=targets.get("motion_failed") or ([late_motion_id] if (motion_ok is False and late_motion_id) else []),
+                        extra_failed_keys=extra_failed,
                     )
                 scene_after = self._scene
                 unconfirmed_reason = self._stop_unconfirmed_reason
@@ -695,7 +1118,7 @@ class MissionOrchestrator:
                 result="STOP_INCOMPLETE",
                 trace_id=late_trace_id,
                 human_review_required=True,
-                metadata={**stop_info, "stop_unconfirmed_reason": unconfirmed_reason},
+                metadata={**safe_meta, "stop_unconfirmed_reason": unconfirmed_reason},
                 scene_override=scene_after,
             )
         with self._lock:
@@ -727,7 +1150,7 @@ class MissionOrchestrator:
     def _assert_audit_writable(self) -> None:
         """需审计留痕的业务动作前校验审计存储可写（S01）；绝不在急停/停机路径调用。"""
         try:
-            ok = bool(self._audit.health_check())
+            ok = self._audit.health_check() is True
         except Exception as exc:
             raise RuntimeError(f"本地审计存储健康检查异常，禁止执行须留痕业务操作：{exc}") from exc
         if not ok:
@@ -741,27 +1164,101 @@ class MissionOrchestrator:
         hw_id = raw_hw.strip() if isinstance(raw_hw, str) and raw_hw.strip() else None
         return sw_id, hw_id
 
+    def _recheck_local_safety_before_commit(self) -> tuple[bool, str, str, tuple[str, ...], bool, str | None, str | None]:
+        """P0-R02：提交 IDLE 前执行零 HDS 网络开销的本地实时安全态复核（读本地急停态与待处理事件）。"""
+        try:
+            estop_state = self._safety.get_emergency_state()
+            if not isinstance(estop_state, EmergencyState):
+                raise TypeError("无效 EmergencyState")
+        except Exception as exc:
+            sw_id, hw_id = self._read_pending_safety_event_ids()
+            return (
+                False,
+                f"提交前本地安全状态读取异常：{exc}",
+                "safety_unavailable",
+                ("emergency_state_error",),
+                True,
+                sw_id,
+                hw_id,
+            )
+        sw_id, hw_id = self._read_pending_safety_event_ids()
+        if estop_state.reason == "Reason_SAFETY_MONITOR_UNAVAILABLE":
+            return (
+                False,
+                f"提交前检测到安全监控不可用（{estop_state.reason}）",
+                "safety_unavailable",
+                ("Reason_SAFETY_MONITOR_UNAVAILABLE",),
+                True,
+                sw_id,
+                hw_id,
+            )
+        if estop_state.wired_emergency_stop or estop_state.wireless_emergency_stop:
+            return (
+                False,
+                f"提交前检测到物理急停触发（{estop_state.reason}）",
+                "hardware_estop",
+                (estop_state.reason,),
+                False,
+                sw_id,
+                hw_id,
+            )
+        if estop_state.software_emergency_stop:
+            return (
+                False,
+                f"提交前检测到软件急停仍处于触发状态（{estop_state.reason}）",
+                "software_estop",
+                (estop_state.reason,),
+                False,
+                sw_id,
+                hw_id,
+            )
+        if hw_id is not None:
+            return (
+                False,
+                "提交前检测到未消费的硬件急停事件（A2000003）",
+                "hardware_estop",
+                ("A2000003",),
+                False,
+                sw_id,
+                hw_id,
+            )
+        if sw_id is not None:
+            return (
+                False,
+                "提交前检测到未消费的软件急停安全事件",
+                "h1_fatal",
+                ("pending_software_estop",),
+                True,
+                sw_id,
+                hw_id,
+            )
+        return True, "", "clear", (), False, None, None
+
     def _inspect_safety_state(
         self,
     ) -> tuple[bool, bool, str, str, tuple[str, ...], bool, int | None, str | None, str | None]:
-        """统一核验安全通道健康、底层急停与 HDS 致命告警（P0-01 / P0-02 / P1-02 / #31 / PR #41）。
+        """统一核验安全通道健康、底层急停与 HDS 致命告警（P0-R01/03、P1-R06/07/19）。
 
-        优先消费 SafetySnapshotPort，同时原生对接吴鑫 PR #41 的 pending_software_estop_id / pending_hardware_estop_id。
+        严格拒绝空/非法/倒序/同序异内容 SafetySnapshot；健康检查失败仍保留 pending_*_estop_id。
         返回 (estop_clear, alerts_clear, reason, risk_kind, alert_signature, need_software_estop, snapshot_seq, sw_event_id, hw_event_id)。
         """
         snapshot_seq: int | None = None
+        snap_sw_id: str | None = None
+        snap_hw_id: str | None = None
         snap_fn = getattr(self._safety, "get_safety_snapshot", None)
         if callable(snap_fn):
             try:
                 snap = snap_fn()
                 if not isinstance(snap, SafetySnapshot):
                     raise TypeError(f"无效的 SafetySnapshot 类型：{type(snap).__name__}")
+                if type(snap.healthy) is not bool or type(snap.snapshot_seq) is not int or snap.snapshot_seq < 1:
+                    raise ValueError("SafetySnapshot 缺少合法 healthy/snapshot_seq")
             except Exception as exc:
                 sw_id, hw_id = self._read_pending_safety_event_ids()
                 return (
                     False,
                     False,
-                    f"安全快照获取异常：{exc}",
+                    f"安全快照获取或校验异常：{exc}",
                     "safety_unavailable",
                     ("safety_snapshot_error",),
                     True,
@@ -769,7 +1266,51 @@ class MissionOrchestrator:
                     sw_id,
                     hw_id,
                 )
-            snapshot_seq = int(snap.snapshot_seq)
+            snapshot_seq = snap.snapshot_seq
+            snap_sw_id = snap.sw_event_id.strip() if isinstance(snap.sw_event_id, str) and snap.sw_event_id.strip() else None
+            snap_hw_id = snap.hw_event_id.strip() if isinstance(snap.hw_event_id, str) and snap.hw_event_id.strip() else None
+            # P1-R19：拒绝倒序快照与同序异内容快照
+            fp = (
+                snap.healthy,
+                snap.emergency_state.wired_emergency_stop,
+                snap.emergency_state.wireless_emergency_stop,
+                snap.emergency_state.software_emergency_stop,
+                snap.emergency_state.reason,
+                tuple(sorted((a.alert_id, a.alert_code, a.level.value) for a in snap.active_alerts)),
+                tuple(sorted((a.alert_id, a.alert_code, a.level.value) for a in snap.pending_critical_alerts)),
+                snap_sw_id,
+                snap_hw_id,
+            )
+            with self._lock:
+                if snapshot_seq < self._max_seen_snapshot_seq:
+                    sw_id, hw_id = self._read_pending_safety_event_ids()
+                    return (
+                        False,
+                        False,
+                        f"安全快照序号倒序（收到 {snapshot_seq} < 已见 {self._max_seen_snapshot_seq}），已拒绝采信",
+                        "safety_unavailable",
+                        ("safety_snapshot_reordered",),
+                        False,
+                        None,
+                        snap_sw_id or sw_id,
+                        snap_hw_id or hw_id,
+                    )
+                if snapshot_seq == self._max_seen_snapshot_seq and self._last_snapshot_fingerprint is not None and fp != self._last_snapshot_fingerprint:
+                    sw_id, hw_id = self._read_pending_safety_event_ids()
+                    return (
+                        False,
+                        False,
+                        f"安全快照同序号（{snapshot_seq}）内容矛盾，已拒绝采信",
+                        "safety_unavailable",
+                        ("safety_snapshot_conflict",),
+                        True,
+                        None,
+                        snap_sw_id or sw_id,
+                        snap_hw_id or hw_id,
+                    )
+                self._max_seen_snapshot_seq = snapshot_seq
+                self._last_snapshot_fingerprint = fp
+
             if not snap.healthy:
                 sw_id, hw_id = self._read_pending_safety_event_ids()
                 return (
@@ -780,8 +1321,8 @@ class MissionOrchestrator:
                     ("safety_unavailable",),
                     True,
                     snapshot_seq,
-                    sw_id,
-                    hw_id,
+                    snap_sw_id or sw_id,
+                    snap_hw_id or hw_id,
                 )
             estop_state = snap.emergency_state
             alerts: list[HDSAlert] = list(snap.active_alerts) + list(snap.pending_critical_alerts)
@@ -789,7 +1330,7 @@ class MissionOrchestrator:
             health_fn = getattr(self._safety, "health_check", None)
             if callable(health_fn):
                 try:
-                    safety_healthy = bool(health_fn())
+                    safety_healthy = health_fn() is True
                 except Exception as exc:
                     sw_id, hw_id = self._read_pending_safety_event_ids()
                     return (
@@ -849,7 +1390,9 @@ class MissionOrchestrator:
                     hw_id,
                 )
 
-        sw_id, hw_id = self._read_pending_safety_event_ids()
+        attr_sw_id, attr_hw_id = self._read_pending_safety_event_ids()
+        sw_id = snap_sw_id or attr_sw_id
+        hw_id = snap_hw_id or attr_hw_id
         h1_alerts = [a for a in alerts if a.level == AlertLevel.H1_FATAL]
         estop_alerts = [a for a in alerts if a.alert_code == "A2000003"]
         monitor_unavailable = estop_state.reason == "Reason_SAFETY_MONITOR_UNAVAILABLE"
@@ -868,7 +1411,9 @@ class MissionOrchestrator:
             )
 
         if h1_alerts:
-            codes = tuple(sorted({a.alert_code for a in h1_alerts + estop_alerts}))
+            codes = tuple(
+                sorted({f"{a.alert_code}:{a.alert_id}" if a.alert_id else a.alert_code for a in h1_alerts + estop_alerts})
+            )
             first = h1_alerts[0]
             return (
                 (not estop_state.is_triggered) and (not estop_alerts),
@@ -884,7 +1429,9 @@ class MissionOrchestrator:
 
         if estop_state.is_triggered or estop_alerts or hw_id is not None:
             if estop_alerts:
-                codes = tuple(sorted({a.alert_code for a in estop_alerts}))
+                codes = tuple(
+                    sorted({f"{a.alert_code}:{a.alert_id}" if a.alert_id else a.alert_code for a in estop_alerts})
+                )
                 first = estop_alerts[0]
                 reason = f"存在活跃急停告警：{first.alert_code} - {first.description}"
                 risk_kind = "hardware_estop"
@@ -931,32 +1478,123 @@ class MissionOrchestrator:
 
         return True, True, "", "clear", (), False, snapshot_seq, None, None
 
+    @staticmethod
+    def _build_risk_tokens(
+        risk_kind: str,
+        alert_signature: tuple[str, ...],
+        sw_event_id: str | None,
+        hw_event_id: str | None,
+    ) -> set[tuple[str, str]]:
+        """P1-R07：构建结构化风险要素集，用于精确区分上升沿升级、子集收缩与复发。"""
+        tokens: set[tuple[str, str]] = set()
+        if risk_kind == "software_estop":
+            tokens.add(("sw_echo", alert_signature[0] if alert_signature else "sw"))
+            return tokens
+        for item in alert_signature:
+            tokens.add((risk_kind if risk_kind == "safety_unavailable" else "alert", item))
+        if risk_kind == "hardware_estop" and not alert_signature:
+            tokens.add(("hw_estop", "triggered"))
+        if hw_event_id:
+            tokens.add(("hw_event", hw_event_id))
+        if sw_event_id:
+            tokens.add(("sw_event", sw_event_id))
+        return tokens
+
+    def _record_seen_event_id_locked(self, event_id: str | None) -> None:
+        if not event_id:
+            return
+        if event_id not in self._seen_safety_event_ids:
+            self._seen_safety_event_ids.append(event_id)
+            if len(self._seen_safety_event_ids) > 256:
+                self._seen_safety_event_ids.pop(0)
+
     def _acknowledge_safety_snapshot_if_supported(
-        self, snapshot_seq: int | None, hw_event_id: str | None = None
+        self,
+        snapshot_seq: int | None,
+        hw_event_id: str | None = None,
+        *,
+        now_ms: int = 0,
     ) -> None:
-        """P0-01 / P1-02 / PR #41：仅在编排完成风险锁定并核清停机处置责任后确认消费快照与底层急停事件。"""
-        if snapshot_seq is not None:
+        """P0-R01：仅允许本轮处置者在全部本地停机与在途任务完全核清后消费对应事件；ACK 失败可观测并仅重试欠项。"""
+        with self._lock:
+            fully_settled = (
+                self._scene == SceneMode.ESTOP
+                and self._owner == ControlOwner.HUMAN
+                and self._stop_in_flight == 0
+                and not self._nav_dispatches_in_flight
+                and not self._exec_in_flight
+                and not self._stop_unconfirmed_reason
+                and not self._active_nav_tasks
+            )
+            if not fully_settled:
+                if hw_event_id:
+                    self._pending_hw_ack_ids.add(hw_event_id)
+                if snapshot_seq is not None:
+                    self._pending_snap_ack_seqs.add(snapshot_seq)
+                return
+            snaps_to_ack = sorted(
+                self._pending_snap_ack_seqs | ({snapshot_seq} if snapshot_seq is not None else set())
+            )
+            hw_to_ack = sorted(
+                self._pending_hw_ack_ids | ({hw_event_id} if hw_event_id else set())
+            )
+
+        if snaps_to_ack:
             ack_fn = getattr(self._safety, "acknowledge_critical_alerts", None)
             if callable(ack_fn):
+                target_seq = snaps_to_ack[-1]
+                ack_ok = False
+                ack_err = ""
                 try:
-                    ack_fn(snapshot_seq)
-                except Exception:
-                    pass
-        if hw_event_id:
-            with self._lock:
-                can_ack_hw = (
-                    self._scene == SceneMode.ESTOP
-                    and self._owner == ControlOwner.HUMAN
-                    and not self._stop_unconfirmed_reason
-                    and not self._active_nav_tasks
-                )
-            if can_ack_hw:
-                ack_hw_fn = getattr(self._safety, "acknowledge_hardware_estop", None)
-                if callable(ack_hw_fn):
+                    res = ack_fn(target_seq)
+                    ack_ok = res is not False
+                except Exception as exc:
+                    ack_ok = False
+                    ack_err = str(exc)
+                with self._lock:
+                    if ack_ok:
+                        self._pending_snap_ack_seqs = {
+                            s for s in self._pending_snap_ack_seqs if s > target_seq
+                        }
+                    else:
+                        self._pending_snap_ack_seqs.add(target_seq)
+                if not ack_ok:
+                    self._safe_log(
+                        now_ms=now_ms,
+                        category="safety_ack_failed",
+                        summary=f"安全快照关键告警确认消费失败（snapshot_seq={target_seq}）",
+                        result="ACK_FAILED",
+                        human_review_required=True,
+                        metadata={"snapshot_seq": target_seq, "error": ack_err},
+                        scene_override=SceneMode.ESTOP,
+                    )
+
+        if hw_to_ack:
+            ack_hw_fn = getattr(self._safety, "acknowledge_hardware_estop", None)
+            if callable(ack_hw_fn):
+                for hid in hw_to_ack:
+                    ack_ok = False
+                    ack_err = ""
                     try:
-                        ack_hw_fn(hw_event_id)
-                    except Exception:
-                        pass
+                        ack_ok = ack_hw_fn(hid) is True
+                    except Exception as exc:
+                        ack_ok = False
+                        ack_err = str(exc)
+                    with self._lock:
+                        if ack_ok:
+                            self._pending_hw_ack_ids.discard(hid)
+                        else:
+                            self._pending_hw_ack_ids.add(hid)
+                    if not ack_ok:
+                        self._safe_log(
+                            now_ms=now_ms,
+                            category="safety_ack_failed",
+                            summary=f"底层硬急停事件消费确认失败（event_id={hid}），将保留欠项重试",
+                            result="ACK_FAILED",
+                            human_review_required=True,
+                            metadata={"hw_event_id": hid, "error": ack_err},
+                            scene_override=SceneMode.ESTOP,
+                        )
 
     def _evaluate_safety_clear(self) -> tuple[bool, bool, str]:
         """兼容既有 3 元组签名：返回 (estop_clear, alerts_clear, reason)。"""
@@ -976,24 +1614,77 @@ class MissionOrchestrator:
         sw_event_id: str | None = None,
         hw_event_id: str | None = None,
     ) -> bool:
-        """P1-02 / #31 / PR #41：确认阻断风险后立即锁定 ESTOP/HUMAN；持续告警去重，新事件号/升级/未确认必继续处置。"""
+        """P0-R01/03 & P1-R05/06/07：延迟 ACK、上升沿去重、子集收缩不双计、同事件软急停单飞重试。"""
         full_sig = (risk_kind, alert_signature)
+        incoming_tokens = self._build_risk_tokens(risk_kind, alert_signature, sw_event_id, hw_event_id)
+        is_ack_only = False
         with self._lock:
             already_estop = self._scene == SceneMode.ESTOP and self._owner == ControlOwner.HUMAN
+            # P1-R06：忽略已处置过的历史旧事件重放（非当前未核清欠项）
+            sw_is_old_replay = bool(
+                sw_event_id
+                and sw_event_id in self._seen_safety_event_ids
+                and sw_event_id != self._latched_sw_event_id
+            )
+            hw_is_old_replay = bool(
+                hw_event_id
+                and hw_event_id in self._seen_safety_event_ids
+                and hw_event_id != self._latched_hw_event_id
+                and hw_event_id not in self._pending_hw_ack_ids
+            )
+            if already_estop and (sw_is_old_replay or hw_is_old_replay) and not (
+                (sw_event_id and not sw_is_old_replay) or (hw_event_id and not hw_is_old_replay)
+            ):
+                return True
+
             new_sw_event = bool(sw_event_id) and (sw_event_id != self._latched_sw_event_id)
             new_hw_event = bool(hw_event_id) and (hw_event_id != self._latched_hw_event_id)
+            reappeared_after_clear = already_estop and (not self._risk_active_currently) and (
+                risk_kind != "software_estop"
+            )
+            # P1-R07：子集收缩不视作新风险；仅当出现新要素（上升沿）或清除后复发才视作新事件
+            subset_of_latched = (
+                already_estop
+                and self._risk_active_currently
+                and bool(incoming_tokens)
+                and incoming_tokens.issubset(self._active_risk_tokens)
+            )
+            # 特例：先同时报 H1+A2000003 后缩减为仅硬件急停（不含 H1），也属于子集收缩
+            hw_subset_after_h1 = (
+                already_estop
+                and self._risk_active_currently
+                and risk_kind == "hardware_estop"
+                and not new_hw_event
+                and (
+                    any(k == "hw_event" or (k == "alert" and v.startswith("A2000003")) for k, v in self._active_risk_tokens)
+                    or self._latched_safety_signature is not None
+                    and self._latched_safety_signature[0] in ("h1_fatal", "hardware_estop")
+                )
+            )
+            sw_echo = risk_kind == "software_estop" and self._latched_sw_estop_sent and already_estop
+
             same_risk = (
                 already_estop
+                and (not reappeared_after_clear)
                 and (not new_sw_event)
                 and (not new_hw_event)
                 and (
                     self._latched_safety_signature == full_sig
-                    or (risk_kind == "software_estop" and self._latched_sw_estop_sent)
+                    or subset_of_latched
+                    or hw_subset_after_h1
+                    or sw_echo
                 )
             )
             need_retry_sw = need_software_estop and (
-                (not self._latched_sw_estop_sent) or self._unconfirmed_sw_estop or new_sw_event
+                (not self._latched_sw_estop_sent)
+                or self._unconfirmed_sw_estop
+                or new_sw_event
+                or reappeared_after_clear
             )
+            # P1-R05：同事件软急停正在单飞重试中时，并行读者不得重复发第二笔软件急停
+            if need_retry_sw and same_risk and self._sw_estop_retry_in_flight:
+                return True
+
             has_residual = (
                 bool(self._active_nav_tasks)
                 or self._unconfirmed_channels
@@ -1001,45 +1692,81 @@ class MissionOrchestrator:
                 or bool(self._unconfirmed_nav_tasks)
                 or (self._active_worken_start_ms is not None)
             )
-            if same_risk and not need_retry_sw and not has_residual:
-                self._acknowledge_safety_snapshot_if_supported(snapshot_seq, hw_event_id)
-                return True
+            has_pending_ack = bool(
+                (hw_event_id and hw_event_id in self._pending_hw_ack_ids)
+                or (snapshot_seq is not None and snapshot_seq in self._pending_snap_ack_seqs)
+            )
             if self._safety_lock_in_progress > 0 and same_risk and not need_retry_sw:
+                # P0-R01：并行读者在线程 A 仍在处置期间严禁提前 ACK！
                 return True
-            # 原子占位，阻止并发同风险双发 trigger_estop 与重复计次
-            self._safety_lock_in_progress += 1
-            self._scene = SceneMode.ESTOP
-            self._owner = ControlOwner.HUMAN
-            self._latched_safety_signature = full_sig
-            if sw_event_id:
-                self._latched_sw_event_id = sw_event_id
-            if hw_event_id:
-                self._latched_hw_event_id = hw_event_id
-            if need_software_estop:
-                self._latched_sw_estop_sent = True
-            self._state_epoch += 1
-            should_count = (not already_estop) or (not same_risk)
+            if same_risk and not need_retry_sw and not has_residual:
+                if has_pending_ack and self._safety_lock_in_progress == 0:
+                    # 仅重试欠项 ACK，不重发已成功的软件急停与停音
+                    self._safety_lock_in_progress += 1
+                    is_ack_only = True
+                else:
+                    return True
+            else:
+                self._safety_lock_in_progress += 1
+                if need_retry_sw:
+                    self._sw_estop_retry_in_flight = True
+                self._scene = SceneMode.ESTOP
+                self._owner = ControlOwner.HUMAN
+                self._risk_active_currently = True
+                if reappeared_after_clear or not already_estop:
+                    self._active_risk_tokens = set(incoming_tokens)
+                else:
+                    self._active_risk_tokens.update(incoming_tokens)
+                self._latched_safety_signature = full_sig
+                if sw_event_id:
+                    self._latched_sw_event_id = sw_event_id
+                    self._record_seen_event_id_locked(sw_event_id)
+                if hw_event_id:
+                    self._latched_hw_event_id = hw_event_id
+                    self._record_seen_event_id_locked(hw_event_id)
+                preferred_rec_evt = hw_event_id or sw_event_id
+                self._issue_recovery_event_id_locked(
+                    preferred_id=preferred_rec_evt,
+                    require_explicit=bool(hw_event_id or sw_event_id),
+                )
+                if need_software_estop:
+                    self._latched_sw_estop_sent = True
+                self._state_epoch += 1
+                should_count = (not already_estop) or (not same_risk)
 
         try:
+            if is_ack_only:
+                self._acknowledge_safety_snapshot_if_supported(
+                    snapshot_seq, hw_event_id, now_ms=now_ms
+                )
+                return True
             self.trigger_estop(
                 reason=reason,
                 now_ms=now_ms,
                 operator_id=operator_id,
-                trigger_software=need_software_estop,
+                trigger_software=need_retry_sw,
                 safety_signature=full_sig,
                 count_metric=should_count,
             )
-            # 风险已锁定并完成处置登记（未确认通道已在 _unconfirmed_* 留痕待重试），此时才确认消费告警与事件号
-            self._acknowledge_safety_snapshot_if_supported(snapshot_seq, hw_event_id)
+            self._acknowledge_safety_snapshot_if_supported(
+                snapshot_seq, hw_event_id, now_ms=now_ms
+            )
         finally:
             with self._lock:
                 self._safety_lock_in_progress = max(0, self._safety_lock_in_progress - 1)
+                if need_retry_sw and not is_ack_only:
+                    self._sw_estop_retry_in_flight = False
         return True
 
     def _cancel_tracked_nav_tasks(self) -> tuple[bool, list[str], list[str]]:
-        """逐个取消全部已登记活跃导航，返回 (all_cancelled, remaining, cancelled_ids)（A03 + P0-06）。"""
+        """逐个取消全部已登记活跃及未核清导航（P0-R06：包含 _unconfirmed_nav_tasks 重试，禁止空扫描）。"""
         with self._lock:
-            candidates = list(self._active_nav_tasks)
+            seen: set[str] = set()
+            candidates: list[str] = []
+            for tid in (*self._active_nav_tasks, *sorted(self._unconfirmed_nav_tasks)):
+                if tid and tid not in seen:
+                    seen.add(tid)
+                    candidates.append(tid)
         if not candidates:
             return True, [], []
 
@@ -1065,8 +1792,61 @@ class MissionOrchestrator:
                     self._active_nav_tasks.append(tid)
         return all_cancelled, remaining, cancelled_ids
 
+    def _stop_tasks_on_self_check_failure(self, now_ms: int) -> None:
+        """P1-R04：普通依赖自检失败进入 FAULT 时，必须停止已有旧导航与旧在途动作并记录未确认责任。"""
+        with self._lock:
+            has_old = bool(
+                self._active_nav_tasks
+                or self._unconfirmed_nav_tasks
+                or self.executor.active_trace_id
+                or self.executor.active_motion_id
+                or self._active_publicity_channels
+            )
+            if not has_old:
+                return
+            self._stop_in_flight += 1
+            op_seq = self._next_stop_seq_locked()
+            extra_traces, extra_motions = self._collect_pending_stop_targets_locked()
+            active_worken = self._pop_active_worken_locked()
+            self._active_publicity_phase = None
+            self._active_publicity_channels.clear()
+
+        raw_stop: Any = {}
+        targets: dict[str, list[str]] = {"tts_succeeded": [], "tts_failed": [], "motion_succeeded": [], "motion_failed": []}
+        remaining_nav: list[str] = []
+        cancelled_nav: list[str] = []
+        try:
+            raw_stop, targets = self._invoke_executor_stop(
+                extra_trace_ids=extra_traces,
+                extra_motion_ids=extra_motions,
+            )
+            _, remaining_nav, cancelled_nav = self._cancel_tracked_nav_tasks()
+        finally:
+            _, motion_audio_ok, tts_ok, hal_ok, motion_ok, extra_failed = self._parse_stop_info(
+                raw_stop, mark_missing_failed=True
+            )
+            self._finalize_worken_settlement(active_worken, now_ms, stop_confirmed=motion_audio_ok)
+            with self._lock:
+                self._stop_in_flight = max(0, self._stop_in_flight - 1)
+                self._settle_stop_locked(
+                    remaining_nav=remaining_nav,
+                    cancelled_nav=cancelled_nav,
+                    sw_ok=None,
+                    escalate_to_fault=True,
+                    op_seq=op_seq,
+                    tts_ok=tts_ok,
+                    hal_ok=hal_ok,
+                    motion_ok=motion_ok,
+                    tts_succeeded=targets.get("tts_succeeded"),
+                    tts_failed=targets.get("tts_failed"),
+                    motion_succeeded=targets.get("motion_succeeded"),
+                    motion_failed=targets.get("motion_failed"),
+                    extra_failed_keys=extra_failed,
+                    extra_checked_ok=motion_audio_ok,
+                )
+
     def run_self_check(self, now_ms: int, operator_id: str) -> SelfCheckReport:
-        """启动前自检（P0-02 / P1-03 / P1-04 / P0-07）：开始即封锁自动入口；危险时不等慢 I/O 立即锁定并发软急停。"""
+        """启动前自检（P0-R02 / P0-R11 / P1-R02 / P1-R04）：单次互斥、离锁外检、提交前新鲜安全复核、失败撤销旧任务。"""
         with self._lock:
             if self._scene == SceneMode.ESTOP:
                 return SelfCheckReport(
@@ -1077,12 +1857,19 @@ class MissionOrchestrator:
                         "recovery_lock_clear": "急停锁定状态须经人工 confirm_recovery 确认恢复",
                     },
                 )
+            if self._self_check_in_flight > 0:
+                return SelfCheckReport(
+                    passed=False,
+                    checks={"self_check_exclusive": False},
+                    details={"self_check_exclusive": "已有启动自检正在执行中，拒绝并发重入"},
+                )
             if (
                 self._scene in (SceneMode.FAULT, SceneMode.MANUAL_OVERRIDE)
                 or self._owner == ControlOwner.HUMAN
                 or self._stop_in_flight > 0
                 or self._recovery_in_flight > 0
                 or self._has_stale_nav_dispatch_locked()
+                or self._has_stale_exec_in_flight_locked()
                 or bool(self._stop_unconfirmed_reason)
             ):
                 lock_reason = (
@@ -1119,12 +1906,12 @@ class MissionOrchestrator:
 
         def _safe_health(fn) -> bool:
             try:
-                return bool(fn())
+                return fn() is True
             except Exception:
                 return False
 
+        need_stop_old_tasks = False
         try:
-            # 第一时间核验安全状态：一旦发现危险（H1_FATAL / 急停 / 失联），不等 motion/audio 等慢 I/O，立即锁定并取消旧任务
             estop_clear, alerts_clear, safety_reason, risk_kind, alert_sig, need_sw, snap_seq, sw_evt, hw_evt = (
                 self._inspect_safety_state()
             )
@@ -1162,10 +1949,10 @@ class MissionOrchestrator:
                 )
                 return SelfCheckReport(passed=False, checks=checks, details=details)
 
-            with self._lock:
-                hw_issues = self._evaluate_hardware_readiness(allow_attached_prestart=True)
+            # P0-R11：离锁执行外部硬件准入检查，严禁持 self._lock 等待慢 KB 健康检查
+            hw_issues = self._evaluate_hardware_readiness(allow_attached_prestart=True)
 
-            checks: dict[str, bool] = {
+            checks = {
                 "compliance": True,
                 "estop_clear": estop_clear,
                 "safety_alerts_clear": alerts_clear,
@@ -1182,12 +1969,44 @@ class MissionOrchestrator:
                 checks[hw_key] = False
                 details[hw_key] = hw_reason
 
+            # P0-R02：所有慢端口检查结束后、提交 IDLE 前，复核本地最新安全态（不额外猛轮询 HDS）
+            local_ok, local_reason, local_kind, local_sig, local_sw, local_sw_evt, local_hw_evt = (
+                self._recheck_local_safety_before_commit()
+            )
+            if not local_ok:
+                self._lock_on_safety_risk(
+                    risk_kind=local_kind,
+                    reason=local_reason,
+                    alert_signature=local_sig,
+                    need_software_estop=local_sw,
+                    now_ms=now_ms,
+                    operator_id=operator_id,
+                    sw_event_id=local_sw_evt,
+                    hw_event_id=local_hw_evt,
+                )
+                checks["estop_clear"] = False
+                details["estop_clear"] = local_reason
+                self._safe_log(
+                    now_ms=now_ms,
+                    category="self_check",
+                    summary=f"自检提交前复核发现安全状态变化并锁定急停：{local_reason}",
+                    result="FAIL",
+                    human_review_required=True,
+                    human_annotation=f"操作员 {operator_id} 触发启动自检",
+                    metadata={"checks": checks},
+                    scene_override=SceneMode.ESTOP,
+                )
+                return SelfCheckReport(passed=False, checks=checks, details=details)
+
             passed = all(checks.values())
             failed_ports = {
                 k for k, ok in checks.items()
                 if not ok and k not in ("compliance", "estop_clear", "safety_alerts_clear")
             }
             with self._lock:
+                # P1-R04：即使自检期间发生接管/急停，也要保留已发现的失败端口记录避免带病恢复
+                if failed_ports:
+                    self._failed_self_check_ports.update(failed_ports)
                 if self._state_epoch != epoch or self._scene == SceneMode.ESTOP:
                     checks["estop_clear"] = False
                     details["estop_clear"] = "自检期间触发急停或状态变更"
@@ -1196,13 +2015,18 @@ class MissionOrchestrator:
                 else:
                     self._scene = SceneMode.IDLE if passed else SceneMode.FAULT
                     self._self_check_passed = passed
-                    self._failed_self_check_ports = set() if passed else failed_ports
+                    self._failed_self_check_ports = set() if passed else set(failed_ports)
                     if not passed:
                         self._state_epoch += 1
+                        self._issue_recovery_event_id_locked()
+                        need_stop_old_tasks = True
                 scene_after = self._scene
         finally:
             with self._lock:
                 self._self_check_in_flight = max(0, self._self_check_in_flight - 1)
+
+        if need_stop_old_tasks:
+            self._stop_tasks_on_self_check_failure(now_ms)
 
         self._safe_log(
             now_ms=now_ms,
@@ -1218,6 +2042,7 @@ class MissionOrchestrator:
 
     def start_scene(self, target_scene: SceneMode, operator_id: str, now_ms: int) -> SceneMode:
         """由授权工作人员下发进入指定业务场景。"""
+        self._assert_hardware_external_ready()
         with self._lock:
             self._assert_auto_ready_locked()
             if target_scene in (SceneMode.ESTOP, SceneMode.FAULT, SceneMode.MANUAL_OVERRIDE):
@@ -1226,9 +2051,7 @@ class MissionOrchestrator:
         self._assert_audit_writable()
         with self._lock:
             self._assert_not_preempted_locked(epoch)
-            if target_scene != SceneMode.TRAFFIC_PUBLICITY:
-                self._active_publicity_phase = None
-                self._active_publicity_channels.clear()
+            # P1-R11：仅在底层通道真正停止或被替换后才清相位/通道归属，切场景不凭空丢弃追踪
             self._scene = target_scene
             scene_after = self._scene
         self._log(
@@ -1354,25 +2177,44 @@ class MissionOrchestrator:
                 active_worken = self._pop_active_worken_locked()
                 self._active_publicity_phase = None
                 self._active_publicity_channels.clear()
+                extra_traces, extra_motions = self._collect_pending_stop_targets_locked()
+        else:
+            with self._lock:
+                extra_traces, extra_motions = self._collect_pending_stop_targets_locked()
         assert cleanup_epoch is not None and op_seq is not None
 
-        stop_info: dict[str, bool] = {}
+        raw_stop: Any = {}
+        targets: dict[str, list[str]] = {
+            "tts_succeeded": [],
+            "tts_failed": [],
+            "motion_succeeded": [],
+            "motion_failed": [],
+        }
+        safe_meta: dict[str, Any] = {}
         channels_ok = False
+        tts_ok: bool | None = None
+        hal_ok: bool | None = None
+        motion_ok: bool | None = None
+        extra_failed: list[str] = []
         cleanup_exc: BaseException | None = None
         try:
-            stop_info = self.executor.stop_immediately()
-            channels_ok = self._stop_info_confirmed(stop_info)
+            raw_stop, targets = self._invoke_executor_stop(
+                extra_trace_ids=extra_traces,
+                extra_motion_ids=extra_motions,
+            )
+            safe_meta, channels_ok, tts_ok, hal_ok, motion_ok, extra_failed = self._parse_stop_info(
+                raw_stop, mark_missing_failed=True
+            )
         except BaseException as exc:
             cleanup_exc = exc
             channels_ok = False
+            tts_ok = hal_ok = motion_ok = False
+            extra_failed = [f"stop_exc:{type(exc).__name__}"]
         finally:
             self._finalize_worken_settlement(
                 active_worken,
                 now_ms,
                 stop_confirmed=channels_ok,
-            )
-            tts_ok, hal_ok, motion_ok = self._extract_channel_results(
-                stop_info, mark_missing_failed=not channels_ok
             )
             with self._lock:
                 self._stop_in_flight = max(0, self._stop_in_flight - 1)
@@ -1382,7 +2224,6 @@ class MissionOrchestrator:
                     or self._owner == ControlOwner.HUMAN
                 )
                 if not channels_ok:
-                    # 无论是否被抢占，迟到失败均按 op_seq 锁定对应失败通道；ESTOP/MANUAL_OVERRIDE 绝不降级。
                     self._settle_stop_locked(
                         remaining_nav=[],
                         sw_ok=None,
@@ -1391,11 +2232,32 @@ class MissionOrchestrator:
                         tts_ok=tts_ok if tts_ok is False else None,
                         hal_ok=hal_ok if hal_ok is False else None,
                         motion_ok=motion_ok if motion_ok is False else None,
+                        tts_succeeded=targets.get("tts_succeeded"),
+                        tts_failed=targets.get("tts_failed"),
+                        motion_succeeded=targets.get("motion_succeeded"),
+                        motion_failed=targets.get("motion_failed"),
+                        extra_failed_keys=extra_failed,
                     )
-                elif not preempted:
-                    self._scene = success_scene
-                    self._state_epoch += 1
+                else:
+                    self._settle_stop_locked(
+                        remaining_nav=[],
+                        sw_ok=None,
+                        escalate_to_fault=False,
+                        op_seq=op_seq,
+                        tts_ok=tts_ok,
+                        hal_ok=hal_ok,
+                        motion_ok=motion_ok,
+                        tts_succeeded=targets.get("tts_succeeded"),
+                        tts_failed=targets.get("tts_failed"),
+                        motion_succeeded=targets.get("motion_succeeded"),
+                        motion_failed=targets.get("motion_failed"),
+                        extra_checked_ok=True,
+                    )
+                    if not preempted:
+                        self._scene = success_scene
+                        self._state_epoch += 1
                 scene_after = self._scene
+                unconfirmed_reason = self._stop_unconfirmed_reason
 
         if cleanup_exc is not None:
             self._safe_log(
@@ -1405,7 +2267,7 @@ class MissionOrchestrator:
                 result="STOP_INCOMPLETE",
                 human_review_required=True,
                 human_annotation=human_annotation,
-                metadata={**stop_info, "stop_unconfirmed_reason": self._stop_unconfirmed_reason},
+                metadata={**safe_meta, "stop_unconfirmed_reason": unconfirmed_reason},
                 scene_override=scene_after,
             )
             raise cleanup_exc
@@ -1419,17 +2281,17 @@ class MissionOrchestrator:
                     result="STOP_INCOMPLETE",
                     human_review_required=True,
                     human_annotation=human_annotation,
-                    metadata={**stop_info, "stop_unconfirmed_reason": self._stop_unconfirmed_reason},
+                    metadata={**safe_meta, "stop_unconfirmed_reason": unconfirmed_reason},
                     scene_override=scene_after,
                 )
             with self._lock:
                 self._assert_not_preempted_locked(cleanup_epoch)
             raise RuntimeError("宣传清理期间发生控制状态切换，当前旧请求已中止")
 
-        return stop_info, channels_ok, scene_after, False
+        return safe_meta, channels_ok, scene_after, False
 
     def stop_current_execution(self, operator_id: str, now_ms: int, reason: str = "手动停止") -> None:
-        """随时停止当前动作、语音与活跃导航（A01 + P0-06：按 op_seq 分通道结算，旧成功绝不抹新失败）。"""
+        """随时停止当前动作、语音与活跃导航（A01 + P0-R06 + P1-R08：按目标重试与核销，绝不泄漏在途计数）。"""
         with self._lock:
             self._state_epoch += 1
             self._stop_in_flight += 1
@@ -1437,24 +2299,45 @@ class MissionOrchestrator:
             self._active_publicity_phase = None
             self._active_publicity_channels.clear()
             active_worken = self._pop_active_worken_locked()
-            has_nav = bool(self._active_nav_tasks)
+            has_nav = bool(self._active_nav_tasks or self._unconfirmed_nav_tasks)
+            extra_traces, extra_motions = self._collect_pending_stop_targets_locked()
             if self._scene not in (SceneMode.ESTOP, SceneMode.MANUAL_OVERRIDE, SceneMode.FAULT):
                 self._scene = SceneMode.PAUSED
 
-        stop_info: dict[str, bool] = {}
+        raw_stop: Any = {}
+        targets: dict[str, list[str]] = {
+            "tts_succeeded": [],
+            "tts_failed": [],
+            "motion_succeeded": [],
+            "motion_failed": [],
+        }
+        safe_meta: dict[str, Any] = {}
+        motion_audio_ok = False
+        tts_ok: bool | None = None
+        hal_ok: bool | None = None
+        motion_ok: bool | None = None
+        extra_failed: list[str] = []
         nav_all_cancelled = False
         remaining_nav: list[str] = []
         cancelled_nav: list[str] = []
         try:
-            stop_info = self.executor.stop_immediately()
+            try:
+                raw_stop, targets = self._invoke_executor_stop(
+                    extra_trace_ids=extra_traces,
+                    extra_motion_ids=extra_motions,
+                )
+                safe_meta, motion_audio_ok, tts_ok, hal_ok, motion_ok, extra_failed = self._parse_stop_info(
+                    raw_stop, mark_missing_failed=True
+                )
+            except Exception as exc:
+                safe_meta = {"stop_error": type(exc).__name__}
+                motion_audio_ok = False
+                tts_ok = hal_ok = motion_ok = False
+                extra_failed = [f"stop_exc:{type(exc).__name__}"]
             nav_all_cancelled, remaining_nav, cancelled_nav = self._cancel_tracked_nav_tasks()
         finally:
-            motion_audio_ok = self._stop_info_confirmed(stop_info)
             channels_ok = motion_audio_ok and (nav_all_cancelled if has_nav else True)
             self._finalize_worken_settlement(active_worken, now_ms, stop_confirmed=motion_audio_ok)
-            tts_ok, hal_ok, motion_ok = self._extract_channel_results(
-                stop_info, mark_missing_failed=not motion_audio_ok
-            )
             with self._lock:
                 self._stop_in_flight = max(0, self._stop_in_flight - 1)
                 self._settle_stop_locked(
@@ -1467,6 +2350,12 @@ class MissionOrchestrator:
                     tts_ok=tts_ok,
                     hal_ok=hal_ok,
                     motion_ok=motion_ok,
+                    tts_succeeded=targets.get("tts_succeeded"),
+                    tts_failed=targets.get("tts_failed"),
+                    motion_succeeded=targets.get("motion_succeeded"),
+                    motion_failed=targets.get("motion_failed"),
+                    extra_failed_keys=extra_failed,
+                    extra_checked_ok=motion_audio_ok,
                 )
                 stop_confirmed = channels_ok and (not self._stop_unconfirmed_reason)
                 scene_after = self._scene
@@ -1481,7 +2370,7 @@ class MissionOrchestrator:
             human_review_required=not stop_confirmed,
             human_annotation=f"操作员 {operator_id} 执行随时停止",
             metadata={
-                **stop_info,
+                **safe_meta,
                 "nav_cancelled": nav_cancelled,
                 "remaining_nav_tasks": remaining_nav,
                 "stop_unconfirmed_reason": unconfirmed_reason,
@@ -1494,7 +2383,8 @@ class MissionOrchestrator:
         now_ms: int,
         command: AuthorizedCommand | None = None,
     ) -> ArbitrationDecision:
-        """隔离区标准动作与文明劝导仲裁（灯态新鲜度校验 + 指令冲突检测 + 失败回执结算）。"""
+        """隔离区标准动作与文明劝导仲裁（P0-R05/07、P1-R09/12：在途屏障 + 预检期灯态复核 + 三态未知锁定）。"""
+        self._assert_hardware_external_ready()
         with self._lock:
             self._assert_auto_ready_locked()
             epoch = self._state_epoch
@@ -1592,7 +2482,8 @@ class MissionOrchestrator:
             with self._lock:
                 self._assert_not_preempted_locked(epoch)
                 has_active_work = bool(
-                    self.executor.active_trace_id
+                    self._exec_in_flight
+                    or self.executor.active_trace_id
                     or self.executor.active_motion_id
                     or self._active_publicity_channels
                     or (self._active_publicity_phase is not None and self._active_publicity_phase != lamp.phase)
@@ -1644,10 +2535,53 @@ class MissionOrchestrator:
             prev_publicity_phase = self._active_publicity_phase
             prev_publicity_channels = set(self._active_publicity_channels)
             self._scene = SceneMode.TRAFFIC_PUBLICITY
+            self._exec_dispatch_seq += 1
+            exec_seq = self._exec_dispatch_seq
+            self._exec_in_flight[exec_seq] = epoch
+
+        def _pre_dispatch_signal_still_valid() -> bool:
+            """P1-R12：预检阻塞期间若灯态切换、信号或指令超时，派发前立即拦停旧红灯动作与播报。"""
+            try:
+                latest_lamp = self._signal.get_latest_lamp_state()
+            except Exception:
+                return False
+            cur_now = now_ms
+            if self._clock_ms_fn is not None:
+                try:
+                    cur_now = max(now_ms, int(self._clock_ms_fn()))
+                except Exception:
+                    return False
+            if not latest_lamp.is_fresh(cur_now, self.config.signal_ttl_sec):
+                return False
+            if latest_lamp.phase != lamp.phase:
+                return False
+            if command is not None:
+                if not command.authorized or not command.operator_id.strip():
+                    return False
+                if (
+                    command.target_phase is not None
+                    and command.target_phase != LampPhase.ANY
+                    and command.target_phase != latest_lamp.phase
+                ):
+                    return False
+                if cur_now - command.issued_at_ms > int(self.config.signal_ttl_sec * 1000):
+                    return False
+            return True
 
         network_online = self.config.network_mode == "online_lan"
-        with self.executor.cancel_scope(lambda: self._is_preempted(epoch)):
-            receipt = self.executor.execute_unit(unit, network_online=network_online)
+        try:
+            with self.executor._orchestrator_dispatch_scope(), self.executor.cancel_scope(
+                lambda: self._is_preempted(epoch)
+            ):
+                receipt = self.executor.execute_unit(
+                    unit,
+                    network_online=network_online,
+                    pre_dispatch_check=_pre_dispatch_signal_still_valid,
+                )
+        except BaseException:
+            with self._lock:
+                self._exec_in_flight.pop(exec_seq, None)
+            raise
 
         preempted = False
         need_phase_switch_cleanup = False
@@ -1655,11 +2589,13 @@ class MissionOrchestrator:
         phase_op_seq: int | None = None
         phase_switch_worken: tuple[int, int, bool, int] | None = None
         compensation_failed = False
+        unknown_outcome = receipt.motion_unknown or receipt.audio_unknown
         with self._lock:
+            self._exec_in_flight.pop(exec_seq, None)
             if self._is_preempted_locked(epoch):
                 preempted = True
             else:
-                both_ok = receipt.motion_accepted and receipt.audio_accepted
+                both_ok = receipt.motion_accepted and receipt.audio_accepted and (not unknown_outcome)
                 any_accepted = receipt.motion_accepted or receipt.audio_accepted
                 is_phase_switch = (
                     prev_publicity_phase is not None
@@ -1718,6 +2654,15 @@ class MissionOrchestrator:
                         )
                         if planned_ms > 0 and start_unknown:
                             self.metrics.adjust_worken_duration(deduct_ms=0, unknown_ms=planned_ms)
+                elif receipt.motion_unknown:
+                    # P1-R09：动作派发超时或返回非布尔（如整数 1），锁定 motion_reset 未知责任待核清
+                    self._settle_stop_locked(
+                        remaining_nav=[],
+                        sw_ok=None,
+                        escalate_to_fault=True,
+                        motion_ok=False,
+                        motion_failed=[unit.motion_id],
+                    )
                 elif is_phase_switch:
                     # 跨相位切换且新动作/语音部分或全部被拒：同一临界区内原子作废旧代次并登记停机在途
                     need_phase_switch_cleanup = True
@@ -1728,14 +2673,15 @@ class MissionOrchestrator:
                     phase_switch_worken = self._pop_active_worken_locked()
                     self._active_publicity_phase = None
                     self._active_publicity_channels.clear()
-                elif any_accepted:
-                    self._settle_replaced_worken_locked(now_ms, receipt)
-                    if receipt.motion_accepted:
-                        self._active_publicity_channels.discard("motion")
-                    if receipt.audio_accepted:
-                        self._active_publicity_channels.discard("audio")
-                    if not self._active_publicity_channels:
-                        self._active_publicity_phase = None
+                elif any_accepted or receipt.audio_unknown:
+                    if any_accepted:
+                        self._settle_replaced_worken_locked(now_ms, receipt)
+                        if receipt.motion_accepted:
+                            self._active_publicity_channels.discard("motion")
+                        if receipt.audio_accepted:
+                            self._active_publicity_channels.discard("audio")
+                        if not self._active_publicity_channels:
+                            self._active_publicity_phase = None
                     if receipt.compensation_reset_ok is False:
                         compensation_failed = True
                         self._settle_stop_locked(
@@ -1743,6 +2689,16 @@ class MissionOrchestrator:
                             sw_ok=None,
                             escalate_to_fault=True,
                             motion_ok=False,
+                            motion_failed=[unit.motion_id],
+                        )
+                    elif receipt.audio_unknown:
+                        # P1-R09：音频结果未知（(False,'UNCONFIRMED') / 缺号 / 超时），禁止报普通失败放行，锁定未知责任
+                        self._settle_stop_locked(
+                            remaining_nav=[],
+                            sw_ok=None,
+                            escalate_to_fault=True,
+                            tts_ok=False,
+                            extra_failed_keys=["audio_dispatch_unconfirmed"],
                         )
                 else:
                     if self._active_worken_start_ms is None and not self._active_publicity_channels:
@@ -1754,10 +2710,14 @@ class MissionOrchestrator:
                 now_ms=now_ms,
                 category="traffic_publicity",
                 late_trace_id=receipt.trace_id if receipt.audio_accepted else "",
-                late_motion_id=unit.motion_id if receipt.motion_accepted else "",
+                late_motion_id=(
+                    unit.motion_id
+                    if (receipt.motion_accepted and receipt.compensation_reset_ok is not True)
+                    else ""
+                ),
             )
 
-        phase_cleanup_info: dict[str, bool] = {}
+        phase_cleanup_info: dict[str, Any] = {}
         phase_cleanup_ok = True
         if need_phase_switch_cleanup:
             phase_cleanup_info, phase_cleanup_ok, scene_after, _ = self._run_publicity_cleanup(
@@ -1773,7 +2733,7 @@ class MissionOrchestrator:
                 active_worken=phase_switch_worken,
             )
 
-        # A04 / P1-05：动作或语音任一被拒不得向调用方报成功；跨相位清理失败或动作补偿复位失败记 STOP_INCOMPLETE 并锁定转人工
+        # A04 / P1-05 / P1-R09：动作或语音未知一律 UNCONFIRMED；补偿复位失败或清理失败记 STOP_INCOMPLETE
         if not both_ok:
             if (need_phase_switch_cleanup and not phase_cleanup_ok) or compensation_failed:
                 result_code = "STOP_INCOMPLETE"
@@ -1782,6 +2742,16 @@ class MissionOrchestrator:
                     if compensation_failed
                     else "跨相位切换新指令被拒，且旧相位残留动作或语音停机未确认，已锁定转人工"
                 )
+            elif unknown_outcome:
+                result_code = "UNCONFIRMED"
+                reason = (
+                    "动作派发超时或回执类型非法，结果未知，已锁定待人工核清"
+                    if receipt.motion_unknown
+                    else "语音派发结果未确认（缺号/超时/UNCONFIRMED），禁止重播并已锁定待核清"
+                )
+            elif receipt.audio_mode == "cancelled":
+                result_code = "CANCELLED"
+                reason = "预检或派发前灯态/指令失效或已被抢占，已中止旧宣传"
             elif receipt.motion_accepted or receipt.audio_accepted:
                 result_code = "PARTIAL"
                 reason = (
@@ -1898,42 +2868,46 @@ class MissionOrchestrator:
         receipt_confirmed: bool,
         audit_event_id: str | None,
     ) -> Any:
-        """兼容新旧 QueueAttemptSettlementPort.finish_attempt 签名（协作 P1-10 / P1-13）。"""
+        """P1-R15：调用前解析兼容签名，绝不捕获业务 TypeError/ValueError 后降参二次调用。"""
+        kwargs: dict[str, Any] = {"retry_reason": retry_reason}
         try:
             sig = inspect.signature(finish_fn)
             params = sig.parameters
             accepts_varkw = any(
                 p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
             )
-            kwargs: dict[str, Any] = {"retry_reason": retry_reason}
             if accepts_varkw or "receipt_confirmed" in params:
                 kwargs["receipt_confirmed"] = receipt_confirmed
             if accepts_varkw or "audit_event_id" in params:
                 kwargs["audit_event_id"] = audit_event_id
-            return finish_fn(attempt, **kwargs)
         except (TypeError, ValueError):
-            return finish_fn(attempt, retry_reason=retry_reason)
+            pass
+        return finish_fn(attempt, **kwargs)
 
-    def _verify_hall_result_source(
+    def _verify_hall_site_only(
         self, res: HallQueryResult, kb_site_id: str
-    ) -> tuple[bool, str, str]:
-        """协作 P1-06：核验大厅问答站点归属与文档来源；无法核验时必须拒播并转人工。
-
-        返回 (verified, source_doc, failure_reason)。
-        """
+    ) -> tuple[bool, str]:
+        """P1-R16：无论是否转人工或静音，均先独立校验知识库与结果站点归属。"""
         if kb_site_id and kb_site_id != "*" and kb_site_id != self.config.site_id:
             return (
                 False,
-                "",
                 f"知识库绑定站点（{kb_site_id}）与当前编排站点（{self.config.site_id}）不一致",
             )
         res_site = (getattr(res, "site_id", "") or "").strip()
         if res_site and res_site != "*" and res_site != self.config.site_id:
             return (
                 False,
-                "",
                 f"问答结果站点（{res_site}）与当前编排站点（{self.config.site_id}）不一致",
             )
+        return True, ""
+
+    def _verify_hall_result_source(
+        self, res: HallQueryResult, kb_site_id: str
+    ) -> tuple[bool, str, str]:
+        """协作 P1-06 / P1-R16 / P2-R03：核验大厅问答站点归属与文档来源；无法核验时必须拒播并转人工。"""
+        site_ok, site_reason = self._verify_hall_site_only(res, kb_site_id)
+        if not site_ok:
+            return False, "", site_reason
         ids = [d.strip() for d in (res.matched_doc_ids or []) if isinstance(d, str) and d.strip()]
         selected = (res.selected_doc_id or "").strip()
         if not ids:
@@ -1965,7 +2939,8 @@ class MissionOrchestrator:
         return True, source_doc, ""
 
     def handle_hall_query(self, req: HallQueryRequest) -> HallQueryResult:
-        """车管大厅窗口业务辅助办理（WH-B1 + 协作 P1-06）：直接调用即核验站点与来源，越界或无法核验必拒播转人工。"""
+        """车管大厅窗口业务辅助办理（WH-B1 + P1-R11/16 + P2-R03）：先核验站点再转人工，防外站泄出清单，分列模式与拒播原因。"""
+        self._assert_hardware_external_ready()
         with self._lock:
             self._assert_auto_ready_locked()
             if self._hall_kb is None:
@@ -1980,19 +2955,22 @@ class MissionOrchestrator:
         fallback_text = "该事项涉及人工审核或超出当前审核知识库范围，请前往咨询台由工作人员为您办理确认。"
         fallback_audio = self.config.hall_fallback_audio_file.strip()
         source_verified = True
+        block_reason = ""
+        resolved_selected_doc = ""
+        raw_result_site_id = ""
 
-        # 编排侧直接调用即检查知识库站点归属（协作 P1-10 对接汪佩琦 PR #42：优先 supports_site + query_approved_kb_for_site）
         supports_site_fn = getattr(hall_kb, "supports_site", None)
         site_supported = True
         if callable(supports_site_fn):
             try:
-                site_supported = bool(supports_site_fn(self.config.site_id))
+                site_supported = supports_site_fn(self.config.site_id) is True
             except Exception:
                 site_supported = False
         site_conflict = bool(kb_site_id and kb_site_id != "*" and kb_site_id != self.config.site_id)
 
         if site_conflict or not site_supported:
             source_verified = False
+            block_reason = "source_unverified_blocked"
             res = HallQueryResult(
                 answer_text=fallback_text,
                 confidence=0.0,
@@ -2007,9 +2985,9 @@ class MissionOrchestrator:
                 ),
                 offline_audio_file="",
                 site_id=self.config.site_id,
+                block_reason=block_reason,
             )
         else:
-            # 慢检索/BGE 推理放在锁外，确保急停零阻塞；优先使用带可信站点的受控检索入口
             query_for_site_fn = getattr(hall_kb, "query_approved_kb_for_site", None)
             if callable(query_for_site_fn):
                 res = query_for_site_fn(
@@ -2017,27 +2995,58 @@ class MissionOrchestrator:
                 )
             else:
                 res = hall_kb.query_approved_kb(req, threshold=self.config.fallback_threshold)
-            need_fallback = res.needs_human_review or res.confidence < self.config.fallback_threshold
-            fallback_reason = res.fallback_reason or "置信度低于阈值或涉及人工审核边界"
-            if not need_fallback:
-                verified, _src_doc, verify_reason = self._verify_hall_result_source(res, kb_site_id)
-                if not verified:
-                    source_verified = False
-                    need_fallback = True
-                    fallback_reason = verify_reason
-            if need_fallback:
-                # 转人工只允许使用本站统一兜底音频，绝不采信文档结果自带的业务音频
+            raw_result_site_id = (getattr(res, "site_id", "") or "").strip()
+
+            # P1-R16：先于 needs_human_review / 低置信度校验站点归属，禁止任何路径越站泄出清单或文档号
+            site_ok, site_err = self._verify_hall_site_only(res, kb_site_id)
+            if not site_ok:
+                source_verified = False
+                block_reason = "source_unverified_blocked"
                 res = HallQueryResult(
                     answer_text=fallback_text,
-                    confidence=res.confidence,
-                    matched_doc_ids=res.matched_doc_ids,
+                    confidence=0.0,
+                    matched_doc_ids=[],
                     selected_doc_id="",
-                    checklist_items=res.checklist_items,
+                    checklist_items=[],
                     needs_human_review=True,
-                    fallback_reason=fallback_reason,
-                    offline_audio_file=("" if not source_verified else fallback_audio),
+                    fallback_reason=site_err,
+                    offline_audio_file="",
                     site_id=self.config.site_id,
+                    block_reason=block_reason,
                 )
+            else:
+                need_fallback = res.needs_human_review or res.confidence < self.config.fallback_threshold
+                fallback_reason = res.fallback_reason or "置信度低于阈值或涉及人工审核边界"
+                if not need_fallback:
+                    verified, src_doc, verify_reason = self._verify_hall_result_source(res, kb_site_id)
+                    if not verified:
+                        source_verified = False
+                        need_fallback = True
+                        block_reason = "source_unverified_blocked"
+                        fallback_reason = verify_reason
+                    else:
+                        resolved_selected_doc = src_doc
+                        if (res.selected_doc_id or "").strip() != src_doc or (res.site_id or "").strip() != self.config.site_id:
+                            res = res.model_copy(
+                                update={
+                                    "selected_doc_id": src_doc,
+                                    "site_id": self.config.site_id,
+                                    "block_reason": "",
+                                }
+                            )
+                if need_fallback:
+                    res = HallQueryResult(
+                        answer_text=fallback_text,
+                        confidence=0.0 if not source_verified else res.confidence,
+                        matched_doc_ids=[] if not source_verified else list(res.matched_doc_ids),
+                        selected_doc_id="",
+                        checklist_items=[] if not source_verified else list(res.checklist_items),
+                        needs_human_review=True,
+                        fallback_reason=fallback_reason,
+                        offline_audio_file=("" if not source_verified else fallback_audio),
+                        site_id=self.config.site_id,
+                        block_reason=block_reason,
+                    )
 
         offline_file = (
             ""
@@ -2047,28 +3056,44 @@ class MissionOrchestrator:
 
         with self._lock:
             self._assert_not_preempted_locked(epoch)
-            self._active_publicity_phase = None
-            self._active_publicity_channels.clear()
             self._scene = SceneMode.HALL_SERVICE
+            self._exec_dispatch_seq += 1
+            exec_seq = self._exec_dispatch_seq
+            self._exec_in_flight[exec_seq] = epoch
 
-        if not source_verified:
-            # 协作 P1-06：问答来源或站点归属无法核验时严格拒播并转人工（零语音派发）
-            ok, trace_id, audio_mode = False, "", "source_unverified_blocked"
-        elif self.config.hall_audio_muted:
-            ok, trace_id, audio_mode = True, "", "muted_display_only"
-        else:
-            with self.executor.cancel_scope(lambda: self._is_preempted(epoch)):
-                ok, trace_id, audio_mode = self.executor.speak_only(
-                    text=res.answer_text,
-                    offline_file=offline_file,
-                    network_online=(self.config.network_mode == "online_lan"),
-                    trace_prefix="hall_qa",
-                )
+        try:
+            if not source_verified:
+                # P1-06 / P2-R03：来源或站点无法核验时严格零播报；静音时分列 audio_mode 与 block_reason
+                ok, trace_id = False, ""
+                audio_mode = "muted_display_only" if self.config.hall_audio_muted else "source_unverified_blocked"
+            elif self.config.hall_audio_muted:
+                ok, trace_id, audio_mode = True, "", "muted_display_only"
+            else:
+                with self.executor._orchestrator_dispatch_scope(), self.executor.cancel_scope(
+                    lambda: self._is_preempted(epoch)
+                ):
+                    ok, trace_id, audio_mode = self.executor.speak_only(
+                        text=res.answer_text,
+                        offline_file=offline_file,
+                        network_online=(self.config.network_mode == "online_lan"),
+                        trace_prefix="hall_qa",
+                    )
+        except BaseException:
+            with self._lock:
+                self._exec_in_flight.pop(exec_seq, None)
+            raise
+
         preempted = False
         with self._lock:
+            self._exec_in_flight.pop(exec_seq, None)
             if self._is_preempted_locked(epoch):
                 preempted = True
             else:
+                # P1-R11：仅当非静音实际播报替换了底层音频时移除 audio 通道，绝不误清未停掉的宣传 motion 通道
+                if (not self.config.hall_audio_muted) and ok:
+                    self._active_publicity_channels.discard("audio")
+                    if not self._active_publicity_channels:
+                        self._active_publicity_phase = None
                 scene_after = self._scene
         if preempted:
             self._handle_preempted_late_stop(
@@ -2098,12 +3123,13 @@ class MissionOrchestrator:
         hall_meta: dict[str, object] = {
             "confidence": res.confidence,
             "audio_mode": audio_mode,
+            "block_reason": block_reason,
             "audio_accepted": audio_accepted_meta,
             "docs": res.matched_doc_ids,
-            "selected_doc_id": res.selected_doc_id,
+            "selected_doc_id": resolved_selected_doc if source_verified and not res.needs_human_review else "",
             "source_verified": source_verified,
             "kb_site_id": redact_audit_text(kb_site_id),
-            "result_site_id": redact_audit_text(getattr(res, "site_id", "") or ""),
+            "result_site_id": redact_audit_text(raw_result_site_id or getattr(res, "site_id", "") or ""),
             "muted": self.config.hall_audio_muted,
         }
         if offline_file:
@@ -2122,10 +3148,50 @@ class MissionOrchestrator:
         )
         return res
 
+    def _verify_persisted_queue_receipt(
+        self, entry: AuditLogEntry, record: QueueCallRecord
+    ) -> bool:
+        """P1-R14：直调作为最外层结算者时，若审计存储支持查询则核实事件确已落库且票/窗口/站点一致。"""
+        query_fn = getattr(self._audit, "query_recent", None)
+        if not callable(query_fn):
+            return True
+        try:
+            recent = query_fn(limit=5, category="queue_call")
+        except TypeError:
+            try:
+                recent = query_fn(limit=5)
+            except Exception:
+                return False
+        except Exception:
+            return False
+        for item in recent or []:
+            if isinstance(item, dict):
+                ev_id = item.get("event_id")
+                ev_site = item.get("site_id")
+                ev_res = item.get("result")
+                meta = item.get("metadata") or {}
+                ev_win = meta.get("window_id")
+            else:
+                ev_id = getattr(item, "event_id", None)
+                ev_site = getattr(item, "site_id", None)
+                ev_res = getattr(item, "result", None)
+                meta = getattr(item, "metadata", {}) or {}
+                ev_win = meta.get("window_id")
+            if (
+                ev_id == entry.event_id
+                and ev_site == self.config.site_id
+                and ev_res == entry.result
+                and ev_win == record.window_id
+            ):
+                return True
+        return False
+
     def handle_queue_call(
         self, now_ms: int, manual_call: QueueCallRecord | None = None
     ) -> QueueCallRecord | None:
-        """车管所双源叫号服务（WH-B2）：支持授权接口或工作人员后台录入，并与队列服务统一结算。"""
+        """车管所双源叫号服务（WH-B2 + P1-R13/14/15）：核验队列站点归属、最外层唯一结算、防重复结算与未落库误结案。"""
+        self._assert_hardware_external_ready()
+        self._verify_or_bind_queue_store()
         with self._lock:
             self._assert_auto_ready_locked()
             epoch = self._state_epoch
@@ -2139,7 +3205,6 @@ class MissionOrchestrator:
         track_fn = getattr(queue_port, "track_attempt", None) if queue_port is not None else None
         claim_manual_fn = getattr(queue_port, "claim_manual_call", None) if queue_port is not None else None
         finish_fn = getattr(queue_port, "finish_attempt", None) if queue_port is not None else None
-        # 仅当队列服务实现了支持嵌套的统一结算协议（含 claim_manual_call）时启用内层 track_attempt
         use_tracking = callable(track_fn) and callable(claim_manual_fn) and callable(finish_fn)
         ctx = track_fn() if use_tracking else nullcontext(None)
 
@@ -2152,6 +3217,7 @@ class MissionOrchestrator:
                     if getattr(attempt, "settled_retry_reason", None) is not None or already_dispatched:
                         raise RuntimeError("同一次叫号认领作用域内禁止重复派发播报（P1-07）")
 
+            outer_managed = bool(use_tracking and attempt is not None and getattr(attempt, "require_receipt", False))
             already_claimed = (
                 use_tracking
                 and attempt is not None
@@ -2174,7 +3240,6 @@ class MissionOrchestrator:
                 else:
                     record = manual_call
             else:
-                # 外部叫号 HTTP 拉取放在锁外，避免阻塞急停
                 assert queue_port is not None
                 record = queue_port.fetch_next_call()
             if record is None:
@@ -2185,8 +3250,6 @@ class MissionOrchestrator:
             win_label = win.label if win else f"{record.window_id}号窗口"
             speech = f"请 {record.ticket_no} 号办理人前往 {win_label}，{hint}。"
 
-            # 离线叫号单文件制备（B2 字词拼接 / B1 轻量离线 TTS）放在锁外且位于派发登记前：
-            # 制备期间若触发急停/接管，下方临界区将直接按 INTERRUPTED 拦截而不下发播报。
             offline_file = ""
             if (not self.config.hall_audio_muted) and self._offline_speech is not None:
                 try:
@@ -2210,9 +3273,10 @@ class MissionOrchestrator:
                             attempt,
                             lambda _ref, k=aid: self._dispatched_queue_attempts.pop(k, None),
                         )
-                    self._active_publicity_phase = None
-                    self._active_publicity_channels.clear()
                     self._scene = SceneMode.HALL_SERVICE
+                    self._exec_dispatch_seq += 1
+                    exec_seq = self._exec_dispatch_seq
+                    self._exec_in_flight[exec_seq] = epoch
             except Exception:
                 if use_tracking and attempt is not None:
                     self._call_queue_finish(
@@ -2224,23 +3288,36 @@ class MissionOrchestrator:
                     )
                 raise
 
-            if self.config.hall_audio_muted:
-                ok, trace_id, audio_mode = True, "", "muted_display_only"
-            else:
-                with self.executor.cancel_scope(lambda: self._is_preempted(epoch)):
-                    ok, trace_id, audio_mode = self.executor.speak_only(
-                        text=speech,
-                        offline_file=offline_file,
-                        network_online=(self.config.network_mode == "online_lan"),
-                        trace_prefix=f"queue_{record.ticket_no}",
-                    )
+            try:
+                if self.config.hall_audio_muted:
+                    ok, trace_id, audio_mode = True, "", "muted_display_only"
+                else:
+                    with self.executor._orchestrator_dispatch_scope(), self.executor.cancel_scope(
+                        lambda: self._is_preempted(epoch)
+                    ):
+                        ok, trace_id, audio_mode = self.executor.speak_only(
+                            text=speech,
+                            offline_file=offline_file,
+                            network_online=(self.config.network_mode == "online_lan"),
+                            trace_prefix=f"queue_{record.ticket_no}",
+                        )
+            except BaseException:
+                with self._lock:
+                    self._exec_in_flight.pop(exec_seq, None)
+                raise
+
             audio_unconfirmed = (not ok) and (audio_mode == "unconfirmed")
             preempted = False
             try:
                 with self._lock:
+                    self._exec_in_flight.pop(exec_seq, None)
                     if self._is_preempted_locked(epoch):
                         preempted = True
                     else:
+                        if (not self.config.hall_audio_muted) and ok:
+                            self._active_publicity_channels.discard("audio")
+                            if not self._active_publicity_channels:
+                                self._active_publicity_phase = None
                         scene_after = self._scene
                 if preempted:
                     self._handle_preempted_late_stop(
@@ -2251,8 +3328,6 @@ class MissionOrchestrator:
                     )
             except Exception:
                 if use_tracking and attempt is not None:
-                    # H02 + P1-10/P1-13：音频端已受理播报（ok=True）或受理不明（unconfirmed）后发生抢占，
-                    # 经唯一结算入口按 UNCONFIRMED 结算以便现场经看板人工结案去重，而非按 INTERRUPTED 阻断结案。
                     self._call_queue_finish(
                         finish_fn,
                         attempt,
@@ -2284,37 +3359,50 @@ class MissionOrchestrator:
                 site_id=self.config.site_id,
                 scene=scene_after,
                 category="queue_call",
-                summary=f"叫号 {record.ticket_no} -> {win_label}",
+                summary=redact_audit_text(f"叫号 {record.ticket_no} -> {win_label}"),
                 result=result_code,
                 trace_id=trace_id,
                 human_review_required=audio_unconfirmed,
-                human_annotation=annotation,
-                metadata=queue_meta,
+                human_annotation=redact_audit_text(annotation),
+                metadata=redact_audit_value(queue_meta),  # type: ignore[arg-type]
             )
-            persisted = bool(self._audit.append_event(entry))
+            persisted = self._audit.append_event(entry) is True
             if use_tracking and attempt is not None:
-                if persisted:
-                    retry_reason = None if ok else ("UNCONFIRMED" if audio_unconfirmed else "AUDIO_FAIL")
-                    self._call_queue_finish(
-                        finish_fn,
-                        attempt,
-                        retry_reason=retry_reason,
-                        receipt_confirmed=ok,
-                        audit_event_id=entry.event_id,
-                    )
+                if outer_managed:
+                    # P1-R14 / G24-G26：外层管控真实回执结算（require_receipt=True），编排内层绝不传 receipt_confirmed=True 提前结案，
+                    # 亦不传 AUDIO_FAIL 绕过 require_receipt 提前放出待重试票；写失败或音频未知时仅记录 UNCONFIRMED 交最外层结算。
+                    if (not persisted) or audio_unconfirmed:
+                        self._call_queue_finish(
+                            finish_fn,
+                            attempt,
+                            retry_reason="UNCONFIRMED",
+                            receipt_confirmed=False,
+                            audit_event_id=None,
+                        )
                 else:
-                    # 审计回执落盘失败：留票且标记未确认，绝不静默丢票或误标已确认
-                    self._call_queue_finish(
-                        finish_fn,
-                        attempt,
-                        retry_reason="UNCONFIRMED" if (ok or audio_unconfirmed) else "AUDIO_FAIL",
-                        receipt_confirmed=False,
-                        audit_event_id=None,
-                    )
+                    verified_persisted = persisted and self._verify_persisted_queue_receipt(entry, record)
+                    if verified_persisted:
+                        retry_reason = None if ok else ("UNCONFIRMED" if audio_unconfirmed else "AUDIO_FAIL")
+                        self._call_queue_finish(
+                            finish_fn,
+                            attempt,
+                            retry_reason=retry_reason,
+                            receipt_confirmed=ok,
+                            audit_event_id=entry.event_id,
+                        )
+                    else:
+                        self._call_queue_finish(
+                            finish_fn,
+                            attempt,
+                            retry_reason="UNCONFIRMED" if (ok or audio_unconfirmed) else "AUDIO_FAIL",
+                            receipt_confirmed=False,
+                            audit_event_id=None,
+                        )
             return record
 
     def handle_vision_events(self, now_ms: int) -> list[VisionEvent]:
         """处理隔离路口违规与巡逻感知事件（去重 + 过期清理 + 合规校验 + 按事件映射播报 + 推人工复核）。"""
+        self._assert_hardware_external_ready()
         with self._lock:
             self._assert_auto_ready_locked()
             perception = self._perception
@@ -2343,7 +3431,6 @@ class MissionOrchestrator:
             dedup_key = (event.event_type.value, event.zone_id, event.track_id)
             with self._lock:
                 self._assert_not_preempted_locked(epoch)
-                # 定期淘汰过期去重键并限制缓存上界，防止 8 小时高目标流内存持续增长
                 if self._recent_vision_keys:
                     expired = [
                         k for k, ts in self._recent_vision_keys.items()
@@ -2367,27 +3454,50 @@ class MissionOrchestrator:
             audio_triggered = False
             motion_triggered = False
             compensation_failed = False
+            unknown_outcome = False
             compensation_reset_ok: bool | None = None
             if reminder_unit is not None:
-                with self.executor.cancel_scope(lambda: self._is_preempted(epoch)):
-                    receipt = self.executor.execute_unit(
-                        reminder_unit,
-                        network_online=(self.config.network_mode == "online_lan"),
-                    )
-                vision_preempted = False
                 with self._lock:
+                    self._assert_not_preempted_locked(epoch)
+                    self._exec_dispatch_seq += 1
+                    exec_seq = self._exec_dispatch_seq
+                    self._exec_in_flight[exec_seq] = epoch
+                try:
+                    with self.executor._orchestrator_dispatch_scope(), self.executor.cancel_scope(
+                        lambda: self._is_preempted(epoch)
+                    ):
+                        receipt = self.executor.execute_unit(
+                            reminder_unit,
+                            network_online=(self.config.network_mode == "online_lan"),
+                        )
+                except BaseException:
+                    with self._lock:
+                        self._exec_in_flight.pop(exec_seq, None)
+                    raise
+                vision_preempted = False
+                unknown_outcome = receipt.motion_unknown or receipt.audio_unknown
+                with self._lock:
+                    self._exec_in_flight.pop(exec_seq, None)
                     if self._is_preempted_locked(epoch):
                         vision_preempted = True
-                    elif receipt.motion_accepted or receipt.audio_accepted:
-                        # P1-07 / P1-08 / #35：视觉提醒已替换底层通道，一次性结算旧宣传工时（不重复计时）；
-                        # 单通道接替仅移除对应旧通道，保留另一通道与旧相位以便切相双拒仍触发 phase_switch_cleanup。
-                        self._settle_replaced_worken_locked(now_ms, receipt)
-                        if receipt.motion_accepted:
-                            self._active_publicity_channels.discard("motion")
-                        if receipt.audio_accepted:
-                            self._active_publicity_channels.discard("audio")
-                        if not self._active_publicity_channels:
-                            self._active_publicity_phase = None
+                    elif receipt.motion_unknown:
+                        self._settle_stop_locked(
+                            remaining_nav=[],
+                            sw_ok=None,
+                            escalate_to_fault=True,
+                            motion_ok=False,
+                            motion_failed=[reminder_unit.motion_id],
+                        )
+                        scene_after = self._scene
+                    elif receipt.motion_accepted or receipt.audio_accepted or receipt.audio_unknown:
+                        if receipt.motion_accepted or receipt.audio_accepted:
+                            self._settle_replaced_worken_locked(now_ms, receipt)
+                            if receipt.motion_accepted:
+                                self._active_publicity_channels.discard("motion")
+                            if receipt.audio_accepted:
+                                self._active_publicity_channels.discard("audio")
+                            if not self._active_publicity_channels:
+                                self._active_publicity_phase = None
                         if receipt.compensation_reset_ok is False:
                             compensation_failed = True
                             self._settle_stop_locked(
@@ -2395,6 +3505,15 @@ class MissionOrchestrator:
                                 sw_ok=None,
                                 escalate_to_fault=True,
                                 motion_ok=False,
+                                motion_failed=[reminder_unit.motion_id],
+                            )
+                        elif receipt.audio_unknown:
+                            self._settle_stop_locked(
+                                remaining_nav=[],
+                                sw_ok=None,
+                                escalate_to_fault=True,
+                                tts_ok=False,
+                                extra_failed_keys=["audio_dispatch_unconfirmed"],
                             )
                         scene_after = self._scene
                 if vision_preempted:
@@ -2420,6 +3539,11 @@ class MissionOrchestrator:
                     f"识别模拟事件 {event.event_type.value}（区域 {event.zone_id}），"
                     "提醒动作已受理但音频失败且补偿复位未确认，已锁定转人工"
                 )
+            elif unknown_outcome:
+                summary = (
+                    f"识别模拟事件 {event.event_type.value}（区域 {event.zone_id}），"
+                    "安全提醒动作或音频派发结果未知，已锁定待人工核清"
+                )
             elif reminder_unit is None:
                 summary = f"识别模拟事件 {event.event_type.value}（区域 {event.zone_id}），未配置专属提醒素材仅登记人工复核"
             elif reminder_delivered:
@@ -2430,7 +3554,11 @@ class MissionOrchestrator:
                 now_ms=now_ms,
                 category="vision_event",
                 summary=summary,
-                result="STOP_INCOMPLETE" if compensation_failed else "PENDING_HUMAN_REVIEW",
+                result=(
+                    "STOP_INCOMPLETE"
+                    if compensation_failed
+                    else ("UNCONFIRMED" if unknown_outcome else "PENDING_HUMAN_REVIEW")
+                ),
                 trace_id=trace_id,
                 snapshot_ref=event.snapshot_ref,
                 human_review_required=True,
@@ -2452,14 +3580,14 @@ class MissionOrchestrator:
     def dispatch_patrol_waypoint(
         self, map_id: int, target_id: int, operator_id: str, now_ms: int
     ) -> tuple[bool, str]:
-        """下发单段自主巡逻导航目标点（A03/A05 + P0-03 + P0-06：登记在途提交、原子接管迟到撤销，杜绝双活跃任务）。"""
+        """下发单段自主巡逻导航目标点（P0-R04：严格三态，超时/异常/(False,'UNCONFIRMED')/缺号一律锁未知阻断二发）。"""
+        self._assert_hardware_external_ready()
         with self._lock:
             self._assert_auto_ready_locked()
             if self._nav_dispatches_in_flight:
                 raise RuntimeError("已有巡逻导航正在提交，旧任务归属未定前禁止并发派发第二笔导航")
             epoch = self._state_epoch
         self._assert_audit_writable()
-        # P1-04 + P0-03：慢审计可写性检查返回后、派发导航前在锁内二次核验并原子登记在途提交
         with self._lock:
             self._assert_not_preempted_locked(epoch)
             if self._nav_dispatches_in_flight:
@@ -2469,16 +3597,38 @@ class MissionOrchestrator:
             self._nav_dispatches_in_flight[dispatch_seq] = epoch
 
         try:
-            ok, task_id = self._nav.navigate_to_goal(map_id=map_id, target_id=target_id, task_id=0)
-        except Exception:
+            raw_ok, raw_task_id = self._nav.navigate_to_goal(map_id=map_id, target_id=target_id, task_id=0)
+        except Exception as exc:
+            # P0-R04：底层导航抛超时/传输异常时任务可能已在设备侧排队，释放计数同一临界区内锁定未知导航并阻断二发
             with self._lock:
                 self._nav_dispatches_in_flight.pop(dispatch_seq, None)
+                unknown_seq = self._next_stop_seq_locked()
+                self._settle_stop_locked(
+                    remaining_nav=[],
+                    sw_ok=None,
+                    escalate_to_fault=True,
+                    unknown_nav_added_seq=unknown_seq,
+                )
+                scene_after = self._scene
+                unconfirmed_reason = self._stop_unconfirmed_reason
+            self._safe_log(
+                now_ms=now_ms,
+                category="patrol_nav",
+                summary=f"巡逻导航提交异常，结果未知已锁定故障待核清（{type(exc).__name__}）",
+                result="UNCONFIRMED",
+                human_review_required=True,
+                human_annotation=f"操作员 {operator_id} 启动巡逻点位结果未知",
+                metadata={"task_id": "", "error": str(exc), "stop_unconfirmed_reason": unconfirmed_reason},
+                scene_override=scene_after,
+            )
             raise
 
-        valid_task_id = isinstance(task_id, str) and bool(task_id.strip())
-        normalized_id = task_id.strip() if valid_task_id else ""
+        normalized_id = raw_task_id.strip() if isinstance(raw_task_id, str) else ""
+        is_explicit_unconfirmed = normalized_id.upper() == "UNCONFIRMED"
+        is_accepted = (raw_ok is True) and bool(normalized_id) and (not is_explicit_unconfirmed)
+        is_explicit_rejected = (raw_ok is False) and (not is_explicit_unconfirmed)
+        is_unknown_outcome = not (is_accepted or is_explicit_rejected)
 
-        # P0-03：单临界区原子完成“退出在途提交 + 校验抢占 + 登记任务或登记迟到撤销在途”，绝不出现空窗与双活跃任务
         need_cancel = False
         stale_preempted = False
         cancel_op_seq: int | None = None
@@ -2486,11 +3636,11 @@ class MissionOrchestrator:
             self._nav_dispatches_in_flight.pop(dispatch_seq, None)
             if self._is_preempted_locked(epoch):
                 stale_preempted = True
-                if ok and normalized_id:
+                if is_accepted:
                     need_cancel = True
                     self._stop_in_flight += 1
                     cancel_op_seq = self._next_stop_seq_locked()
-                elif ok and not valid_task_id:
+                elif is_unknown_outcome:
                     unknown_seq = self._next_stop_seq_locked()
                     self._settle_stop_locked(
                         remaining_nav=[],
@@ -2498,14 +3648,11 @@ class MissionOrchestrator:
                         escalate_to_fault=True,
                         unknown_nav_added_seq=unknown_seq,
                     )
-            elif ok and valid_task_id:
-                self._active_publicity_phase = None
-                self._active_publicity_channels.clear()
+            elif is_accepted:
                 self._scene = SceneMode.PATROL
                 if normalized_id not in self._active_nav_tasks:
                     self._active_nav_tasks.append(normalized_id)
-            elif ok and not valid_task_id:
-                # A05 + P0-06：底层已受理但缺少有效 task_id，带单调序号锁定未知导航，防止早先 sw_ok 误清
+            elif is_unknown_outcome:
                 unknown_seq = self._next_stop_seq_locked()
                 self._settle_stop_locked(
                     remaining_nav=[],
@@ -2522,8 +3669,9 @@ class MissionOrchestrator:
                 cancelled = False
                 try:
                     cancelled = self._nav.cancel_task(normalized_id) is True
-                except Exception:
+                except BaseException:
                     cancelled = False
+                    raise
                 finally:
                     with self._lock:
                         self._stop_in_flight = max(0, self._stop_in_flight - 1)
@@ -2554,11 +3702,11 @@ class MissionOrchestrator:
                 self._assert_not_preempted_locked(epoch)
             raise RuntimeError("执行期间发生控制状态切换或停机，迟到的导航回执已中止")
 
-        if ok and not valid_task_id:
+        if is_unknown_outcome:
             self._log(
                 now_ms=now_ms,
                 category="patrol_nav",
-                summary=f"巡逻导航回执缺少有效 task_id（map={map_id}, target={target_id}），已锁定故障待核清",
+                summary=f"巡逻导航回执结果未知或缺少有效 task_id（map={map_id}, target={target_id}），已锁定故障待核清",
                 result="UNCONFIRMED",
                 human_review_required=True,
                 human_annotation=f"操作员 {operator_id} 启动巡逻点位未确认",
@@ -2571,18 +3719,19 @@ class MissionOrchestrator:
             now_ms=now_ms,
             category="patrol_nav",
             summary=f"下发巡逻导航 map={map_id}, target={target_id}",
-            result="RUNNING" if ok else "FAILED",
-            human_review_required=not ok,
+            result="RUNNING" if is_accepted else "FAILED",
+            human_review_required=not is_accepted,
             human_annotation=f"操作员 {operator_id} 启动巡逻点位",
             metadata={"task_id": normalized_id},
             scene_override=scene_after,
         )
-        return ok, normalized_id
+        return is_accepted, normalized_id
 
     def handle_traffic_timing_step(
         self, intersection_id: str, period_label: str, now_ms: int
     ) -> TimingRecommendation:
-        """武汉加分项 WH-P1：基于交警离线红绿灯方案与匿名车流输出模拟配时建议。"""
+        """武汉加分项 WH-P1（P2-R01/02/04 + P1-R11）：去 scene_id 回退、全标定字段逐一冲突比对、出口脱敏、不清宣传通道。"""
+        self._assert_hardware_external_ready()
         with self._lock:
             self._assert_auto_ready_locked()
             if self._perception is None or self._timing_advisor is None:
@@ -2600,26 +3749,38 @@ class MissionOrchestrator:
         req_intersection = intersection_id.strip() if isinstance(intersection_id, str) else ""
         snapshot = perception.get_flow_snapshot(intersection_id, period_label)
         snap_intersection = (snapshot.intersection_id or "").strip()
-        # P2-04 / 协作 P1-09 / #34：严格要求快照携带采集绑定 source_site_id，并分别核对预期站点、快照来源、标定来源
+
+        # P2-R01 / P2-R02：禁止使用仅供展示的 scene.scene_id 充当标定来源；
+        # 对全部可信来源声明去空白后逐一比对，绝不因 or 短路遮蔽多来源冲突。
         expected_site_id = self.config.site_id
         snapshot_source_site_id = (getattr(snapshot, "source_site_id", "") or "").strip()
-        calibration_site_id = (
-            getattr(perception, "bound_site_id", "")
-            or getattr(getattr(perception, "scene", None), "source_site_id", "")
-            or getattr(getattr(perception, "scene", None), "scene_id", "")
-            or getattr(perception, "site_id", "")
-            or ""
-        ).strip()
+        raw_cal_candidates = (
+            getattr(perception, "bound_site_id", None),
+            getattr(getattr(perception, "scene", None), "source_site_id", None),
+            getattr(perception, "site_id", None),
+        )
+        cal_sites_ordered: list[str] = []
+        for raw_val in raw_cal_candidates:
+            if isinstance(raw_val, str):
+                cleaned = raw_val.strip()
+                if cleaned and cleaned not in cal_sites_ordered:
+                    cal_sites_ordered.append(cleaned)
+        cal_internal_conflict = len(cal_sites_ordered) > 1
+        calibration_site_id = ",".join(cal_sites_ordered) if cal_internal_conflict else (
+            cal_sites_ordered[0] if cal_sites_ordered else ""
+        )
 
         missing_snapshot_source = not snapshot_source_site_id
-        calibration_conflict = bool(calibration_site_id) and (
-            snapshot_source_site_id != calibration_site_id
+        calibration_conflict = cal_internal_conflict or (
+            bool(cal_sites_ordered)
+            and (not missing_snapshot_source)
+            and any(c != snapshot_source_site_id for c in cal_sites_ordered)
         )
         snapshot_site_mismatch = (not missing_snapshot_source) and (
             snapshot_source_site_id != expected_site_id
         )
-        calibration_site_mismatch = bool(calibration_site_id) and (
-            calibration_site_id != expected_site_id
+        calibration_site_mismatch = bool(cal_sites_ordered) and any(
+            c != expected_site_id for c in cal_sites_ordered
         )
         source_invalid = (
             missing_snapshot_source
@@ -2631,13 +3792,14 @@ class MissionOrchestrator:
         safe_expected_site = redact_audit_text(expected_site_id)
         safe_snapshot_site = redact_audit_text(snapshot_source_site_id)
         safe_calibration_site = redact_audit_text(calibration_site_id)
+        safe_req_intersection = redact_audit_text(req_intersection)
+        safe_snap_intersection = redact_audit_text(snap_intersection)
 
         matched_plans = [
             p
             for p in plans
             if (not p.intersection_id.strip()) or (p.intersection_id.strip() == req_intersection)
         ]
-        # V03 + P2-04 + #34：来源缺失、快照与标定冲突、跨站错配或路口错配时绝不输出正常方案，直接降级转人工
         if (
             source_invalid
             or (not req_intersection)
@@ -2657,7 +3819,7 @@ class MissionOrchestrator:
                     f"（expected={safe_expected_site}, snapshot=空, calibration={safe_calibration_site or '空'}）"
                 )
                 audit_result = "SNAPSHOT_SOURCE_MISSING"
-            elif calibration_conflict and not snapshot_site_mismatch:
+            elif calibration_conflict:
                 plan_name = "快照来源与感知标定站点冲突，暂不推荐"
                 rationale = (
                     f"车流快照来源（{safe_snapshot_site}）与感知已知标定站点（{safe_calibration_site}）冲突"
@@ -2686,17 +3848,17 @@ class MissionOrchestrator:
             else:
                 plan_name = "路口与离线方案库不匹配，暂不推荐"
                 rationale = (
-                    f"请求或车流快照路口（{req_intersection or '空'}/{snap_intersection or '空'}）"
+                    f"请求或车流快照路口（{safe_req_intersection or '空'}/{safe_snap_intersection or '空'}）"
                     "与已加载离线配时方案库归属不一致，未生成配时建议与效果估计，请人工复核；"
                     "仅用于本地模拟验证，禁止接入真实信号控制系统。"
                 )
                 audit_summary = (
-                    f"路口归属不匹配，降级转人工（request={req_intersection}, snapshot={snap_intersection}）"
+                    f"路口归属不匹配，降级转人工（request={safe_req_intersection}, snapshot={safe_snap_intersection}）"
                 )
                 audit_result = "INTERSECTION_MISMATCH"
 
             rec = TimingRecommendation(
-                intersection_id=req_intersection or snap_intersection or "UNKNOWN",
+                intersection_id=safe_req_intersection or safe_snap_intersection or "UNKNOWN",
                 recommended_plan_id="NO_VALID_DATA",
                 recommended_plan_name=plan_name,
                 rationale=rationale,
@@ -2706,8 +3868,7 @@ class MissionOrchestrator:
             verify_timing_recommendation(rec)
             with self._lock:
                 self._assert_not_preempted_locked(epoch)
-                self._active_publicity_phase = None
-                self._active_publicity_channels.clear()
+                # P1-R11：配时不改动宣传手势或播报通道，绝不清 _active_publicity_phase / _active_publicity_channels
                 self._scene = SceneMode.TRAFFIC_TIMING
                 scene_after = self._scene
             self._log(
@@ -2717,8 +3878,8 @@ class MissionOrchestrator:
                 result=audit_result,
                 human_review_required=True,
                 metadata={
-                    "intersection_id": redact_audit_text(req_intersection),
-                    "snapshot_intersection_id": redact_audit_text(snap_intersection),
+                    "intersection_id": safe_req_intersection,
+                    "snapshot_intersection_id": safe_snap_intersection,
                     "expected_site_id": safe_expected_site,
                     "snapshot_source_site_id": safe_snapshot_site,
                     "calibration_site_id": safe_calibration_site,
@@ -2735,8 +3896,7 @@ class MissionOrchestrator:
 
         with self._lock:
             self._assert_not_preempted_locked(epoch)
-            self._active_publicity_phase = None
-            self._active_publicity_channels.clear()
+            # P1-R11：正常配时同样不改动底层宣传通道归属
             self._scene = SceneMode.TRAFFIC_TIMING
             scene_after = self._scene
 
@@ -2747,12 +3907,12 @@ class MissionOrchestrator:
             result="SIMULATION_ONLY",
             human_review_required=True,
             metadata={
-                "intersection_id": redact_audit_text(req_intersection),
+                "intersection_id": safe_req_intersection,
                 "expected_site_id": safe_expected_site,
                 "snapshot_source_site_id": safe_snapshot_site,
                 "calibration_site_id": safe_calibration_site,
                 "plan_id": rec.recommended_plan_id,
-                "rationale": rec.rationale,
+                "rationale": redact_audit_text(rec.rationale),
                 "simulation_only": rec.simulation_only,
                 "main_queue_len": snapshot.main_queue_len,
                 "pedestrian_count": snapshot.pedestrian_count,
@@ -2761,24 +3921,49 @@ class MissionOrchestrator:
         )
         return rec
 
-    def poll_safety_monitors(self, now_ms: int, *, force_consume: bool = False) -> bool:
-        """遵守 AimDK ≤ 0.2 Hz 轮询红线监控急停与 HDS 致命告警。返回 True 表示已锁定急停。
-
-        - 若安全端口自身具备单调时钟限频（如 A3USafetyAdapter 或 SafetySnapshotPort）或由监督器完成探活（force_consume=True），
-          直接消费底层受控快照，绝不因墙钟抖动或墙钟回拨漏掉已读到的瞬时告警（P0-01 / #31）。
-        - 纯内存无自限频端口在墙钟正常前进时保留 5 s 门控，遇墙钟回拨时重置基准避免永久跳过。
+    def _acquire_hds_poll_slot(self, now_ms: int, *, force_consume: bool) -> bool:
+        """P1-R20：仅显式声明 has_internal_rate_limit is True 的端口免除编排限频；
+        否则按设备实例与单调时钟统一强制 >= alert_poll_interval_sec（至少 5.0s），并发与失败均不突破。
         """
-        min_gap_ms = int(self.config.polling_guard.alert_poll_interval_sec * 1000)
-        has_port_gate = bool(
-            getattr(self._safety, "has_internal_rate_limit", False)
-            or callable(getattr(self._safety, "get_safety_snapshot", None))
-            or hasattr(self._safety, "_hds_gate")
-        )
+        if getattr(self._safety, "has_internal_rate_limit", None) is True:
+            return True
+        min_gap_sec = max(5.0, float(self.config.polling_guard.alert_poll_interval_sec))
+        min_gap_ms = int(round(min_gap_sec * 1000.0))
+        with self._hds_rate_lock:
+            mono_now = time.monotonic()
+            if self._last_hds_poll_mono_s is not None and self._last_hds_poll_now_ms is not None:
+                delta_now_ms = now_ms - self._last_hds_poll_now_ms
+                delta_mono_s = mono_now - self._last_hds_poll_mono_s
+                if force_consume:
+                    # 监督器按虚拟或真实时钟推进 >= min_gap_ms 时放行；1ms 并发突刺仍拦截
+                    if 0 <= delta_now_ms < min_gap_ms and delta_mono_s < min_gap_sec:
+                        return False
+                else:
+                    if 0 <= delta_now_ms < min_gap_ms and delta_mono_s < min_gap_sec:
+                        return False
+            self._last_hds_poll_mono_s = mono_now
+            self._last_hds_poll_now_ms = now_ms
+            return True
+
+    def poll_safety_monitors(self, now_ms: int, *, force_consume: bool = False) -> bool:
+        """遵守 AimDK ≤ 0.2 Hz 轮询红线监控急停与 HDS 致命告警（P0-R03 / P1-R07 / P1-R20）。"""
+        if not self._acquire_hds_poll_slot(now_ms, force_consume=force_consume):
+            # 限频窗口内绝不发新 HDS/安全端口 RPC；若本地已有未消费的 pending_*_estop_id 欠项仍可零轮询处置
+            sw_evt, hw_evt = self._read_pending_safety_event_ids()
+            if sw_evt is not None or hw_evt is not None:
+                return self._lock_on_safety_risk(
+                    risk_kind="h1_fatal" if sw_evt is not None else "hardware_estop",
+                    reason="限频窗口内消费已有待处理安全事件",
+                    alert_signature=("pending_software_estop",) if sw_evt is not None else ("A2000003",),
+                    need_software_estop=sw_evt is not None,
+                    now_ms=now_ms,
+                    sw_event_id=sw_evt,
+                    hw_event_id=hw_evt,
+                )
+            with self._lock:
+                return self._scene == SceneMode.ESTOP
+
         with self._lock:
-            if not force_consume and not has_port_gate and self._last_safety_poll_ms is not None:
-                delta_ms = now_ms - self._last_safety_poll_ms
-                if 0 <= delta_ms < min_gap_ms:
-                    return self._scene == SceneMode.ESTOP
             self._last_safety_poll_ms = now_ms
 
         estop_clear, alerts_clear, reason, risk_kind, alert_sig, need_sw, snap_seq, sw_evt, hw_evt = (
@@ -2795,7 +3980,17 @@ class MissionOrchestrator:
                 sw_event_id=sw_evt,
                 hw_event_id=hw_evt,
             )
-        return self._scene == SceneMode.ESTOP
+
+        # P0-R03 / P1-R07：安全通道观测到完全正常时绝不自动解除 ESTOP/HUMAN，但清除“持续活跃风险”标记，
+        # 以便下一次独立失联或复发作为上升沿被完整处置；若尚有本地未核清软件急停则仍允许重试。
+        with self._lock:
+            self._risk_active_currently = False
+            self._active_risk_tokens.clear()
+            need_pending_ack = bool(self._pending_hw_ack_ids or self._pending_snap_ack_seqs)
+            is_estop = self._scene == SceneMode.ESTOP
+        if need_pending_ack:
+            self._acknowledge_safety_snapshot_if_supported(snap_seq, None, now_ms=now_ms)
+        return is_estop
 
     def trigger_estop(
         self,
@@ -2807,7 +4002,7 @@ class MissionOrchestrator:
         safety_signature: tuple[str, tuple[str, ...]] | None = None,
         count_metric: bool = True,
     ) -> None:
-        """最高优先级急停（P0-06）：立即锁定状态并按 op_seq 分通道独立停止软件急停、语音、动作与活跃导航。"""
+        """最高优先级急停（P0-R01/06 + P1-R08）：立即锁定并按目标与 op_seq 独立停止软件急停、语音、动作与导航。"""
         with self._lock:
             self._scene = SceneMode.ESTOP
             self._owner = ControlOwner.HUMAN
@@ -2818,14 +4013,28 @@ class MissionOrchestrator:
             self._stop_in_flight += 1
             op_seq = self._next_stop_seq_locked()
             sw_seq = op_seq
-            has_nav = bool(self._active_nav_tasks)
+            has_nav = bool(self._active_nav_tasks or self._unconfirmed_nav_tasks)
+            extra_traces, extra_motions = self._collect_pending_stop_targets_locked()
+            self._issue_recovery_event_id_locked()
             if safety_signature is not None:
                 self._latched_safety_signature = safety_signature
             if trigger_software:
                 self._latched_sw_estop_sent = True
 
         sw_ok = not trigger_software
-        stop_info: dict[str, bool] = {}
+        raw_stop: Any = {}
+        targets: dict[str, list[str]] = {
+            "tts_succeeded": [],
+            "tts_failed": [],
+            "motion_succeeded": [],
+            "motion_failed": [],
+        }
+        safe_meta: dict[str, Any] = {}
+        motion_audio_ok = False
+        tts_ok: bool | None = None
+        hal_ok: bool | None = None
+        motion_ok: bool | None = None
+        extra_failed: list[str] = []
         nav_all_cancelled = False
         remaining_nav: list[str] = []
         cancelled_nav: list[str] = []
@@ -2835,14 +4044,22 @@ class MissionOrchestrator:
                     sw_ok = self._safety.trigger_software_estop() is True
                 except Exception:
                     sw_ok = False
-            stop_info = self.executor.stop_immediately()
+            try:
+                raw_stop, targets = self._invoke_executor_stop(
+                    extra_trace_ids=extra_traces,
+                    extra_motion_ids=extra_motions,
+                )
+                safe_meta, motion_audio_ok, tts_ok, hal_ok, motion_ok, extra_failed = self._parse_stop_info(
+                    raw_stop, mark_missing_failed=True
+                )
+            except Exception as exc:
+                safe_meta = {"stop_error": type(exc).__name__}
+                motion_audio_ok = False
+                tts_ok = hal_ok = motion_ok = False
+                extra_failed = [f"stop_exc:{type(exc).__name__}"]
             nav_all_cancelled, remaining_nav, cancelled_nav = self._cancel_tracked_nav_tasks()
         finally:
-            motion_audio_ok = self._stop_info_confirmed(stop_info)
             self._finalize_worken_settlement(active_worken, now_ms, stop_confirmed=motion_audio_ok)
-            tts_ok, hal_ok, motion_ok = self._extract_channel_results(
-                stop_info, mark_missing_failed=not motion_audio_ok
-            )
             with self._lock:
                 self._stop_in_flight = max(0, self._stop_in_flight - 1)
                 self._settle_stop_locked(
@@ -2856,6 +4073,12 @@ class MissionOrchestrator:
                     tts_ok=tts_ok,
                     hal_ok=hal_ok,
                     motion_ok=motion_ok,
+                    tts_succeeded=targets.get("tts_succeeded"),
+                    tts_failed=targets.get("tts_failed"),
+                    motion_succeeded=targets.get("motion_succeeded"),
+                    motion_failed=targets.get("motion_failed"),
+                    extra_failed_keys=extra_failed,
+                    extra_checked_ok=motion_audio_ok,
                 )
 
         nav_cancelled = nav_all_cancelled if has_nav else False
@@ -2873,13 +4096,13 @@ class MissionOrchestrator:
                 "software_estop_ok": sw_ok,
                 "nav_cancelled": nav_cancelled,
                 "remaining_nav_tasks": remaining_nav,
-                **stop_info,
+                **safe_meta,
             },
             scene_override=SceneMode.ESTOP,
         )
 
     def takeover_manual(self, operator_id: str, reason: str, now_ms: int) -> None:
-        """人工接管控制权（P0-06）：立即停止自动执行并按 op_seq 分通道独立结算。"""
+        """人工接管控制权（P0-R06 + P1-R08）：立即停止自动执行并按目标与 op_seq 独立结算。"""
         with self._lock:
             if self._scene == SceneMode.ESTOP:
                 return
@@ -2891,21 +4114,43 @@ class MissionOrchestrator:
             self._state_epoch += 1
             self._stop_in_flight += 1
             op_seq = self._next_stop_seq_locked()
-            has_nav = bool(self._active_nav_tasks)
+            has_nav = bool(self._active_nav_tasks or self._unconfirmed_nav_tasks)
+            extra_traces, extra_motions = self._collect_pending_stop_targets_locked()
+            self._issue_recovery_event_id_locked()
 
-        stop_info: dict[str, bool] = {}
+        raw_stop: Any = {}
+        targets: dict[str, list[str]] = {
+            "tts_succeeded": [],
+            "tts_failed": [],
+            "motion_succeeded": [],
+            "motion_failed": [],
+        }
+        safe_meta: dict[str, Any] = {}
+        motion_audio_ok = False
+        tts_ok: bool | None = None
+        hal_ok: bool | None = None
+        motion_ok: bool | None = None
+        extra_failed: list[str] = []
         nav_all_cancelled = False
         remaining_nav: list[str] = []
         cancelled_nav: list[str] = []
         try:
-            stop_info = self.executor.stop_immediately()
+            try:
+                raw_stop, targets = self._invoke_executor_stop(
+                    extra_trace_ids=extra_traces,
+                    extra_motion_ids=extra_motions,
+                )
+                safe_meta, motion_audio_ok, tts_ok, hal_ok, motion_ok, extra_failed = self._parse_stop_info(
+                    raw_stop, mark_missing_failed=True
+                )
+            except Exception as exc:
+                safe_meta = {"stop_error": type(exc).__name__}
+                motion_audio_ok = False
+                tts_ok = hal_ok = motion_ok = False
+                extra_failed = [f"stop_exc:{type(exc).__name__}"]
             nav_all_cancelled, remaining_nav, cancelled_nav = self._cancel_tracked_nav_tasks()
         finally:
-            motion_audio_ok = self._stop_info_confirmed(stop_info)
             self._finalize_worken_settlement(active_worken, now_ms, stop_confirmed=motion_audio_ok)
-            tts_ok, hal_ok, motion_ok = self._extract_channel_results(
-                stop_info, mark_missing_failed=not motion_audio_ok
-            )
             with self._lock:
                 self._stop_in_flight = max(0, self._stop_in_flight - 1)
                 self._settle_stop_locked(
@@ -2918,6 +4163,12 @@ class MissionOrchestrator:
                     tts_ok=tts_ok,
                     hal_ok=hal_ok,
                     motion_ok=motion_ok,
+                    tts_succeeded=targets.get("tts_succeeded"),
+                    tts_failed=targets.get("tts_failed"),
+                    motion_succeeded=targets.get("motion_succeeded"),
+                    motion_failed=targets.get("motion_failed"),
+                    extra_failed_keys=extra_failed,
+                    extra_checked_ok=motion_audio_ok,
                 )
 
         nav_cancelled = nav_all_cancelled if has_nav else False
@@ -2932,16 +4183,16 @@ class MissionOrchestrator:
             metadata={
                 "nav_cancelled": nav_cancelled,
                 "remaining_nav_tasks": remaining_nav,
-                **stop_info,
+                **safe_meta,
             },
             scene_override=SceneMode.MANUAL_OVERRIDE,
         )
 
     def _recheck_ports_for_recovery(self, failed_ports: set[str]) -> tuple[bool, set[str], dict[str, str]]:
-        """P1-04：恢复前逐项复检自检失败端口及 hardware 模式硬条件，任一仍故障不得仅凭告警清空恢复。"""
+        """P1-R01 / P0-R11：无论仿真或硬件模式，每次恢复均完整复检当前全部必需端口，离锁校验硬件条件。"""
         def _safe_health(fn: Callable[[], Any]) -> bool:
             try:
-                return bool(fn())
+                return fn() is True
             except Exception:
                 return False
 
@@ -2955,46 +4206,101 @@ class MissionOrchestrator:
         if self._offline_speech is not None:
             port_checks["offline_speech"] = lambda: _safe_health(self._offline_speech.health_check)
 
-        keys_to_check = (
-            set(port_checks.keys())
-            if self.config.mode == "hardware"
-            else (set(failed_ports) & set(port_checks.keys()))
-        )
         still_failed: set[str] = set()
         details: dict[str, str] = {}
-        for key in sorted(keys_to_check):
+        for key in sorted(port_checks.keys()):
             if not port_checks[key]():
                 still_failed.add(key)
                 details[key] = f"端口 {key} 健康检查仍未恢复"
 
         if self.config.mode == "hardware":
-            with self._lock:
-                hw_issues = self._evaluate_hardware_readiness(allow_attached_prestart=False)
+            # P0-R11：离锁执行硬件准入外部检查，绝不持 self._lock 等待慢 KB
+            hw_issues = self._evaluate_hardware_readiness(allow_attached_prestart=False)
             for hw_key, hw_reason in hw_issues.items():
                 still_failed.add(hw_key)
                 details[hw_key] = hw_reason
 
         return (len(still_failed) == 0), still_failed, details
 
-    def confirm_recovery(self, operator_id: str, note: str, now_ms: int) -> bool:
-        """人工确认恢复（P0-02 / P0-03 / P1-03 / P1-04）：全程封锁恢复窗口、危险即刻锁定发软急停、必重验故障端口。"""
-        if not operator_id.strip():
+    def confirm_recovery(
+        self,
+        operator_id: str,
+        note: str,
+        now_ms: int,
+        *,
+        event_id: str | None = None,
+        authorized: bool = True,
+        auth_token: str | None = None,
+    ) -> bool:
+        """人工确认恢复（P0-R01/02/07/10、P1-R01/03/17）：单次互斥、绑定当前事件凭据、全量端口复检与提交前新鲜安全复核。"""
+        cleaned_op = (operator_id or "").strip()
+        if not cleaned_op:
             raise ValueError("恢复自动作业必须提供授权操作员编号")
+
+        # P0-R01 / P1-R17：拒绝默认/匿名身份或未授权调用
+        if cleaned_op.lower() in _UNTRUSTED_DEFAULT_OPERATORS or authorized is not True:
+            self._safe_log(
+                now_ms=now_ms,
+                category="recovery_blocked",
+                summary="恢复被拒绝：操作员身份为默认占位值或未通过授权校验",
+                result="REJECTED",
+                human_review_required=True,
+                human_annotation=f"拒绝未授权身份 {cleaned_op} 恢复请求",
+            )
+            return False
+
+        if self._recovery_authenticator is not None:
+            try:
+                auth_ok = self._recovery_authenticator(
+                    operator_id=cleaned_op,
+                    event_id=event_id,
+                    auth_token=auth_token,
+                    note=note,
+                ) is True
+            except Exception:
+                auth_ok = False
+            if not auth_ok:
+                self._safe_log(
+                    now_ms=now_ms,
+                    category="recovery_blocked",
+                    summary="恢复被拒绝：服务端恢复鉴权未通过",
+                    result="REJECTED",
+                    human_review_required=True,
+                    human_annotation=f"操作员 {cleaned_op} 恢复鉴权失败",
+                )
+                return False
 
         with self._lock:
             epoch_before = self._state_epoch
             stop_block_reason = ""
-            if self._stop_in_flight > 0:
+            if self._recovery_in_flight > 0:
+                stop_block_reason = "已有恢复核查正在执行中，禁止并发重入"
+            elif self._stop_in_flight > 0:
                 stop_block_reason = "停机操作仍在执行中"
             elif self._self_check_in_flight > 0:
                 stop_block_reason = "启动自检仍在执行中"
             elif self._nav_dispatches_in_flight:
                 stop_block_reason = "存在归属未定的在途导航提交，等待确认或撤销结算"
+            elif self._exec_in_flight:
+                stop_block_reason = "存在尚未结算的在途动作或语音回执，等待补停与结算"
             elif self._stop_unconfirmed_reason:
                 stop_block_reason = f"停机未完全确认（{self._stop_unconfirmed_reason}）"
+            else:
+                # P0-R01 / P1-R17：核验绑定当前事件的恢复凭据（拒绝旧事件重放；存在底层急停事件时必传且须精确匹配）
+                active_evt = self._active_recovery_event_id
+                cleaned_evt = event_id.strip() if isinstance(event_id, str) and event_id.strip() else None
+                if event_id is not None and cleaned_evt is None:
+                    stop_block_reason = "恢复事件凭据为空，拒绝放行"
+                elif cleaned_evt is not None and active_evt is not None and cleaned_evt != active_evt:
+                    stop_block_reason = (
+                        f"恢复事件凭据不匹配（提交={cleaned_evt}，当前={active_evt}），拒绝旧事件重放"
+                    )
+                elif self._require_explicit_recovery_event and active_evt is not None and cleaned_evt != active_evt:
+                    stop_block_reason = (
+                        f"当前安全锁定（{active_evt}）要求显式绑定当前事件凭据确认恢复"
+                    )
             scene_now = self._scene
             if not stop_block_reason:
-                # 进入恢复核查即原子封锁业务派发窗口（防止读到告警前/锁定前抢派任务）
                 self._recovery_in_flight += 1
                 failed_ports_snapshot = set(self._failed_self_check_ports)
 
@@ -3005,7 +4311,7 @@ class MissionOrchestrator:
                 summary=f"恢复被拒绝：{stop_block_reason}",
                 result="REJECTED",
                 human_review_required=True,
-                human_annotation=f"操作员 {operator_id} 尝试恢复被停机确认门禁拦截",
+                human_annotation=f"操作员 {cleaned_op} 尝试恢复被停机/凭据门禁拦截",
                 scene_override=scene_now,
             )
             return False
@@ -3015,14 +4321,13 @@ class MissionOrchestrator:
                 self._inspect_safety_state()
             )
             if not (estop_clear and alerts_clear):
-                # P0-02：无论当前处于何种状态（含 IDLE/PAUSED/FAULT/MANUAL_OVERRIDE），一旦检出危险立即锁定 ESTOP 并按需请求软件急停、取消旧任务
                 self._lock_on_safety_risk(
                     risk_kind=risk_kind,
                     reason=safety_reason,
                     alert_signature=alert_sig,
                     need_software_estop=need_sw,
                     now_ms=now_ms,
-                    operator_id=operator_id,
+                    operator_id=cleaned_op,
                     snapshot_seq=snap_seq,
                     sw_event_id=sw_evt,
                     hw_event_id=hw_evt,
@@ -3033,41 +4338,66 @@ class MissionOrchestrator:
                     summary=f"恢复被拒绝：{safety_reason}",
                     result="REJECTED",
                     human_review_required=True,
-                    human_annotation=f"操作员 {operator_id} 尝试恢复失败",
+                    human_annotation=f"操作员 {cleaned_op} 尝试恢复失败",
                     scene_override=SceneMode.ESTOP,
                 )
                 return False
 
-            # P1-04：音频等自检失败端口或 hardware 硬条件未恢复时，单凭告警清空绝不放行
-            if failed_ports_snapshot or self.config.mode == "hardware":
-                ports_ok, still_failed, fail_details = self._recheck_ports_for_recovery(
-                    failed_ports_snapshot
+            # P1-R01：每次恢复均对全部当前必需端口执行完整复检，不靠上次失败集合缩减
+            ports_ok, still_failed, fail_details = self._recheck_ports_for_recovery(
+                failed_ports_snapshot
+            )
+            if not ports_ok:
+                with self._lock:
+                    self._failed_self_check_ports = set(still_failed)
+                    self._self_check_passed = False
+                    scene_now = self._scene
+                summary_detail = "；".join(fail_details.values())
+                self._safe_log(
+                    now_ms=now_ms,
+                    category="recovery_blocked",
+                    summary=f"恢复被拒绝：依赖端口或硬件启动条件仍未恢复（{summary_detail}）",
+                    result="REJECTED",
+                    human_review_required=True,
+                    human_annotation=f"操作员 {cleaned_op} 尝试恢复被端口复检拦截",
+                    metadata={"failed_ports": sorted(still_failed), "details": fail_details},
+                    scene_override=scene_now,
                 )
-                if not ports_ok:
-                    with self._lock:
-                        self._failed_self_check_ports = set(still_failed)
-                        self._self_check_passed = False
-                        scene_now = self._scene
-                    summary_detail = "；".join(fail_details.values())
-                    self._safe_log(
-                        now_ms=now_ms,
-                        category="recovery_blocked",
-                        summary=f"恢复被拒绝：依赖端口或硬件启动条件仍未恢复（{summary_detail}）",
-                        result="REJECTED",
-                        human_review_required=True,
-                        human_annotation=f"操作员 {operator_id} 尝试恢复被端口复检拦截",
-                        metadata={"failed_ports": sorted(still_failed), "details": fail_details},
-                        scene_override=scene_now,
-                    )
-                    return False
+                return False
+
+            # P0-R02：提交 IDLE 前复核本地最新安全态，防止慢端口检查期间物理急停变真被过期读数放行
+            local_ok, local_reason, local_kind, local_sig, local_sw, local_sw_evt, local_hw_evt = (
+                self._recheck_local_safety_before_commit()
+            )
+            if not local_ok:
+                self._lock_on_safety_risk(
+                    risk_kind=local_kind,
+                    reason=local_reason,
+                    alert_signature=local_sig,
+                    need_software_estop=local_sw,
+                    now_ms=now_ms,
+                    operator_id=cleaned_op,
+                    sw_event_id=local_sw_evt,
+                    hw_event_id=local_hw_evt,
+                )
+                self._safe_log(
+                    now_ms=now_ms,
+                    category="recovery_blocked",
+                    summary=f"恢复提交前复核发现安全状态变化并重新锁定：{local_reason}",
+                    result="REJECTED",
+                    human_review_required=True,
+                    human_annotation=f"操作员 {cleaned_op} 恢复被最新安全态拦截",
+                    scene_override=SceneMode.ESTOP,
+                )
+                return False
 
             with self._lock:
-                # 严格比较完整控制版本、停机确认态、自检与在途导航：核查期间发生任何新切换均拒绝恢复
                 if (
                     self._state_epoch != epoch_before
                     or self._stop_in_flight > 0
                     or self._self_check_in_flight > 0
                     or bool(self._nav_dispatches_in_flight)
+                    or bool(self._exec_in_flight)
                     or bool(self._stop_unconfirmed_reason)
                 ):
                     blocked = True
@@ -3080,9 +4410,13 @@ class MissionOrchestrator:
                     self._failed_self_check_ports.clear()
                     self._self_check_passed = True
                     self._latched_safety_signature = None
+                    self._active_risk_tokens.clear()
+                    self._risk_active_currently = False
                     self._latched_sw_estop_sent = False
                     self._latched_sw_event_id = None
                     self._latched_hw_event_id = None
+                    self._active_recovery_event_id = None
+                    self._require_explicit_recovery_event = False
                     self._state_epoch += 1
                     blocked = False
                     scene_after = SceneMode.IDLE
@@ -3097,7 +4431,7 @@ class MissionOrchestrator:
                 summary="恢复被拒绝：核查期间发生了新的急停、人工接管或未确认停机",
                 result="REJECTED",
                 human_review_required=True,
-                human_annotation=f"操作员 {operator_id} 的旧恢复请求被控制版本/停机门禁拦截",
+                human_annotation=f"操作员 {cleaned_op} 的旧恢复请求被控制版本/停机门禁拦截",
                 scene_override=scene_after,
             )
             return False
@@ -3107,7 +4441,7 @@ class MissionOrchestrator:
             category="manual_recovery",
             summary=f"人工确认清除异常并恢复待机：{note}",
             result="RECOVERED",
-            human_annotation=f"操作员 {operator_id} 现场确认恢复",
+            human_annotation=f"操作员 {cleaned_op} 现场确认恢复",
             scene_override=SceneMode.IDLE,
         )
         return True

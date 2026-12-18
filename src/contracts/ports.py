@@ -128,14 +128,21 @@ class RobotSafetyPort(Protocol):
 
 @runtime_checkable
 class SafetySnapshotPort(Protocol):
-    """吴鑫（src/adapters/）安全端口扩展协议（P0-01 / P1-02）：原子安全快照与关键告警显式确认消费。"""
+    """吴鑫（src/adapters/）安全端口扩展协议（P0-01 / P0-R01 / P1-R19 / P1-R20）。
+
+    等价边界：
+    - 可与 PR #41 属性 `pending_software_estop_id`、`pending_hardware_estop_id`、
+      `acknowledge_hardware_estop(event_id) -> bool` 共同使用或由快照字段等价承载；
+    - 仅当端口显式暴露 `has_internal_rate_limit is True`（单调时钟 >= 5s 实测保证）时，
+      编排层才免除本地 HDS 频控；禁止仅以方法存在或私有属性 `_hds_gate` 推定已限频。
+    """
 
     def get_safety_snapshot(self) -> SafetySnapshot:
-        """返回当次受控安全快照（含实时健康态、急停态、活跃告警与未消费瞬时关键告警）。"""
+        """返回当次受控安全快照（必填 healthy / emergency_state / snapshot_seq>=1）。"""
         ...
 
-    def acknowledge_critical_alerts(self, snapshot_seq: int) -> None:
-        """编排完成风险锁定并登记处置责任后确认消费 <= snapshot_seq 的待处理关键告警。"""
+    def acknowledge_critical_alerts(self, snapshot_seq: int) -> bool | None:
+        """仅当本轮处置者核清全部本地停机责任后确认消费 <= snapshot_seq 的瞬时告警；返回 False 或抛异常视为 ACK 未确认。"""
         ...
 
 
@@ -151,6 +158,17 @@ class HallKnowledgePort(Protocol):
     """汪佩琦（src/hall_service/）：基于审核业务知识库的纯本地受控检索问答。"""
 
     def query_approved_kb(self, req: HallQueryRequest, threshold: float) -> HallQueryResult: ...
+
+
+@runtime_checkable
+class HallKnowledgeSitePort(Protocol):
+    """汪佩琦（src/hall_service/）可选站点隔离与正式准入扩展协议（P0-R09 / P1-10 / P1-R16）。"""
+
+    def supports_site(self, site_id: str) -> bool: ...
+    def query_approved_kb_for_site(
+        self, req: HallQueryRequest, threshold: float, *, site_id: str
+    ) -> HallQueryResult: ...
+    def health_check(self) -> bool: ...
 
 
 @runtime_checkable

@@ -38,7 +38,11 @@ def verify_compliance_config(cfg: ComplianceConfig) -> None:
 
 
 def _contains_identity_pattern(text: str) -> bool:
-    return bool(_PLATE_PATTERN.search(text) or _ID_CARD_PATTERN.search(text))
+    return bool(
+        _PLATE_PATTERN.search(text)
+        or _ID_CARD_PATTERN.search(text)
+        or _PHONE_PATTERN.search(text)
+    )
 
 
 def verify_vision_event_anonymous(event: VisionEvent) -> None:
@@ -77,10 +81,30 @@ def find_placeholder_action_approvals(
 
 
 def redact_audit_text(text: str) -> str:
-    """对编排层写入审计的自由/来源字符串做脱敏保护（P2-04）。"""
+    """对编排层写入审计的自由/来源字符串做脱敏保护（P2-04 / P2-R04）。"""
     if not text:
         return ""
     masked = _ID_CARD_PATTERN.sub("[已脱敏]", text)
     masked = _PHONE_PATTERN.sub("[已脱敏]", masked)
     masked = _PLATE_PATTERN.sub("[已脱敏]", masked)
     return masked
+
+
+def redact_audit_value(value: object) -> object:
+    """P2-R04：递归对审计摘要、嵌套字典、列表与异常文本统一脱敏，保留合法业务标识。"""
+    if isinstance(value, str):
+        return redact_audit_text(value)
+    if isinstance(value, BaseException):
+        return redact_audit_text(str(value))
+    if isinstance(value, dict):
+        return {
+            (redact_audit_text(k) if isinstance(k, str) else k): redact_audit_value(v)
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [redact_audit_value(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(redact_audit_value(item) for item in value)
+    if isinstance(value, set):
+        return [redact_audit_value(item) for item in sorted(value, key=str)]
+    return value
