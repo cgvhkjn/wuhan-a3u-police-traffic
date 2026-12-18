@@ -334,23 +334,26 @@ class DualSourceQueueService:
     ) -> None:
         """按本次已落库回执结算一次，保留已认领票给上层读取。"""
         with self._lock:
+            record = attempt.record
+            if record is None or self._in_flight.get(record.ticket_no) is not attempt:
+                return
             # 看板在同步调用返回后用同次 SQLite 回执核对播报结果。
             if attempt.require_receipt and not receipt_confirmed:
-                record = attempt.record
-                if (
-                    retry_reason in ("INTERRUPTED", "UNCONFIRMED")
-                    and record is not None
-                    and self._in_flight.get(record.ticket_no) is attempt
-                ):
+                if retry_reason in ("INTERRUPTED", "UNCONFIRMED"):
                     attempt.settled_retry_reason = retry_reason
                 return
-            if self._recovery_store is not None and not receipt_confirmed:
+            if self._recovery_store is not None:
                 receipt = attempt.receipt
                 expected = retry_reason or "CALLED"
-                if receipt is not None and receipt.result == expected:
-                    audit_event_id = receipt.event_id
-                elif retry_reason != "INTERRUPTED":
-                    retry_reason = "UNCONFIRMED"
+                if (
+                    receipt is None or receipt.result != expected
+                    or (audit_event_id is not None and audit_event_id != receipt.event_id)
+                ):
+                    # 编排器提供的编号和受理标志仍需本轮 SQLite 捕获证据。
+                    # 证据不足时等待最外层作用域退出，再保留待核对票。
+                    attempt.settled_retry_reason = "INTERRUPTED" if retry_reason == "INTERRUPTED" else "UNCONFIRMED"
+                    return
+                audit_event_id = receipt.event_id
             self._settle_attempt(attempt, retry_reason=retry_reason, audit_event_id=audit_event_id)
 
     def _settle_attempt(
