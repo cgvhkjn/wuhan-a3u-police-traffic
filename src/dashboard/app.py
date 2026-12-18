@@ -112,6 +112,11 @@ def create_app(
     owns_audit_store: bool = False,
 ) -> FastAPI:
     """构建看板，可从构造参数装配共用队列和审计实例的编排器。"""
+    if audit_site_id is not None and (
+        not isinstance(audit_site_id, str) or audit_site_id != audit_site_id.strip()
+    ):
+        raise ValueError("看板审计站点 ID 无效")
+
     if orchestrator_options is not None:
         from orchestrator import MissionOrchestrator
 
@@ -122,6 +127,11 @@ def create_app(
         ):
             raise ValueError("集成看板需要 SQLiteAuditLogStore 和 DualSourceQueueService 实例")
         options = dict(orchestrator_options)
+        configured_site = options["config"].site_id
+        if not configured_site or configured_site != configured_site.strip():
+            raise ValueError("编排器站点 ID 无效")
+        if audit_site_id is not None and audit_site_id != configured_site:
+            raise ValueError("看板审计站点与编排器站点不一致")
         for port_name, shared in (("audit_port", audit_store), ("queue_port", queue_service)):
             if port_name in options and options[port_name] is not shared:
                 raise ValueError(f"{port_name} 必须与看板使用同一实例")
@@ -130,16 +140,24 @@ def create_app(
 
     if orchestrator is not None:
         bound_site = orchestrator.config.site_id
+        if not bound_site or bound_site != bound_site.strip():
+            raise ValueError("编排器站点 ID 无效")
         if audit_site_id is not None and audit_site_id != bound_site:
             raise ValueError("看板审计站点与编排器站点不一致")
         audit_site_id = bound_site
 
+    # 看板无可信站点时只能读取空范围。None 在审计存储层表示授权的全站查询。
+    audit_site_id = audit_site_id or ""
     if (
-        orchestrator is not None
+        audit_site_id
         and isinstance(queue_service, DualSourceQueueService)
         and isinstance(audit_store, SQLiteAuditLogStore)
     ):
-        queue_service.bind_recovery_store(orchestrator.config.site_id, audit_store)
+        # 同样约束无编排器的预览模式，拒绝绑定到另一个站点或另一审计实例的队列。
+        queue_service.bind_recovery_store(audit_site_id, audit_store)
+    else:
+        # 不暴露未绑定本站持久化存储的队列，防止错站读写或无审计的内存票。
+        queue_service = None
 
     # 急停使用独立容量，叫号、检索或普通请求占满工作线程后仍可受理。
     emergency_capacity = CapacityLimiter(1)
@@ -269,12 +287,11 @@ def create_app(
     # ---- 健康与状态 -------------------------------------------------------
 
     def _knowledge_count() -> int:
+        if not audit_site_id:
+            return 0
         kb = app.state.knowledge_base
         try:
-            if audit_site_id:
-                with site_knowledge_scope(audit_site_id):
-                    count = getattr(kb, "doc_count", 0)
-            else:
+            with site_knowledge_scope(audit_site_id):
                 count = getattr(kb, "doc_count", 0)
         except Exception:  # noqa: BLE001 - 知识库异常时按本站无可用条目处理。
             return 0
@@ -367,7 +384,7 @@ def create_app(
     def site_info() -> dict[str, Any]:
         orch = app.state.orchestrator
         if orch is None:
-            return {"site_id": "", "windows": []}
+            return {"site_id": audit_site_id, "windows": []}
         cfg = orch.config
         return {
             "site_id": cfg.site_id,
@@ -390,6 +407,7 @@ def create_app(
         base: dict[str, Any] = {
             "scene": "UNBOUND",
             "control_owner": "UNKNOWN",
+            "site_id": audit_site_id,
             "pending_audit_logs": 0,
             "metrics": {},
         }
@@ -476,7 +494,7 @@ def create_app(
     def queue_manual(body: ManualCallBody, request: Request) -> dict[str, Any]:
         queue = app.state.queue_service
         if queue is None:
-            raise HTTPException(status_code=503, detail="叫号服务未装配")
+            raise HTTPException(status_code=503, detail="叫号服务缺少可信站点或本地持久化存储")
         try:
             record = queue.submit_manual_call(
                 ticket_no=body.ticket_no,
@@ -608,7 +626,7 @@ def create_app(
     def queue_status() -> dict[str, Any]:
         queue = app.state.queue_service
         if queue is None:
-            raise HTTPException(status_code=503, detail="叫号服务未装配")
+            raise HTTPException(status_code=503, detail="叫号服务缺少可信站点或本地持久化存储")
         return {
             "api_enabled": queue.api_enabled,
             "pending_manual": queue.pending_manual_count(),
@@ -880,12 +898,13 @@ def build_default_app() -> FastAPI:
             model_dir=model_dir,
             site_id=site.site_id if site is not None else None,
         )
-        queue = DualSourceQueueService(
-            api_url=os.environ.get("QUEUE_API_URL"),
-            allowed_windows=[window.window_id for window in site.windows] if site and site.windows else None,
+        queue = (
+            DualSourceQueueService(
+                api_url=os.environ.get("QUEUE_API_URL"),
+                allowed_windows=[window.window_id for window in site.windows] if site.windows else None,
+            )
+            if site is not None else None
         )
-        if site is not None:
-            queue.bind_recovery_store(site.site_id, store)
         return create_app(
             audit_store=store, knowledge_base=kb, queue_service=queue,
             audit_site_id=site.site_id if site is not None else "",
@@ -903,6 +922,7 @@ def _load_dashboard_site(config_path: str) -> SiteConfig | None:
     try:
         from orchestrator import load_site_config
 
-        return load_site_config(config_path)
-    except Exception:  # noqa: BLE001 - 缺配置时降级为不限制窗口，不影响看板启动
+        site = load_site_config(config_path)
+        return site if site.site_id and site.site_id == site.site_id.strip() else None
+    except Exception:  # noqa: BLE001 - 缺配置时保持空站点访问范围，不影响看板启动
         return None
