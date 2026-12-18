@@ -7,6 +7,7 @@ Critical/Required 缺陷回归与真机 rclpy 桩件验证。
 from __future__ import annotations
 
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -53,6 +54,7 @@ from perception.calibration import (
     strictly_crosses_line,
 )
 from perception.detection import filter_anonymous_detections
+from perception.timing import OfflineTimingAdvisor
 from perception.types import TrackState, bbox_iou
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -69,7 +71,12 @@ def _lane(stop_line=None, allowed=(0.0, -1.0), roi_id="lane-main", line_kind="si
 
 
 def _scene(**kwargs) -> SceneConfig:
-    defaults = {"scene_id": "jiangan_sim", "min_confidence": 0.5, "obstruction_min_ms": 1500}
+    defaults = {
+        "scene_id": "jiangan_sim",
+        "source_site_id": "jiangan_sim_t_junction_01",
+        "min_confidence": 0.5,
+        "obstruction_min_ms": 1500,
+    }
     defaults.update(kwargs)
     return SceneConfig(**defaults)
 
@@ -134,7 +141,8 @@ def _snapshot(**kwargs) -> TrafficFlowSnapshot:
         main_queue_len=12,
         branch_queue_len=4,
         pedestrian_count=5,
-        timestamp_ms=1000,
+        timestamp_ms=int(time.time() * 1000),
+        source_site_id="jiangan_sim_t_junction_01",
     )
     defaults.update(kwargs)
     return TrafficFlowSnapshot(**defaults)
@@ -1022,6 +1030,15 @@ def test_stop_line_requires_finite_segment_and_handles_on_line_vertex():
     assert not crossed_line([(250, 90), (250, 100), (250, 110)], stop)
 
 
+def test_finite_crossing_does_not_bridge_a_touch_after_sliding_off_the_line():
+    stop = ((45, 50), (55, 50))
+
+    assert crossed_line([(50, 42), (50, 50), (50, 58)], stop)
+    assert not crossed_line([(50, 42), (50, 50), (50, 42)], stop)
+    assert not crossed_line([(50, 42), (50, 50), (60, 50), (60, 58)], stop)
+    assert crossed_line([(40, 42), (45, 50), (40, 58)], stop)
+
+
 def test_p1_08_crossing_is_attributed_to_previous_lane_after_exit():
     lane = LaneConfig(
         roi_id="branch-lane",
@@ -1037,6 +1054,50 @@ def test_p1_08_crossing_is_attributed_to_previous_lane_after_exit():
     )
 
     assert any(event.event_type == EventType.RED_LIGHT_RUN for event in events)
+
+
+def test_event_judger_detects_crossing_inside_narrow_lane_with_outside_endpoints():
+    stop = ((45, 50), (55, 50))
+    lane = LaneConfig(
+        roi_id="narrow-lane",
+        polygon=((45, 45), (55, 45), (55, 55), (45, 55)),
+        stop_line=stop,
+    )
+    scene = _scene(lanes=(lane,))
+    state = _state("T1101", "car", [(50, 42), (50, 58)])
+    detection = Detection("car", (45, 53, 55, 63), 0.99, "T1101")
+
+    events = EventJudger(scene).judge(
+        1000, [(state, detection)], [detection], LampPhase.RED
+    )
+
+    assert [event.event_type for event in events].count(EventType.RED_LIGHT_RUN) == 1
+
+
+def test_long_on_line_track_retains_last_side_and_emits_once_after_crossing():
+    stop = ((0, 50), (100, 50))
+    lane = LaneConfig(
+        roi_id="long-track-lane",
+        polygon=((0, 0), (100, 0), (100, 100), (0, 100)),
+        stop_line=stop,
+    )
+    scene = _scene(lanes=(lane,))
+    state = TrackState("T1102", "car")
+    judger = EventJudger(scene, dedup_window_ms=0)
+    events_seen = []
+
+    centers = [(50, 40)] + [(50, 50)] * 65 + [(50, 60), (50, 65)]
+    for index, (x, y) in enumerate(centers):
+        bbox = (x - 2, y - 2, x + 2, y + 2)
+        state.push(bbox, 1000 + index * 100)
+        detection = Detection("car", bbox, 0.99, state.track_id)
+        events_seen.extend(
+            judger.judge(1000 + index * 100, [(state, detection)], [detection], LampPhase.RED)
+        )
+
+    crossings = [event for event in events_seen if event.event_type == EventType.RED_LIGHT_RUN]
+    assert len(state.trajectory) == 64
+    assert len(crossings) == 1
 
 
 def test_stationary_vehicle_obstruction_survives_deduplicated_events():
@@ -1161,12 +1222,276 @@ def test_ros2_shared_context_waits_for_last_frame_source_to_close(monkeypatch):
     assert not ctx.initialized
 
 
+def test_ros2_shared_executor_serializes_health_and_frame_spins(monkeypatch):
+    rclpy, _ctx = build_fake_rclpy()
+    sensor_msgs = build_fake_sensor_msgs()
+    monkeypatch.setitem(sys.modules, "rclpy", rclpy)
+    monkeypatch.setitem(sys.modules, "rclpy.qos", rclpy.qos)
+    monkeypatch.setitem(sys.modules, "sensor_msgs", sensor_msgs)
+    monkeypatch.setitem(sys.modules, "sensor_msgs.msg", sensor_msgs.msg)
+
+    first = ROS2TopicFrameSource(topic="/camera/first")
+    second = ROS2TopicFrameSource(topic="/camera/second")
+    assert first.health_check()
+    assert second.health_check()
+
+    class ObservedSpinLock:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.guard = threading.Lock()
+            self.attempts = 0
+            self.second_attempted = threading.Event()
+
+        def acquire(self):
+            with self.guard:
+                self.attempts += 1
+                if self.attempts == 2:
+                    self.second_attempted.set()
+            self.lock.acquire()
+
+        def release(self):
+            self.lock.release()
+
+        def __enter__(self):
+            self.acquire()
+            return self
+
+        def __exit__(self, *_args):
+            self.release()
+
+    spin_lock = ObservedSpinLock()
+    monkeypatch.setattr(ROS2TopicFrameSource, "_spin_lock", spin_lock)
+
+    first_spin_entered = threading.Event()
+    release_first_spin = threading.Event()
+    second_call_started = threading.Event()
+    second_call_completed = threading.Event()
+    active_lock = threading.Lock()
+    state = {"active": 0, "peak": 0, "calls": 0}
+
+    def controlled_spin(_node, timeout_sec=0.0):
+        with active_lock:
+            state["calls"] += 1
+            call_no = state["calls"]
+            state["active"] += 1
+            state["peak"] = max(state["peak"], state["active"])
+        if call_no == 1:
+            first_spin_entered.set()
+            assert release_first_spin.wait(2)
+        with active_lock:
+            state["active"] -= 1
+
+    rclpy.spin_once = controlled_spin
+    start = threading.Barrier(3)
+
+    def run_first():
+        start.wait()
+        first.health_check()
+
+    def run_second():
+        start.wait()
+        second_call_started.set()
+        second.next_frame()
+        second_call_completed.set()
+
+    first_thread = threading.Thread(target=run_first)
+    second_thread = threading.Thread(target=run_second)
+    first_thread.start()
+    second_thread.start()
+    start.wait()
+
+    assert first_spin_entered.wait(2)
+    assert second_call_started.wait(2)
+    assert spin_lock.second_attempted.wait(2)
+    second_completed_while_spin_blocked = second_call_completed.is_set()
+    release_first_spin.set()
+    first_thread.join(2)
+    second_thread.join(2)
+    first.close()
+    second.close()
+
+    assert not first_thread.is_alive()
+    assert not second_thread.is_alive()
+    assert not second_completed_while_spin_blocked
+    assert state["peak"] == 1
+
+
+def test_ros2_close_waits_for_active_spin_and_releases_resources_once(monkeypatch):
+    rclpy, _ctx = build_fake_rclpy()
+    sensor_msgs = build_fake_sensor_msgs()
+    monkeypatch.setitem(sys.modules, "rclpy", rclpy)
+    monkeypatch.setitem(sys.modules, "rclpy.qos", rclpy.qos)
+    monkeypatch.setitem(sys.modules, "sensor_msgs", sensor_msgs)
+    monkeypatch.setitem(sys.modules, "sensor_msgs.msg", sensor_msgs.msg)
+
+    source = ROS2TopicFrameSource()
+    assert source.health_check()
+
+    class ObservedSpinLock:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.guard = threading.Lock()
+            self.attempts = 0
+            self.close_attempted = threading.Event()
+
+        def acquire(self):
+            with self.guard:
+                self.attempts += 1
+                if self.attempts == 2:
+                    self.close_attempted.set()
+            self.lock.acquire()
+
+        def release(self):
+            self.lock.release()
+
+        def __enter__(self):
+            self.acquire()
+            return self
+
+        def __exit__(self, *_args):
+            self.release()
+
+    operation_lock = ObservedSpinLock()
+    monkeypatch.setattr(source, "_operation_lock", operation_lock)
+    node, subscription = source._node, source._subscription
+    active = {"count": 0}
+    released_while_active = []
+    release_order = []
+    spin_entered = threading.Event()
+    release_spin = threading.Event()
+    close_started = threading.Event()
+    close_completed = threading.Event()
+
+    def controlled_spin(_node, timeout_sec=0.0):
+        active["count"] += 1
+        spin_entered.set()
+        assert release_spin.wait(2)
+        active["count"] -= 1
+
+    rclpy.spin_once = controlled_spin
+    original_destroy_node = node.destroy_node
+    original_destroy_subscription = subscription.destroy
+    original_shutdown = rclpy.shutdown
+
+    def destroy_subscription():
+        released_while_active.append(active["count"])
+        release_order.append("subscription")
+        original_destroy_subscription()
+
+    def destroy_node():
+        released_while_active.append(active["count"])
+        release_order.append("node")
+        original_destroy_node()
+
+    def shutdown():
+        release_order.append("shutdown")
+        original_shutdown()
+
+    subscription.destroy = destroy_subscription
+    node.destroy_node = destroy_node
+    rclpy.shutdown = shutdown
+
+    reader = threading.Thread(target=source.next_frame)
+    reader.start()
+    assert spin_entered.wait(2)
+
+    def close_source():
+        close_started.set()
+        source.close()
+        close_completed.set()
+
+    closer = threading.Thread(target=close_source)
+    closer.start()
+    assert close_started.wait(2)
+    assert operation_lock.close_attempted.wait(2)
+    closed_while_spin_blocked = close_completed.is_set()
+    release_spin.set()
+    reader.join(2)
+    closer.join(2)
+    source.close()
+
+    assert not reader.is_alive()
+    assert not closer.is_alive()
+    assert not closed_while_spin_blocked
+    assert released_while_active == [0, 0]
+    assert release_order == ["subscription", "node", "shutdown"]
+
+
+@pytest.mark.parametrize("stage", ["init", "create_node", "create_subscription"])
+def test_ros2_each_initialization_failure_cleans_owned_resources(monkeypatch, stage):
+    rclpy, ctx = build_fake_rclpy()
+    sensor_msgs = build_fake_sensor_msgs()
+    monkeypatch.setitem(sys.modules, "rclpy", rclpy)
+    monkeypatch.setitem(sys.modules, "rclpy.qos", rclpy.qos)
+    monkeypatch.setitem(sys.modules, "sensor_msgs", sensor_msgs)
+    monkeypatch.setitem(sys.modules, "sensor_msgs.msg", sensor_msgs.msg)
+    shutdown_calls = []
+    original_shutdown = rclpy.shutdown
+    rclpy.shutdown = lambda: (shutdown_calls.append(True), original_shutdown())
+
+    if stage == "init":
+        rclpy.init = lambda args=None: (_ for _ in ()).throw(RuntimeError(stage))
+    elif stage == "create_node":
+        rclpy.create_node = lambda _name: (_ for _ in ()).throw(RuntimeError(stage))
+    else:
+        from tests.fakes.fake_rclpy import FakeNode
+
+        monkeypatch.setattr(
+            FakeNode,
+            "create_subscription",
+            lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError(stage)),
+        )
+
+    source = ROS2TopicFrameSource()
+    with pytest.raises(RuntimeError, match=stage):
+        source.next_frame()
+    source.close()
+
+    assert source._node is None
+    assert source._subscription is None
+    assert not ctx.initialized
+    assert len(shutdown_calls) == (0 if stage == "init" else 1)
+    if stage == "create_subscription":
+        assert ctx.nodes[0].destroyed
+
+
+def test_ros2_failed_subscription_preserves_external_context(monkeypatch):
+    rclpy, ctx = build_fake_rclpy()
+    sensor_msgs = build_fake_sensor_msgs()
+    monkeypatch.setitem(sys.modules, "rclpy", rclpy)
+    monkeypatch.setitem(sys.modules, "rclpy.qos", rclpy.qos)
+    monkeypatch.setitem(sys.modules, "sensor_msgs", sensor_msgs)
+    monkeypatch.setitem(sys.modules, "sensor_msgs.msg", sensor_msgs.msg)
+    ctx.initialized = True
+    shutdown_calls = []
+    rclpy.shutdown = lambda: shutdown_calls.append(True)
+
+    from tests.fakes.fake_rclpy import FakeNode
+
+    monkeypatch.setattr(
+        FakeNode,
+        "create_subscription",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            RuntimeError("external context failure")
+        ),
+    )
+    source = ROS2TopicFrameSource()
+
+    with pytest.raises(RuntimeError, match="external context failure"):
+        source.next_frame()
+
+    assert ctx.initialized
+    assert ctx.nodes[0].destroyed
+    assert shutdown_calls == []
+    source.close()
+
+
 def test_timing_plan_intersection_id_is_checked_when_contract_field_exists():
     plans = _plans()
     for plan in plans:
         object.__setattr__(plan, "intersection_id", "other_intersection")
 
-    snapshot = _snapshot()
+    snapshot = _snapshot(period_label="10:00-11:00")
     rejected = PerceptionService(_scene()).recommend_plan(snapshot, plans)
 
     assert rejected.recommended_plan_id == "NO_VALID_DATA"
@@ -1179,6 +1504,140 @@ def test_timing_plan_intersection_id_is_checked_when_contract_field_exists():
     accepted = PerceptionService(_scene()).recommend_plan(snapshot, matching)
 
     assert accepted.recommended_plan_id == matching[0].plan_id
+
+
+def test_timing_rejects_blank_stale_and_inapplicable_source_data(monkeypatch):
+    monkeypatch.setattr("perception.pipeline.time.time", lambda: 100.0)
+    advisor = PerceptionService(_scene())
+
+    blank_source = advisor.recommend_plan(
+        _snapshot(timestamp_ms=100_000, source_site_id=""), _plans()
+    )
+    stale_source = advisor.recommend_plan(
+        _snapshot(timestamp_ms=1_000), _plans()
+    )
+    no_period = advisor.recommend_plan(
+        _snapshot(timestamp_ms=100_000, period_label="23:00-24:00"), _plans()
+    )
+
+    for result in (blank_source, stale_source, no_period):
+        assert result.recommended_plan_id == "NO_VALID_DATA"
+        assert result.estimated_queue_reduction_pct == 0.0
+        assert result.simulation_only
+
+
+def test_timing_source_and_age_boundary_is_explicit(monkeypatch):
+    monkeypatch.setattr(time, "time", lambda: 100.0)
+    assert OfflineTimingAdvisor._snapshot_valid(
+        _snapshot(timestamp_ms=40_000, source_site_id="site-1")
+    )
+    assert not OfflineTimingAdvisor._snapshot_valid(
+        _snapshot(timestamp_ms=39_999, source_site_id="site-1")
+    )
+    assert not OfflineTimingAdvisor._snapshot_valid(
+        _snapshot(timestamp_ms=100_001, source_site_id="site-1")
+    )
+    assert not OfflineTimingAdvisor._snapshot_valid(
+        _snapshot(timestamp_ms=100_000, source_site_id=" ")
+    )
+
+
+def test_timing_requires_a_plan_for_the_current_period():
+    result = OfflineTimingAdvisor().recommend_plan(
+        _snapshot(timestamp_ms=int(time.time() * 1000), period_label="22:00-23:00"),
+        _plans(),
+    )
+
+    assert result.recommended_plan_id == "NO_VALID_DATA"
+    assert result.estimated_queue_reduction_pct == 0.0
+
+
+def test_timing_keeps_matching_same_site_period_recommendation():
+    result = PerceptionService(_scene()).recommend_plan(
+        _snapshot(timestamp_ms=int(time.time() * 1000)), _plans()
+    )
+
+    assert result.recommended_plan_id != "NO_VALID_DATA"
+    assert result.simulation_only
+
+
+def test_cross_site_snapshot_from_public_service_is_rejected():
+    now_ms = int(time.time() * 1000)
+    site_8f = SceneConfig.from_dict(
+        {"scene_id": "scene-8f", "site": {"site_id": "8F"}}
+    )
+    site_1f = SceneConfig.from_dict(
+        {"scene_id": "scene-1f", "site": {"site_id": "1F"}}
+    )
+    service_8f = PerceptionService(site_8f, auto_step_on_poll=False)
+    service_1f = PerceptionService(site_1f)
+    service_8f.process_frame(Frame(now_ms))
+
+    # 包装器只暴露公开 Port 方法，不暴露 scene 属性。
+    class PublicPort:
+        get_flow_snapshot = service_8f.get_flow_snapshot
+
+    snapshot = PublicPort().get_flow_snapshot("1F", "08:00-09:00")
+    one_f_plans = [
+        plan.model_copy(update={"intersection_id": "1F"}) for plan in _plans()
+    ]
+    result = service_1f.recommend_plan(snapshot, one_f_plans)
+
+    assert snapshot.source_site_id == "8F"
+    assert result.recommended_plan_id == "NO_VALID_DATA"
+    assert result.estimated_queue_reduction_pct == 0.0
+
+
+def test_cross_site_flow_aggregator_cannot_be_reused():
+    from perception.flow import FlowAggregator
+
+    scene_8f = SceneConfig.from_dict(
+        {"scene_id": "scene-8f", "site": {"site_id": "8F"}}
+    )
+    scene_1f = SceneConfig.from_dict(
+        {"scene_id": "scene-1f", "site": {"site_id": "1F"}}
+    )
+
+    with pytest.raises(ValueError, match="车流聚合器"):
+        PerceptionService(scene_1f, flow=FlowAggregator(scene_8f))
+
+
+def test_flow_snapshot_exceptions_degrade_with_original_site(monkeypatch):
+    scene = _scene()
+    service = PerceptionService(scene, auto_step_on_poll=False)
+    monkeypatch.setattr(
+        service.flow,
+        "snapshot",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("snapshot failed")),
+    )
+
+    snapshot = service.get_flow_snapshot("requested-intersection", "08:00-09:00")
+
+    assert snapshot.timestamp_ms == 0
+    assert snapshot.source_site_id == scene.source_site_id
+    result = service.recommend_plan(snapshot, _plans())
+    assert result.recommended_plan_id == "NO_VALID_DATA"
+
+
+def test_frame_processing_exception_invalidates_previous_snapshot():
+    class BrokenDetector:
+        def detect(self, _frame):
+            raise RuntimeError("synthetic detector failure")
+
+        def health_check(self):
+            return True
+
+    now_ms = int(time.time() * 1000)
+    service = PerceptionService(
+        _scene(), detector=BrokenDetector(), auto_step_on_poll=False
+    )
+    with pytest.raises(RuntimeError, match="synthetic detector failure"):
+        service.process_frame(Frame(now_ms))
+
+    snapshot = service.get_flow_snapshot("jiangan_sim_t_junction_01", "08:00-09:00")
+
+    assert snapshot.timestamp_ms == 0
+    assert snapshot.source_site_id == "jiangan_sim_t_junction_01"
 
 
 
@@ -1300,7 +1759,7 @@ def test_wrong_way_and_stop_line_configuration_reject_invalid_geometry():
         SceneConfig(scene_id="bad-points", wrong_way_min_points=2.5)
     with pytest.raises(
         ValueError,
-        match=r"wrong_way_min_distance_px 必须是大于 0 的有限正数",
+        match=r"wrong_way_min_distance_px 必须是有限正数（> 0）",
     ):
         SceneConfig(scene_id="bad-distance", wrong_way_min_distance_px=0)
     with pytest.raises(ValueError, match="wrong_way_min_cos"):
@@ -1309,6 +1768,63 @@ def test_wrong_way_and_stop_line_configuration_reject_invalid_geometry():
         SceneConfig.from_dict(
             {"perception": {"wrong_way_min_points": 2.5}}
         )
+
+
+@pytest.mark.parametrize(
+    "value",
+    [True, False, 0, -1, float("nan"), float("inf"), float("-inf")],
+)
+def test_wrong_way_distance_direct_config_rejects_non_positive_or_non_finite(value):
+    with pytest.raises(
+        ValueError,
+        match=r"wrong_way_min_distance_px 必须是有限正数（> 0）",
+    ):
+        SceneConfig(scene_id="invalid-distance", wrong_way_min_distance_px=value)
+
+
+@pytest.mark.parametrize(
+    "site_id",
+    ["wuhan_jiangan_1f_ramp_junction_sim", "wuhan_jiangan_8f_hall_sim"],
+)
+def test_wrong_way_distance_yaml_rejects_bool_and_non_finite_values(tmp_path, site_id):
+    from perception.calibration import load_scene_config
+
+    invalid_yaml_values = ("true", "false", "0", "-1", ".nan", ".inf", "-.inf")
+    for raw_value in invalid_yaml_values:
+        path = tmp_path / "scene.yaml"
+        path.write_text(
+            "site:\n"
+            f"  site_id: {site_id}\n"
+            "perception:\n"
+            f"  wrong_way_min_distance_px: {raw_value}\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(
+            ValueError,
+            match=r"wrong_way_min_distance_px 必须是有限正数（> 0）",
+        ):
+            load_scene_config(path)
+
+
+@pytest.mark.parametrize(
+    "site_id",
+    ["wuhan_jiangan_1f_ramp_junction_sim", "wuhan_jiangan_8f_hall_sim"],
+)
+@pytest.mark.parametrize("value", [0.01, 15.0])
+def test_wrong_way_distance_yaml_accepts_positive_finite_values(
+    tmp_path, site_id, value
+):
+    from perception.calibration import load_scene_config
+
+    path = tmp_path / "scene.yaml"
+    path.write_text(
+        "site:\n"
+        f"  site_id: {site_id}\n"
+        "perception:\n"
+        f"  wrong_way_min_distance_px: {value}\n",
+        encoding="utf-8",
+    )
+    assert load_scene_config(path).wrong_way_min_distance_px == value
 
 
 

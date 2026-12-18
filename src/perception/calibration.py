@@ -108,9 +108,7 @@ class SceneConfig:
             not _is_finite_number(self.wrong_way_min_distance_px)
             or self.wrong_way_min_distance_px <= 0
         ):
-            raise ValueError(
-                "wrong_way_min_distance_px 必须是大于 0 的有限正数"
-            )
+            raise ValueError("wrong_way_min_distance_px 必须是有限正数（> 0）")
         if (
             not _is_finite_number(self.wrong_way_min_cos)
             or not 0 <= self.wrong_way_min_cos <= 1
@@ -155,6 +153,24 @@ class SceneConfig:
             else:
                 value = default
             return cast(value)
+
+        def positive_finite_distance(value: Any) -> float:
+            # 先检查 YAML 原始类型，避免 bool 经 float(True) 变成 1.0。
+            if isinstance(value, bool):
+                raise ValueError(
+                    "wrong_way_min_distance_px 必须是有限正数（> 0）"
+                )
+            try:
+                converted = float(value)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(
+                    "wrong_way_min_distance_px 必须是有限正数（> 0）"
+                ) from exc
+            if not math.isfinite(converted) or converted <= 0:
+                raise ValueError(
+                    "wrong_way_min_distance_px 必须是有限正数（> 0）"
+                )
+            return converted
 
         lanes_raw = raw.get("lanes", perception.get("lanes", []))
         zones_raw = raw.get("zones", perception.get("zones", []))
@@ -226,7 +242,9 @@ class SceneConfig:
             zones=zones,
             min_confidence=cfg("min_confidence", 0.5, float),
             wrong_way_min_points=wrong_way_min_points,
-            wrong_way_min_distance_px=cfg("wrong_way_min_distance_px", 15.0, float),
+            wrong_way_min_distance_px=cfg(
+                "wrong_way_min_distance_px", 15.0, positive_finite_distance
+            ),
             wrong_way_min_cos=cfg("wrong_way_min_cos", 0.7, float),
             line_press_tolerance_px=cfg("line_press_tolerance_px", 12.0, float),
             stationary_frames_for_obstruction=cfg(
@@ -311,6 +329,19 @@ def segments_intersect(s1: Segment, s2: Segment) -> bool:
     return False
 
 
+def segment_intersects_polygon(segment: Segment, polygon: Sequence[Point]) -> bool:
+    """轨迹段与车道区域相交，包含两个端点都在区域外的穿越。"""
+
+    if len(polygon) < 3:
+        return False
+    if point_in_polygon(segment[0], polygon) or point_in_polygon(segment[1], polygon):
+        return True
+    return any(
+        segments_intersect(segment, (polygon[index], polygon[(index + 1) % len(polygon)]))
+        for index in range(len(polygon))
+    )
+
+
 def _line_side(point: Point, line: Segment) -> float:
     return _orient(line[0], line[1], point)
 
@@ -341,7 +372,12 @@ def strictly_crosses_line(segment: Segment, line: Segment) -> bool:
 
 
 def crossed_line(
-    trajectory: Iterable[Point], line: Segment | None, latest_step_only: bool = True
+    trajectory: Iterable[Point],
+    line: Segment | None,
+    latest_step_only: bool = True,
+    *,
+    crossing_memory: Any | None = None,
+    observation_count: int | None = None,
 ) -> bool:
     """判定轨迹是否跨过有限停止线。
 
@@ -354,7 +390,64 @@ def crossed_line(
     points = list(trajectory)
     if len(points) < 2:
         return False
+    if crossing_memory is None and observation_count is None:
+        first_step = len(points) - 2 if latest_step_only else 0
+        prior_side = 0
+        touched = False
+        last_nonzero = None
+        for point in points[max(0, first_step - 1) :]:
+            side_value = _line_side(point, line)
+            side = 0 if abs(side_value) < 1e-9 else (1 if side_value > 0 else -1)
+            if side == 0:
+                touched = _point_on_segment(point, line)
+                if not touched:
+                    prior_side = 0
+                    last_nonzero = None
+                continue
+            if prior_side and side != prior_side:
+                if strictly_crosses_line((last_nonzero, point), line) or touched:
+                    return True
+            prior_side = side
+            last_nonzero = point
+            touched = False
+        return False
     first_step = len(points) - 2 if latest_step_only else 0
+    if crossing_memory is not None and observation_count is not None:
+        dropped_points = max(0, observation_count - len(points))
+        first_step = min(
+            len(points),
+            max(0, crossing_memory.processed_observations - dropped_points),
+        )
+        previous_side = crossing_memory.last_side
+        touched = crossing_memory.touched_finite_segment
+        last_nonzero = crossing_memory.last_nonzero_point
+        for index in range(first_step, len(points)):
+            point = points[index]
+            side_value = _line_side(point, line)
+            side = 0 if abs(side_value) < 1e-9 else (1 if side_value > 0 else -1)
+            if side == 0:
+                touched = _point_on_segment(point, line)
+                crossing_memory.processed_observations = dropped_points + index + 1
+                if not touched:
+                    previous_side = 0
+                    last_nonzero = None
+                continue
+            if previous_side and side != previous_side:
+                if strictly_crosses_line((last_nonzero, point), line) or touched:
+                    crossing_memory.processed_observations = observation_count
+                    crossing_memory.last_nonzero_point = point
+                    crossing_memory.last_side = side
+                    crossing_memory.touched_finite_segment = False
+                    return True
+            previous_side = side
+            last_nonzero = point
+            touched = False
+            crossing_memory.processed_observations = dropped_points + index + 1
+        crossing_memory.processed_observations = observation_count
+        crossing_memory.last_nonzero_point = last_nonzero
+        crossing_memory.last_side = previous_side
+        crossing_memory.touched_finite_segment = touched
+        return False
     for index in range(first_step, len(points) - 1):
         start, end = points[index], points[index + 1]
         if strictly_crosses_line((start, end), line):

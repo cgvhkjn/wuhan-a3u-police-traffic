@@ -19,10 +19,12 @@ from .calibration import (
     distance_point_to_segment,
     is_wrong_way,
     point_in_polygon,
+    segment_intersects_polygon,
 )
 from .detection import OBSTACLE_LABELS, RIDER_LABELS, TWO_WHEELER_LABELS, VEHICLE_LABELS
 from .types import (
     Detection,
+    LineCrossingMemory,
     TrackState,
     bbox_area,
     bbox_center,
@@ -148,15 +150,52 @@ class EventJudger:
                         candidate
                         for candidate in self.scene.lanes
                         if point_in_polygon(track_points[-2], candidate.polygon)
+                        or segment_intersects_polygon(
+                            (track_points[-2], track_points[-1]), candidate.polygon
+                        )
                     ),
                     None,
                 )
-            crossing_lane = next(
+            trajectory_lane = next(
                 (
                     candidate
-                    for candidate in (previous_lane, lane)
-                    if candidate is not None
-                    and crossed_line(track_points, candidate.stop_line)
+                    for candidate in self.scene.lanes
+                    if len(track_points) >= 2
+                    and any(
+                        segment_intersects_polygon((start, end), candidate.polygon)
+                        for start, end in zip(track_points, track_points[1:])
+                    )
+                ),
+                None,
+            )
+            line_lane_candidate = previous_lane or lane or trajectory_lane
+            line_key = (
+                f"{line_lane_candidate.roi_id}:"
+                f"{line_lane_candidate.stop_line!r}"
+                if line_lane_candidate is not None
+                else ""
+            )
+            crossing_memory = (
+                state.line_crossing_memory.setdefault(
+                    line_key,
+                    LineCrossingMemory(
+                        processed_observations=max(0, state.observation_count - 2)
+                    ),
+                )
+                if line_key
+                else None
+            )
+            crossing_lane = next(
+                (
+                    line_lane_candidate
+                    for _ in (0,)
+                    if line_lane_candidate is not None
+                    and crossed_line(
+                        track_points,
+                        line_lane_candidate.stop_line,
+                        crossing_memory=crossing_memory,
+                        observation_count=state.observation_count,
+                    )
                 ),
                 None,
             )

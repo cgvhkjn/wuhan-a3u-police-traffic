@@ -70,6 +70,7 @@ class ROS2TopicFrameSource:
     """
 
     _context_lock = threading.Lock()
+    _spin_lock = threading.Lock()
     _context_users: dict[int, tuple[object, int, bool]] = {}
 
     def __init__(
@@ -94,6 +95,7 @@ class ROS2TopicFrameSource:
         self._last_rx_monotonic: float | None = None
         self._ready_since_monotonic: float | None = None
         self._lock = threading.Lock()
+        self._operation_lock = threading.RLock()
 
     def _ensure_node(self) -> None:
         if self._node is not None:
@@ -170,13 +172,15 @@ class ROS2TopicFrameSource:
     def next_frame(self) -> Frame | None:
         """驱动一次回调并返回自上次调用以来的新帧；无新帧返回 None。"""
 
-        self._ensure_node()
-        # 关键修复：spin_once 是模块级函数，不是 node 的方法。
-        self._rclpy.spin_once(self._node, timeout_sec=0.0)
-        with self._lock:
-            frame = self._latest
-            self._latest = None  # 消费后清空，避免重复返回已处理帧。
-            return frame
+        with self._operation_lock:
+            self._ensure_node()
+            # ROS 2 默认执行器由多个帧源共享，串行调用 spin_once。
+            with self._spin_lock:
+                self._rclpy.spin_once(self._node, timeout_sec=0.0)
+            with self._lock:
+                frame = self._latest
+                self._latest = None  # 消费后清空，避免重复返回已处理帧。
+                return frame
 
     def health_check(self) -> bool:
         """非阻塞健康检查：驱动一次回调后再判断，避免默认自动步进下的启动死锁。
@@ -187,31 +191,38 @@ class ROS2TopicFrameSource:
         并区分「启动宽限期」（订阅刚建立、尚无帧，允许通过）与「收帧后断流超时」。
         """
 
-        try:
-            self._ensure_node()
-        except Exception:
-            return False
-        if self._node is None or self._subscription is None:
-            return False
-        # 无副作用地驱动一次回调：可能填充 _latest / _last_rx_monotonic，但不消费帧。
-        try:
-            self._rclpy.spin_once(self._node, timeout_sec=0.0)
-        except Exception:
-            return False
-        now = time.monotonic()
-        with self._lock:
-            last_rx = self._last_rx_monotonic
-            ready_since = self._ready_since_monotonic
-        if last_rx is None:
-            # 尚未收到任何帧：处于启动宽限期内视为健康，放行编排层去 poll 收帧；
-            # 超过宽限期仍无帧则判降级，避免永久"未知健康"空转。
-            if ready_since is None:
+        with self._operation_lock:
+            try:
+                self._ensure_node()
+            except Exception:
                 return False
-            return (now - ready_since) <= self.startup_grace_sec
-        return (now - last_rx) <= self.stream_timeout_sec
+            if self._node is None or self._subscription is None:
+                return False
+            # 无副作用地驱动回调，可能填充 _latest，但不会消费帧。
+            try:
+                with self._spin_lock:
+                    self._rclpy.spin_once(self._node, timeout_sec=0.0)
+            except Exception:
+                return False
+            now = time.monotonic()
+            with self._lock:
+                last_rx = self._last_rx_monotonic
+                ready_since = self._ready_since_monotonic
+            if last_rx is None:
+                if ready_since is None:
+                    return False
+                return (now - ready_since) <= self.startup_grace_sec
+            return (now - last_rx) <= self.stream_timeout_sec
 
     def close(self) -> None:
         """释放订阅与节点；仅销毁自己创建的 rclpy 上下文。"""
+
+        # 等待本实例读帧/健康检查结束，并等待共享 executor 的当前 spin 结束。
+        with self._operation_lock, self._spin_lock:
+            self._close_locked()
+
+    def _close_locked(self) -> None:
+        """调用方持有实例操作锁和共享 spin 锁时释放本实例资源。"""
 
         with self._lock:
             subscription, node = self._subscription, self._node
