@@ -402,7 +402,9 @@ def test_a3u_safety_adapter_hds_rate_limit_estop_and_ros_override():
     assert em_state.wired_emergency_stop is True
     assert hds_calls == 1
 
-    # 3) 物理复位并推进满 5.0 s 后，HDS 刷新清除急停态
+    # 3) 先确认已处置本次底层急停，物理复位后仍须等待 HDS 刷新
+    assert safety.acknowledge_hardware_estop(safety.pending_hardware_estop_id)
+    assert safety.get_emergency_state().wired_emergency_stop
     estop_active = False
     clock.advance(3.1)
     assert safety.get_emergency_state().is_triggered is False
@@ -700,6 +702,8 @@ def test_a3u_safety_fail_closed_on_hds_disconnect_blocks_self_check():
     hds_online = False
 
     def handler(method: str, url: str, payload: dict[str, Any] | None) -> RpcResponse:
+        if url.endswith("/SetEmergencyCommand"):
+            return RpcResponse(True, 200, {"state": "CommonState_SUCCESS"})
         if url.endswith("/rpc/aimdk.protocol.MotionControlActionService/GetAction"):
             return RpcResponse(
                 ok=True,
@@ -766,6 +770,10 @@ def test_a3u_safety_fail_closed_on_hds_disconnect_blocks_self_check():
     # 恢复 HDS 并推进满 5.0 s 门控后，人工恢复并重新自检通过
     hds_online = True
     clock.advance(5.1)
+    assert not orch.confirm_recovery("op_wx", "仅恢复通信", now_ms=15_100)
+    assert safety.trigger_software_estop()
+    assert safety.release_software_estop()
+    safety.update_ros_emergency_state(EmergencyState())
     assert orch.confirm_recovery("op_wx", "HDS 通信已恢复", now_ms=16_000) is True
     report_ok = orch.run_self_check(now_ms=16_500, operator_id="op_wx")
     assert report_ok.passed is True
@@ -827,6 +835,8 @@ def test_a3u_safety_stale_ros_state_falls_back_to_hds_and_fail_closed():
     hds_online = True
 
     def handler(method: str, url: str, payload: dict[str, Any] | None) -> RpcResponse:
+        if url.endswith("/SetEmergencyCommand"):
+            return RpcResponse(True, 200, {"state": "CommonState_SUCCESS"})
         if url.endswith("/rpc/aimdk.protocol.HDSService/GetAlertList"):
             if not hds_online:
                 return RpcResponse(ok=False, status_code=0, error="timeout")
@@ -859,9 +869,13 @@ def test_a3u_safety_stale_ros_state_falls_back_to_hds_and_fail_closed():
     assert em_lost.is_triggered is True
     assert em_lost.reason == "Reason_SAFETY_MONITOR_UNAVAILABLE"
 
-    # 3) HDS 恢复通信且满 5 s 门控后，即使 ROS 仍未恢复也能通过 HDS 安全校验
+    # 3) 处置失联并恢复通信，ROS 仍未恢复时需用解除请求之后的新 HDS 快照确认。
+    assert safety.trigger_software_estop()
     hds_online = True
     clock.advance(5.1)
+    assert safety.release_software_estop()
+    assert safety.get_emergency_state().is_triggered
+    clock.advance(5)
     assert safety.get_emergency_state().is_triggered is False
 
 
@@ -1094,8 +1108,12 @@ def test_safety_expired_ros_estop_hands_off_to_hds_and_health_check_no_tcp_leak(
     )
     assert safety.get_emergency_state().wired_emergency_stop is True
 
+    assert safety.trigger_software_estop()
     hds_mode = "healthy"
     clock.advance(6.0)
+    assert safety.release_software_estop()
+    assert safety.get_emergency_state().software_emergency_stop
+    clock.advance(5)
     assert safety.get_emergency_state().is_triggered is False
     assert safety.health_check() is True
 
@@ -1361,7 +1379,9 @@ def test_critical_unknown_preserves_alert_and_blocks_recovery(code, level):
     clock = _FakeClock()
     alert = {"alert_code": code, "state": "AlertState_ACTIVE", "level": level.value}
 
-    def handler(*args):
+    def handler(method, url, payload):
+        if url.endswith("/SetEmergencyCommand"):
+            return RpcResponse(True, 200, {"state": "CommonState_SUCCESS"})
         return RpcResponse(ok=True, status_code=200, data={"data": {"alerts": [alert]}})
 
     safety = A3USafetyAdapter(
@@ -1377,6 +1397,13 @@ def test_critical_unknown_preserves_alert_and_blocks_recovery(code, level):
     assert safety.get_emergency_state().is_triggered
     alert["state"] = "AlertState_CLEARED"
     clock.advance(5)
+    assert not safety.health_check()
+    assert safety.trigger_software_estop()
+    if code == "A2000003":
+        assert not safety.release_software_estop()
+        assert safety.acknowledge_hardware_estop(safety.pending_hardware_estop_id)
+    assert safety.release_software_estop()
+    safety.update_ros_emergency_state(EmergencyState())
     assert not safety.get_emergency_state().is_triggered
     assert safety.get_active_alerts() == []
 
@@ -1554,6 +1581,11 @@ def test_hds_release_notice_uses_configured_interval_and_waits_for_success(caplo
     assert safety.get_emergency_state().is_triggered
     healthy = True
     clock.advance(8)
+    assert safety.get_emergency_state().is_triggered
+    assert not safety.release_software_estop()
+    assert safety.trigger_software_estop()
+    assert safety.release_software_estop()
+    clock.advance(8)
     assert not safety.get_emergency_state().is_triggered
 
 
@@ -1678,8 +1710,11 @@ def test_fatal_hds_blocks_release_even_with_normal_ros(status):
 
     alert["state"] = "AlertState_CLEARED"
     clock.advance(5)
+    assert not safety.release_software_estop()
+    assert commands == [True]
+    assert safety.trigger_software_estop()
     assert safety.release_software_estop()
-    assert commands == [True, False]
+    assert commands == [True, True, False]
     assert safety.get_emergency_state().is_triggered
     safety.update_ros_emergency_state(EmergencyState())
     assert not safety.get_emergency_state().is_triggered
@@ -1898,6 +1933,8 @@ def test_normal_ros_cannot_mask_offline_hds(site, startup):
     polls = []
 
     def handler(method, url, payload):
+        if url.endswith("/SetEmergencyCommand"):
+            return RpcResponse(True, 200, {"state": "CommonState_SUCCESS"})
         if not url.endswith("/GetAlertList"):
             return RpcResponse(ok=False, status_code=404)
         polls.append(clock())
@@ -1929,6 +1966,11 @@ def test_normal_ros_cannot_mask_offline_hds(site, startup):
     assert polls == ([100] if startup else [100, 105])
     online = True
     clock.advance(5)
+    safety.update_ros_emergency_state(EmergencyState())
+    assert safety.get_emergency_state().is_triggered
+    if startup:
+        assert safety.trigger_software_estop()
+    assert safety.release_software_estop()
     safety.update_ros_emergency_state(EmergencyState())
     assert not safety.get_emergency_state().is_triggered
     assert polls[-1] == clock()
