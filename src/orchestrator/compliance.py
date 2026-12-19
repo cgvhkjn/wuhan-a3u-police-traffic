@@ -52,12 +52,16 @@ def verify_vision_event_anonymous(event: VisionEvent) -> None:
         ("description", event.description),
     ):
         if value and _contains_identity_pattern(value):
-            raise ComplianceViolationError(f"禁止身份识别：{field_name} 疑似包含身份/车牌信息 ({value})")
+            raise ComplianceViolationError(
+                f"禁止身份识别：{field_name} 疑似包含身份/车牌信息 ({redact_audit_text(value)})"
+            )
 
 
 def verify_authorized_command(cmd: AuthorizedCommand) -> None:
     if not cmd.authorized or not cmd.operator_id.strip():
-        raise ComplianceViolationError(f"未授权人工指令被拦截：command_id={cmd.command_id}")
+        raise ComplianceViolationError(
+            f"未授权人工指令被拦截：command_id={redact_audit_text(cmd.command_id)}"
+        )
 
 
 def verify_timing_recommendation(rec: TimingRecommendation) -> None:

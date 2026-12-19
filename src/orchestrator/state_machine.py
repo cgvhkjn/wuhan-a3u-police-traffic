@@ -93,6 +93,58 @@ _UNTRUSTED_DEFAULT_OPERATORS: frozenset[str] = frozenset(
     }
 )
 
+_SafetyInspectionTuple = tuple[
+    bool,
+    bool,
+    str,
+    str,
+    tuple[str, ...],
+    bool,
+    int | None,
+    str | None,
+    str | None,
+]
+
+
+class _SafetyPortRateState:
+    """P1-R20：按安全端口实例共享的单调时钟限频门控与最近一次已观察安全缓存。"""
+
+    __slots__ = (
+        "lock",
+        "in_flight",
+        "last_poll_mono_s",
+        "last_poll_now_ms",
+        "last_result",
+        "last_result_mono_s",
+        "__weakref__",
+    )
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.in_flight: bool = False
+        self.last_poll_mono_s: float | None = None
+        self.last_poll_now_ms: int | None = None
+        self.last_result: _SafetyInspectionTuple | None = None
+        self.last_result_mono_s: float | None = None
+
+
+_SAFETY_PORT_RATE_STATES_LOCK = threading.Lock()
+_SAFETY_PORT_RATE_STATES: weakref.WeakKeyDictionary[Any, _SafetyPortRateState] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _get_safety_port_rate_state(port: Any, fallback: _SafetyPortRateState) -> _SafetyPortRateState:
+    with _SAFETY_PORT_RATE_STATES_LOCK:
+        try:
+            state = _SAFETY_PORT_RATE_STATES.get(port)
+            if state is None:
+                state = _SafetyPortRateState()
+                _SAFETY_PORT_RATE_STATES[port] = state
+            return state
+        except TypeError:
+            return fallback
+
 
 class MissionOrchestrator:
     """统一编排车管大厅、隔离区宣传劝导、违规警示、自主巡逻与模拟配时建议。
@@ -119,6 +171,7 @@ class MissionOrchestrator:
         vision_action_map: dict[EventType, str] | None = None,
         clock_ms_fn: Callable[[], int] | None = None,
         recovery_authenticator: Callable[..., bool] | None = None,
+        monotonic_fn: Callable[[], float] | None = None,
     ) -> None:
         verify_compliance_config(config.compliance)
         self.config = config
@@ -140,6 +193,8 @@ class MissionOrchestrator:
         )
         self._clock_ms_fn = clock_ms_fn
         self._recovery_authenticator = recovery_authenticator
+        self._monotonic = monotonic_fn or time.monotonic
+        self._fallback_rate_state = _SafetyPortRateState()
 
         require_offline_media_check = (
             config.mode == "hardware"
@@ -206,6 +261,7 @@ class MissionOrchestrator:
         self._last_safety_poll_ms: int | None = None
         self._last_hds_poll_mono_s: float | None = None
         self._last_hds_poll_now_ms: int | None = None
+        self._last_safety_lock_mono_s: float | None = None
         self._latched_safety_signature: tuple[str, tuple[str, ...]] | None = None
         self._active_risk_tokens: set[tuple[str, str]] = set()
         self._risk_active_currently: bool = False
@@ -1596,9 +1652,118 @@ class MissionOrchestrator:
                             scene_override=SceneMode.ESTOP,
                         )
 
+    def _inspect_safety_state_guarded(
+        self,
+        *,
+        now_ms: int | None = None,
+        require_fresh_after_mono_s: float | None = None,
+    ) -> tuple[bool, bool, str, str, tuple[str, ...], bool, int | None, str | None, str | None, bool]:
+        """P1-R20：统一管住无内置限频快照端口的全部读入口（轮询/自检/恢复/force_consume）。
+
+        - 仅当端口显式声明 `has_internal_rate_limit is True` 时免除编排限频；
+        - 对实现 `get_safety_snapshot` 但未声明 `has_internal_rate_limit is True` 的端口，
+          按设备实例与单调时钟严格执行 >= alert_poll_interval_sec（至少 5.0s）限频与并发单飞：
+          4.999s 不发、5.000s 可发、失败预占位不突破、墙钟回拨/前跳绝不穿透；
+          限频窗内仅消费已观察缓存及零 RPC 的待处理事件，恢复时不采信锁定前拍的旧正常缓存。
+        返回 (*_inspect_safety_state_tuple, performed_live_read)。
+        """
+        if getattr(self._safety, "has_internal_rate_limit", None) is True:
+            return (*self._inspect_safety_state(), True)
+
+        if not callable(getattr(self._safety, "get_safety_snapshot", None)):
+            return (*self._inspect_safety_state(), True)
+
+        min_gap_sec = max(5.0, float(self.config.polling_guard.alert_poll_interval_sec))
+        rate_state = _get_safety_port_rate_state(self._safety, self._fallback_rate_state)
+        mono_now = float(self._monotonic())
+        cached_result: _SafetyInspectionTuple | None = None
+        cached_mono_s: float | None = None
+        acquired = False
+        with rate_state.lock:
+            can_poll = (not rate_state.in_flight) and (
+                rate_state.last_poll_mono_s is None
+                or (mono_now - rate_state.last_poll_mono_s) >= min_gap_sec
+            )
+            if can_poll:
+                rate_state.in_flight = True
+                # 先占位单调时间戳：即使本次查询抛错或慢阻塞，并发与失败均不突破 5s 红线
+                rate_state.last_poll_mono_s = mono_now
+                if now_ms is not None:
+                    rate_state.last_poll_now_ms = now_ms
+                self._last_hds_poll_mono_s = mono_now
+                if now_ms is not None:
+                    self._last_hds_poll_now_ms = now_ms
+                acquired = True
+            else:
+                cached_result = rate_state.last_result
+                cached_mono_s = rate_state.last_result_mono_s
+
+        if acquired:
+            res: _SafetyInspectionTuple | None = None
+            try:
+                res = self._inspect_safety_state()
+                return (*res, True)
+            finally:
+                with rate_state.lock:
+                    rate_state.in_flight = False
+                    if res is not None:
+                        rate_state.last_result = res
+                        rate_state.last_result_mono_s = mono_now
+
+        # 限频窗口内绝不发新 RPC：先消费零 HDS 开销的待处理事件，保证急停与待办处置不被限频
+        sw_id, hw_id = self._read_pending_safety_event_ids()
+        if sw_id is not None or hw_id is not None:
+            return (
+                False,
+                False,
+                "限频窗口内消费已有待处理安全事件",
+                "h1_fatal" if sw_id is not None else "hardware_estop",
+                ("pending_software_estop",) if sw_id is not None else ("A2000003",),
+                sw_id is not None,
+                cached_result[6] if cached_result is not None else None,
+                sw_id,
+                hw_id,
+                False,
+            )
+
+        if cached_result is None:
+            return (
+                False,
+                False,
+                "安全快照查询正在进行中且尚无已验证快照（限频保护）",
+                "safety_rate_limited",
+                ("safety_poll_in_flight",),
+                False,
+                None,
+                None,
+                None,
+                False,
+            )
+
+        if (
+            require_fresh_after_mono_s is not None
+            and cached_result[0]
+            and cached_result[1]
+            and (cached_mono_s is None or cached_mono_s <= require_fresh_after_mono_s)
+        ):
+            return (
+                False,
+                False,
+                "安全快照拍于本次安全锁定之前，须满最小轮询间隔取得解除后的新鲜安全快照",
+                "safety_rate_limited",
+                ("stale_cached_snapshot",),
+                False,
+                cached_result[6],
+                None,
+                None,
+                False,
+            )
+
+        return (*cached_result, False)
+
     def _evaluate_safety_clear(self) -> tuple[bool, bool, str]:
         """兼容既有 3 元组签名：返回 (estop_clear, alerts_clear, reason)。"""
-        estop_clear, alerts_clear, reason, _, _, _, _, _, _ = self._inspect_safety_state()
+        estop_clear, alerts_clear, reason, _, _, _, _, _, _, _ = self._inspect_safety_state_guarded()
         return estop_clear, alerts_clear, reason
 
     def _lock_on_safety_risk(
@@ -1712,6 +1877,7 @@ class MissionOrchestrator:
                     self._sw_estop_retry_in_flight = True
                 self._scene = SceneMode.ESTOP
                 self._owner = ControlOwner.HUMAN
+                self._last_safety_lock_mono_s = float(self._monotonic())
                 self._risk_active_currently = True
                 if reappeared_after_clear or not already_estop:
                     self._active_risk_tokens = set(incoming_tokens)
@@ -1912,10 +2078,39 @@ class MissionOrchestrator:
 
         need_stop_old_tasks = False
         try:
-            estop_clear, alerts_clear, safety_reason, risk_kind, alert_sig, need_sw, snap_seq, sw_evt, hw_evt = (
-                self._inspect_safety_state()
+            estop_clear, alerts_clear, safety_reason, risk_kind, alert_sig, need_sw, snap_seq, sw_evt, hw_evt, _ = (
+                self._inspect_safety_state_guarded(now_ms=now_ms)
             )
             if not (estop_clear and alerts_clear):
+                checks = {
+                    "compliance": True,
+                    "estop_clear": estop_clear,
+                    "safety_alerts_clear": alerts_clear,
+                }
+                details = {
+                    "compliance": "OK",
+                    "estop_clear": "OK" if estop_clear else safety_reason,
+                    "safety_alerts_clear": "OK" if alerts_clear else safety_reason,
+                }
+                if risk_kind == "safety_rate_limited":
+                    with self._lock:
+                        if self._state_epoch == epoch and self._scene == SceneMode.SELF_CHECK:
+                            self._scene = SceneMode.FAULT
+                            self._self_check_passed = False
+                            self._state_epoch += 1
+                            self._issue_recovery_event_id_locked()
+                        scene_on_rl = self._scene
+                    self._safe_log(
+                        now_ms=now_ms,
+                        category="self_check",
+                        summary=f"系统启动自检暂未取得已验证安全快照（限频保护）：{safety_reason}",
+                        result="FAIL",
+                        human_review_required=True,
+                        human_annotation=f"操作员 {operator_id} 触发启动自检",
+                        metadata={"checks": checks},
+                        scene_override=scene_on_rl,
+                    )
+                    return SelfCheckReport(passed=False, checks=checks, details=details)
                 self._lock_on_safety_risk(
                     risk_kind=risk_kind,
                     reason=safety_reason,
@@ -1927,16 +2122,6 @@ class MissionOrchestrator:
                     sw_event_id=sw_evt,
                     hw_event_id=hw_evt,
                 )
-                checks = {
-                    "compliance": True,
-                    "estop_clear": estop_clear,
-                    "safety_alerts_clear": alerts_clear,
-                }
-                details = {
-                    "compliance": "OK",
-                    "estop_clear": "OK" if estop_clear else safety_reason,
-                    "safety_alerts_clear": "OK" if alerts_clear else safety_reason,
-                }
                 self._safe_log(
                     now_ms=now_ms,
                     category="self_check",
@@ -2415,8 +2600,11 @@ class MissionOrchestrator:
                 )
                 return ArbitrationDecision(False, str(exc), scene_after)
 
-        # 2. 锁外读取并校验测试灯态新鲜度
-        lamp = self._signal.get_latest_lamp_state()
+        # 2. 锁外读取并校验测试灯态新鲜度（P1-R12：保存不可变副本与入口单调时基，防止共享可变对象与默认时钟漏检过期）
+        raw_lamp = self._signal.get_latest_lamp_state()
+        lamp = raw_lamp.model_copy(deep=True) if hasattr(raw_lamp, "model_copy") else raw_lamp
+        initial_lamp_phase = lamp.phase
+        entry_mono_ms = float(self._monotonic()) * 1000.0
         if not lamp.is_fresh(now_ms, self.config.signal_ttl_sec):
             reason_base = f"测试信号灯态失效或超时（phase={lamp.phase.value}, age_ms={now_ms - lamp.timestamp_ms}）"
             stop_info, channels_ok, scene_after, _ = self._run_publicity_cleanup(
@@ -2545,15 +2733,17 @@ class MissionOrchestrator:
                 latest_lamp = self._signal.get_latest_lamp_state()
             except Exception:
                 return False
-            cur_now = now_ms
             if self._clock_ms_fn is not None:
                 try:
                     cur_now = max(now_ms, int(self._clock_ms_fn()))
                 except Exception:
                     return False
+            else:
+                elapsed_ms = max(0, int(round(float(self._monotonic()) * 1000.0 - entry_mono_ms)))
+                cur_now = now_ms + elapsed_ms
             if not latest_lamp.is_fresh(cur_now, self.config.signal_ttl_sec):
                 return False
-            if latest_lamp.phase != lamp.phase:
+            if latest_lamp.phase != initial_lamp_phase:
                 return False
             if command is not None:
                 if not command.authorized or not command.operator_id.strip():
@@ -3747,7 +3937,11 @@ class MissionOrchestrator:
             self._assert_not_preempted_locked(epoch)
 
         req_intersection = intersection_id.strip() if isinstance(intersection_id, str) else ""
-        snapshot = perception.get_flow_snapshot(intersection_id, period_label)
+        try:
+            snapshot = perception.get_flow_snapshot(intersection_id, period_label)
+        except (RuntimeError, ValueError) as exc:
+            # P2-R04：编排层出口对外部端口异常文本执行纵深脱敏，保留诊断码并切断明文泄露
+            raise type(exc)(redact_audit_text(str(exc))) from None
         snap_intersection = (snapshot.intersection_id or "").strip()
 
         # P2-R01 / P2-R02：禁止使用仅供展示的 scene.scene_id 充当标定来源；
@@ -3891,7 +4085,10 @@ class MissionOrchestrator:
             )
             return rec
 
-        rec = timing_advisor.recommend_plan(snapshot, matched_plans)
+        try:
+            rec = timing_advisor.recommend_plan(snapshot, matched_plans)
+        except (RuntimeError, ValueError) as exc:
+            raise type(exc)(redact_audit_text(str(exc))) from None
         verify_timing_recommendation(rec)
 
         with self._lock:
@@ -3923,52 +4120,93 @@ class MissionOrchestrator:
 
     def _acquire_hds_poll_slot(self, now_ms: int, *, force_consume: bool) -> bool:
         """P1-R20：仅显式声明 has_internal_rate_limit is True 的端口免除编排限频；
-        否则按设备实例与单调时钟统一强制 >= alert_poll_interval_sec（至少 5.0s），并发与失败均不突破。
+        否则按设备实例与单调时钟统一强制 >= alert_poll_interval_sec（至少 5.0s），
+        严禁墙钟回拨（delta_now_ms < 0）穿透限频，并发与失败均不突破。
         """
         if getattr(self._safety, "has_internal_rate_limit", None) is True:
             return True
+        # 快照端口的设备级单调时钟与缓存消费统一由 _inspect_safety_state_guarded 管理
+        if callable(getattr(self._safety, "get_safety_snapshot", None)):
+            return True
         min_gap_sec = max(5.0, float(self.config.polling_guard.alert_poll_interval_sec))
         min_gap_ms = int(round(min_gap_sec * 1000.0))
-        with self._hds_rate_lock:
-            mono_now = time.monotonic()
-            if self._last_hds_poll_mono_s is not None and self._last_hds_poll_now_ms is not None:
-                delta_now_ms = now_ms - self._last_hds_poll_now_ms
-                delta_mono_s = mono_now - self._last_hds_poll_mono_s
-                if force_consume:
-                    # 监督器按虚拟或真实时钟推进 >= min_gap_ms 时放行；1ms 并发突刺仍拦截
-                    if 0 <= delta_now_ms < min_gap_ms and delta_mono_s < min_gap_sec:
+        rate_state = _get_safety_port_rate_state(self._safety, self._fallback_rate_state)
+        mono_now = float(self._monotonic())
+        with rate_state.lock:
+            if rate_state.last_poll_mono_s is not None:
+                delta_mono_s = mono_now - rate_state.last_poll_mono_s
+                if self.config.mode == "hardware":
+                    # 硬件模式仅认单调时钟，彻底免疫墙钟回拨与墙钟前跳
+                    if delta_mono_s < min_gap_sec:
                         return False
                 else:
-                    if 0 <= delta_now_ms < min_gap_ms and delta_mono_s < min_gap_sec:
+                    delta_now_ms = (
+                        now_ms - rate_state.last_poll_now_ms
+                        if rate_state.last_poll_now_ms is not None
+                        else -1
+                    )
+                    # 仿真加速允许虚拟时钟严格正向推进 >= min_gap_ms，但墙钟回拨（< 0）绝不放行
+                    if delta_mono_s < min_gap_sec and delta_now_ms < min_gap_ms:
                         return False
+            rate_state.last_poll_mono_s = mono_now
+            rate_state.last_poll_now_ms = now_ms
             self._last_hds_poll_mono_s = mono_now
             self._last_hds_poll_now_ms = now_ms
             return True
 
+    def _consume_pending_safety_without_poll(self, now_ms: int) -> bool:
+        """限频窗口内零 HDS RPC 消费本地已锁存的待处理事件及未核清停机欠项。"""
+        sw_evt, hw_evt = self._read_pending_safety_event_ids()
+        if sw_evt is not None or hw_evt is not None:
+            return self._lock_on_safety_risk(
+                risk_kind="h1_fatal" if sw_evt is not None else "hardware_estop",
+                reason="限频窗口内消费已有待处理安全事件",
+                alert_signature=("pending_software_estop",) if sw_evt is not None else ("A2000003",),
+                need_software_estop=sw_evt is not None,
+                now_ms=now_ms,
+                sw_event_id=sw_evt,
+                hw_event_id=hw_evt,
+            )
+        with self._lock:
+            is_estop = self._scene == SceneMode.ESTOP
+            has_unsettled = is_estop and (
+                bool(self._active_nav_tasks)
+                or bool(self._unconfirmed_nav_tasks)
+                or self._unconfirmed_channels
+                or self._unconfirmed_unknown_nav
+                or self._unconfirmed_sw_estop
+                or bool(self._pending_hw_ack_ids)
+                or bool(self._pending_snap_ack_seqs)
+            )
+            latched_sig = self._latched_safety_signature
+            need_sw = self._unconfirmed_sw_estop
+        if has_unsettled:
+            rk = latched_sig[0] if latched_sig is not None else "hardware_estop"
+            sig = latched_sig[1] if latched_sig is not None else ("residual_estop_retry",)
+            return self._lock_on_safety_risk(
+                risk_kind=rk,
+                reason="限频窗口内重试未核清急停停机欠项",
+                alert_signature=sig,
+                need_software_estop=need_sw,
+                now_ms=now_ms,
+            )
+        return is_estop
+
     def poll_safety_monitors(self, now_ms: int, *, force_consume: bool = False) -> bool:
         """遵守 AimDK ≤ 0.2 Hz 轮询红线监控急停与 HDS 致命告警（P0-R03 / P1-R07 / P1-R20）。"""
         if not self._acquire_hds_poll_slot(now_ms, force_consume=force_consume):
-            # 限频窗口内绝不发新 HDS/安全端口 RPC；若本地已有未消费的 pending_*_estop_id 欠项仍可零轮询处置
-            sw_evt, hw_evt = self._read_pending_safety_event_ids()
-            if sw_evt is not None or hw_evt is not None:
-                return self._lock_on_safety_risk(
-                    risk_kind="h1_fatal" if sw_evt is not None else "hardware_estop",
-                    reason="限频窗口内消费已有待处理安全事件",
-                    alert_signature=("pending_software_estop",) if sw_evt is not None else ("A2000003",),
-                    need_software_estop=sw_evt is not None,
-                    now_ms=now_ms,
-                    sw_event_id=sw_evt,
-                    hw_event_id=hw_evt,
-                )
-            with self._lock:
-                return self._scene == SceneMode.ESTOP
+            return self._consume_pending_safety_without_poll(now_ms)
 
-        with self._lock:
-            self._last_safety_poll_ms = now_ms
-
-        estop_clear, alerts_clear, reason, risk_kind, alert_sig, need_sw, snap_seq, sw_evt, hw_evt = (
-            self._inspect_safety_state()
+        estop_clear, alerts_clear, reason, risk_kind, alert_sig, need_sw, snap_seq, sw_evt, hw_evt, performed_live = (
+            self._inspect_safety_state_guarded(now_ms=now_ms)
         )
+        if performed_live:
+            with self._lock:
+                self._last_safety_poll_ms = now_ms
+
+        if not performed_live and risk_kind == "safety_rate_limited":
+            return self._consume_pending_safety_without_poll(now_ms)
+
         if not (estop_clear and alerts_clear):
             return self._lock_on_safety_risk(
                 risk_kind=risk_kind,
@@ -3980,6 +4218,10 @@ class MissionOrchestrator:
                 sw_event_id=sw_evt,
                 hw_event_id=hw_evt,
             )
+
+        if not performed_live:
+            # 限频窗内复用缓存正常快照时，不清除本地活跃风险状态，仅处理未决欠项
+            return self._consume_pending_safety_without_poll(now_ms)
 
         # P0-R03 / P1-R07：安全通道观测到完全正常时绝不自动解除 ESTOP/HUMAN，但清除“持续活跃风险”标记，
         # 以便下一次独立失联或复发作为上升沿被完整处置；若尚有本地未核清软件急停则仍允许重试。
@@ -4006,6 +4248,7 @@ class MissionOrchestrator:
         with self._lock:
             self._scene = SceneMode.ESTOP
             self._owner = ControlOwner.HUMAN
+            self._last_safety_lock_mono_s = float(self._monotonic())
             self._active_publicity_phase = None
             self._active_publicity_channels.clear()
             active_worken = self._pop_active_worken_locked()
@@ -4300,6 +4543,7 @@ class MissionOrchestrator:
                         f"当前安全锁定（{active_evt}）要求显式绑定当前事件凭据确认恢复"
                     )
             scene_now = self._scene
+            lock_mono = self._last_safety_lock_mono_s
             if not stop_block_reason:
                 self._recovery_in_flight += 1
                 failed_ports_snapshot = set(self._failed_self_check_ports)
@@ -4317,10 +4561,24 @@ class MissionOrchestrator:
             return False
 
         try:
-            estop_clear, alerts_clear, safety_reason, risk_kind, alert_sig, need_sw, snap_seq, sw_evt, hw_evt = (
-                self._inspect_safety_state()
+            estop_clear, alerts_clear, safety_reason, risk_kind, alert_sig, need_sw, snap_seq, sw_evt, hw_evt, _ = (
+                self._inspect_safety_state_guarded(
+                    now_ms=now_ms,
+                    require_fresh_after_mono_s=lock_mono,
+                )
             )
             if not (estop_clear and alerts_clear):
+                if risk_kind == "safety_rate_limited":
+                    self._safe_log(
+                        now_ms=now_ms,
+                        category="recovery_blocked",
+                        summary=f"恢复被拒绝：{safety_reason}",
+                        result="REJECTED",
+                        human_review_required=True,
+                        human_annotation=f"操作员 {cleaned_op} 恢复需等待限频窗后的新鲜安全快照",
+                        scene_override=scene_now,
+                    )
+                    return False
                 self._lock_on_safety_risk(
                     risk_kind=risk_kind,
                     reason=safety_reason,
@@ -4417,6 +4675,7 @@ class MissionOrchestrator:
                     self._latched_hw_event_id = None
                     self._active_recovery_event_id = None
                     self._require_explicit_recovery_event = False
+                    self._last_safety_lock_mono_s = None
                     self._state_epoch += 1
                     blocked = False
                     scene_after = SceneMode.IDLE
