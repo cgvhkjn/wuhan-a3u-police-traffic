@@ -2957,7 +2957,6 @@ class MissionOrchestrator:
         source_verified = True
         block_reason = ""
         resolved_selected_doc = ""
-        raw_result_site_id = ""
 
         supports_site_fn = getattr(hall_kb, "supports_site", None)
         site_supported = True
@@ -2995,7 +2994,6 @@ class MissionOrchestrator:
                 )
             else:
                 res = hall_kb.query_approved_kb(req, threshold=self.config.fallback_threshold)
-            raw_result_site_id = (getattr(res, "site_id", "") or "").strip()
 
             # P1-R16：先于 needs_human_review / 低置信度校验站点归属，禁止任何路径越站泄出清单或文档号
             site_ok, site_err = self._verify_hall_site_only(res, kb_site_id)
@@ -3026,11 +3024,11 @@ class MissionOrchestrator:
                         fallback_reason = verify_reason
                     else:
                         resolved_selected_doc = src_doc
-                        if (res.selected_doc_id or "").strip() != src_doc or (res.site_id or "").strip() != self.config.site_id:
+                        if (res.selected_doc_id or "").strip() != src_doc or res.block_reason:
+                            # P2-R03：保留 KB 返回的 result.site_id 原样，禁止编排补造站点
                             res = res.model_copy(
                                 update={
                                     "selected_doc_id": src_doc,
-                                    "site_id": self.config.site_id,
                                     "block_reason": "",
                                 }
                             )
@@ -3129,7 +3127,7 @@ class MissionOrchestrator:
             "selected_doc_id": resolved_selected_doc if source_verified and not res.needs_human_review else "",
             "source_verified": source_verified,
             "kb_site_id": redact_audit_text(kb_site_id),
-            "result_site_id": redact_audit_text(raw_result_site_id or getattr(res, "site_id", "") or ""),
+            "result_site_id": redact_audit_text(getattr(res, "site_id", "") or ""),
             "muted": self.config.hall_audio_muted,
         }
         if offline_file:
@@ -3217,12 +3215,13 @@ class MissionOrchestrator:
                     if getattr(attempt, "settled_retry_reason", None) is not None or already_dispatched:
                         raise RuntimeError("同一次叫号认领作用域内禁止重复派发播报（P1-07）")
 
-            outer_managed = bool(use_tracking and attempt is not None and getattr(attempt, "require_receipt", False))
+            require_receipt = bool(use_tracking and attempt is not None and getattr(attempt, "require_receipt", False))
             already_claimed = (
                 use_tracking
                 and attempt is not None
                 and getattr(attempt, "record", None) is not None
             )
+            outer_managed = bool(require_receipt or already_claimed)
             if manual_call is not None:
                 if already_claimed:
                     claimed = attempt.record
@@ -3327,7 +3326,7 @@ class MissionOrchestrator:
                         late_trace_id=trace_id if ok else "",
                     )
             except Exception:
-                if use_tracking and attempt is not None:
+                if use_tracking and attempt is not None and (require_receipt or not outer_managed):
                     self._call_queue_finish(
                         finish_fn,
                         attempt,
@@ -3369,9 +3368,10 @@ class MissionOrchestrator:
             persisted = self._audit.append_event(entry) is True
             if use_tracking and attempt is not None:
                 if outer_managed:
-                    # P1-R14 / G24-G26：外层管控真实回执结算（require_receipt=True），编排内层绝不传 receipt_confirmed=True 提前结案，
-                    # 亦不传 AUDIO_FAIL 绕过 require_receipt 提前放出待重试票；写失败或音频未知时仅记录 UNCONFIRMED 交最外层结算。
-                    if (not persisted) or audio_unconfirmed:
+                    # P1-R14 / G24-G26：外层管控结算（require_receipt=True 或外层已认领 already_claimed=True）。
+                    # 仅 require_receipt=True 时在写失败或音频未知下标记 settled_retry_reason="UNCONFIRMED"（不立即暴露待重试票）；
+                    # 外层直调已认领且未开启 require_receipt 时完全交最外层唯一结算，防止提前暴露待重试票或重复结算。
+                    if require_receipt and ((not persisted) or audio_unconfirmed):
                         self._call_queue_finish(
                             finish_fn,
                             attempt,
