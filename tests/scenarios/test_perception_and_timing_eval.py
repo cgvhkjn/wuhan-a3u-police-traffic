@@ -445,6 +445,8 @@ def test_offline_traffic_timing_advisor_three_operating_regimes():
     orch, ports = build_scenario_orchestrator(SITE_1F_RAMP, online_audit=False)
     assert orch.run_self_check(now_ms=1_000, operator_id="op_jh").passed is True
 
+    # 模拟采集端独立声明 1F 来源，不能从待验证的编排实例反填。
+    capture_site = "wuhan_jiangan_1f_ramp_junction_sim"
     scenarios = [
         ("10:00-11:00", 4, 3, 5, False, "PLAN_OFF_PEAK"),
         ("08:00-09:00", 12, 5, 6, False, "PLAN_MAIN_PEAK"),
@@ -457,6 +459,7 @@ def test_offline_traffic_timing_advisor_three_operating_regimes():
         ports["perception"].snapshot = TrafficFlowSnapshot(
             intersection_id="jiangan_sim_t_junction_01",
             period_label=period,
+            source_site_id=capture_site,
             main_queue_len=main_q,
             branch_queue_len=branch_q,
             pedestrian_count=peds,
@@ -471,7 +474,36 @@ def test_offline_traffic_timing_advisor_three_operating_regimes():
         assert rec.recommended_plan_id == expected_plan_id
         assert rec.simulation_only is True
         assert rec.rationale.strip() != ""
-        assert ports["audit"].order[-1].result == "SIMULATION_ONLY"
+        entry = ports["audit"].order[-1]
+        assert entry.result == "SIMULATION_ONLY"
+        assert entry.metadata["snapshot_source_site_id"] == orch.config.site_id
+
+
+@pytest.mark.parametrize(
+    "source,calibration,reason",
+    [
+        ("", "", "SNAPSHOT_SOURCE_MISSING"),
+        ("wuhan_jiangan_8f_hall_sim", "", "SITE_SOURCE_MISMATCH"),
+        ("wuhan_jiangan_1f_ramp_junction_sim", "wuhan_jiangan_8f_hall_sim",
+         "SOURCE_CALIBRATION_CONFLICT"),
+    ],
+)
+def test_timing_rejects_untrusted_snapshot_source(source, calibration, reason):
+    perception = FakePerceptionPort()
+    perception.bound_site_id = calibration
+    perception.snapshot = perception.snapshot.model_copy(
+        update={"source_site_id": source, "timestamp_ms": 50_000}
+    )
+    orch, ports = build_scenario_orchestrator(SITE_1F_RAMP, port_overrides={"perception": perception})
+    assert orch.run_self_check(1_000, "qa").passed
+    rec = orch.handle_traffic_timing_step("jiangan_sim_t_junction_01", "08:00-09:00", 50_100)
+    assert rec.recommended_plan_id == "NO_VALID_DATA"
+    assert rec.estimated_queue_reduction_pct == 0 and rec.simulation_only
+    entry = ports["audit"].order[-1]
+    assert entry.result == reason and entry.human_review_required
+    assert entry.metadata["snapshot_source_site_id"] == source
+    assert entry.metadata["calibration_site_id"] == calibration
+    assert entry.metadata["expected_site_id"] == orch.config.site_id
 
 
 @pytest.mark.parametrize("stamp", [-1, 20_001])
