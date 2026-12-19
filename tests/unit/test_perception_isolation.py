@@ -10,7 +10,9 @@ import yaml
 from perception import (
     Detection,
     Frame,
+    LaneConfig,
     MockDetector,
+    MockFrameSource,
     PerceptionService,
     SceneConfig,
     SimpleTracker,
@@ -311,3 +313,150 @@ def test_late_detection_cannot_rewind_tracking_queue_or_health(monkeypatch, fail
     service.judger = EventJudger(SCENE)
     assert service.process_frame(Frame(99_999)) == []
     assert service.flow.last_update_ms == 0
+
+
+@pytest.mark.parametrize("failure", [None, RuntimeError("camera read failed")])
+@pytest.mark.parametrize("fail_inflight", [False, True])
+def test_capture_failure_discards_inflight_frame_and_allows_recovery(
+    monkeypatch, failure, fail_inflight
+):
+    entered, release = threading.Event(), threading.Event()
+    source = MockFrameSource()
+
+    def read_frame():
+        if failure is not None:
+            raise failure
+        return None
+
+    def detect(frame):
+        if frame.timestamp_ms == 100_000:
+            entered.set()
+            assert release.wait(5)
+            if fail_inflight:
+                raise RuntimeError("late detector error")
+            return [RIDER]
+        return [PERSON, RIDER]
+
+    monkeypatch.setattr(source, "next_frame", read_frame)
+    monkeypatch.setattr("perception.pipeline.time.time", lambda: 101)
+    service = PerceptionService(
+        SCENE, source=source, detector=MockDetector(fn=detect), auto_step_on_poll=False
+    )
+    service.process_frame(Frame(99_900))
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(service.process_frame, Frame(100_000))
+        try:
+            assert entered.wait(3)
+            if failure is None:
+                assert service.process_frame() == []
+            else:
+                with pytest.raises(RuntimeError, match="camera read failed") as error:
+                    service.process_frame()
+                assert error.value is failure
+            assert service.get_flow_snapshot("I", "L").timestamp_ms == 0
+        finally:
+            release.set()
+        if fail_inflight:
+            with pytest.raises(RuntimeError, match="late detector error"):
+                pending.result(timeout=3)
+        else:
+            assert pending.result(timeout=3) == []
+    snapshot = service.get_flow_snapshot("I", "L")
+    assert (snapshot.timestamp_ms, snapshot.source_site_id) == (0, "A")
+    assert service.flow.last_update_ms == 99_900
+    assert {track.last_seen_ms for track in service.tracker.tracks.values()} == {99_900}
+    assert service.poll_events() == []
+
+    with monkeypatch.context() as patch:
+        patch.setattr(source, "next_frame", lambda: Frame(99_950))
+        assert len(service.process_frame()) == 1
+    snapshot = service.get_flow_snapshot("I", "L")
+    assert (snapshot.timestamp_ms, snapshot.pedestrian_count) == (99_950, 1)
+
+
+@pytest.mark.parametrize("timestamp", ["bad", True, 100_001.0])
+def test_invalid_timestamp_is_reported_before_detection_and_degrades(timestamp, monkeypatch):
+    seen = []
+
+    def detect(frame):
+        seen.append(frame.timestamp_ms)
+        if frame.timestamp_ms != 100_000:
+            raise RuntimeError("detector must not see invalid timestamp")
+        return [PERSON]
+
+    monkeypatch.setattr("perception.pipeline.time.time", lambda: 100)
+    service = PerceptionService(SCENE, detector=MockDetector(fn=detect), auto_step_on_poll=False)
+    service.process_frame(Frame(100_000))
+    assert service.get_flow_snapshot("I", "L").timestamp_ms == 100_000
+    with pytest.raises(TypeError, match="timestamp_ms"):
+        service.process_frame(Frame(timestamp))
+    assert seen == [100_000]
+    assert service.flow.last_update_ms == 100_000
+    snapshot = service.get_flow_snapshot("I", "L")
+    assert (snapshot.timestamp_ms, snapshot.source_site_id) == (0, "A")
+
+
+@pytest.mark.parametrize("section", ["site", "perception"])
+@pytest.mark.parametrize("value", ["A", [], False, None])
+def test_scene_config_rejects_non_mapping_sections(section, value, tmp_path):
+    raw = {section: value}
+    path = tmp_path / "scene.yaml"
+    path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    with pytest.raises(ValueError, match=section):
+        SceneConfig.from_dict(raw)
+    with pytest.raises(ValueError, match=section):
+        load_scene_config(path)
+
+
+@pytest.mark.parametrize(
+    "site,display,source",
+    [({"site_id": None}, "unnamed_scene", ""), ({"site_id": " A "}, "A", "A")],
+)
+def test_default_scene_name_uses_a_valid_site_or_falls_back(site, display, source):
+    scene = SceneConfig.from_dict({"site": site})
+    assert (scene.scene_id, scene.source_site_id) == (display, source)
+    explicit = SceneConfig.from_dict({"site": site, "scene_id": "preview"})
+    assert (explicit.scene_id, explicit.source_site_id) == ("preview", source)
+
+
+@pytest.mark.parametrize("value", [True, False, 1.5, 2.0, "6", -1, float("inf")])
+def test_lane_capacity_rejects_invalid_values_at_all_entry_points(value, tmp_path):
+    polygon = [(0, 0), (10, 0), (10, 10), (0, 10)]
+    lane = {"roi_id": "lane", "polygon": polygon, "max_vehicles": value}
+    raw = {"perception": {"lanes": [lane]}}
+    path = tmp_path / "scene.yaml"
+    path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    with pytest.raises(ValueError, match="max_vehicles"):
+        LaneConfig(roi_id="lane", polygon=tuple(polygon), max_vehicles=value)
+    with pytest.raises(ValueError, match="max_vehicles"):
+        SceneConfig.from_dict(raw)
+    with pytest.raises(ValueError, match="max_vehicles"):
+        load_scene_config(path)
+
+
+def test_lane_capacity_preserves_default_and_nonnegative_integers():
+    lane = {"roi_id": "lane", "polygon": [(0, 0), (10, 0), (10, 10), (0, 10)]}
+    assert SceneConfig.from_dict({"lanes": [lane]}).lanes[0].max_vehicles == 8
+    for value in (0, 6):
+        raw = {"perception": {"lanes": [{**lane, "max_vehicles": value}]}}
+        assert SceneConfig.from_dict(raw).lanes[0].max_vehicles == value
+
+
+@pytest.mark.parametrize("bad_component", ["tracker", "flow", "judger"])
+def test_failed_constructor_does_not_claim_valid_components(bad_component):
+    class ExternalTracker:
+        def update(self, detections, now_ms):
+            return []
+
+    flow = FlowAggregator(SCENE)
+    judger = EventJudger(SCENE)
+    tracker = ExternalTracker()
+    components = {"flow": flow, "judger": judger, "tracker": tracker}
+    with pytest.raises(TypeError):
+        _service(**{**components, bad_component: object()})
+
+    other_scene = replace(SCENE, source_site_id="B")
+    assert _service(other_scene, tracker=tracker).tracker is tracker
+    service = _service(flow=flow, judger=judger)
+    assert service.flow is flow
+    assert service.judger is judger

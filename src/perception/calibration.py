@@ -50,6 +50,12 @@ class LaneConfig:
     is_main: bool = True
 
     def __post_init__(self) -> None:
+        if (
+            isinstance(self.max_vehicles, bool)
+            or not isinstance(self.max_vehicles, int)
+            or self.max_vehicles < 0
+        ):
+            raise ValueError("max_vehicles 必须是 >= 0 的整数")
         if not _is_finite_point(self.allowed_direction):
             raise ValueError("allowed_direction 必须是有限二维向量")
         if math.hypot(*self.allowed_direction) == 0:
@@ -133,8 +139,14 @@ class SceneConfig:
     def from_dict(cls, raw: dict[str, Any]) -> "SceneConfig":
         """兼容 configs/scene_template.yaml 的 site + perception 嵌套格式与扁平格式。"""
 
-        perception = raw.get("perception") or {}
-        site = raw.get("site") or {}
+        if not isinstance(raw, dict):
+            raise ValueError("场景配置必须是映射")
+        perception = raw.get("perception", {})
+        site = raw.get("site", {})
+        if not isinstance(perception, dict):
+            raise ValueError("perception 必须是映射")
+        if not isinstance(site, dict):
+            raise ValueError("site 必须是映射")
 
         # 唯一配置入口 (V05)：所有感知阈值统一按 "顶层 -> perception 嵌套 ->
         # 默认值" 解析，避免部分字段只读顶层导致 perception 下的非默认值被丢弃。
@@ -157,7 +169,7 @@ class SceneConfig:
                 ),
                 stop_line_kind=item.get("stop_line_kind", LINE_KIND_SIGNAL_STOP),
                 light_group=item.get("light_group", ""),
-                max_vehicles=int(item.get("max_vehicles", 8)),
+                max_vehicles=item.get("max_vehicles", 8),
                 is_main=bool(item.get("is_main", True)),
             )
             for item in lanes_raw
@@ -197,8 +209,10 @@ class SceneConfig:
                     for i, poly in enumerate(polygons)
                 )
 
+        nested_site_id = site.get("site_id", "")
+        default_scene_id = nested_site_id.strip() if isinstance(nested_site_id, str) else ""
         return cls(
-            scene_id=raw.get("scene_id", site.get("site_id", "unnamed_scene")),
+            scene_id=raw.get("scene_id", default_scene_id or "unnamed_scene"),
             source_site_id=site.get("site_id", raw.get("site_id", "")),
             lanes=lanes,
             zones=zones,
@@ -228,7 +242,9 @@ def load_scene_config(path: str | Path) -> SceneConfig:
             import yaml
         except ImportError as exc:  # pragma: no cover - CI 环境已安装 pyyaml
             raise RuntimeError("加载 YAML 配置需要 pyyaml") from exc
-        raw = yaml.safe_load(text) or {}
+        raw = yaml.safe_load(text)
+        if raw is None:
+            raw = {}
     return SceneConfig.from_dict(raw)
 
 

@@ -55,12 +55,19 @@ class PerceptionService(OfflineTimingAdvisor):
         self._scene = scene
         self._lock = threading.RLock()
         self._component_owner = object()
-        self._last_frame_ms = 0
+        self._capture_generation = 0
         self.source = source or MockFrameSource()
         self.detector = detector or MockDetector()
-        self.judger = judger if judger is not None else EventJudger(scene)
-        self.flow = flow if flow is not None else FlowAggregator(scene)
+
+        judger = judger if judger is not None else EventJudger(scene)
+        flow = flow if flow is not None else FlowAggregator(scene)
+        # 先核对装配条件，再认领有状态组件。
+        self._validate_judger(judger)
+        self._validate_flow(flow)
         self.tracker = tracker if tracker is not None else SimpleTracker()
+        self._judger = judger._for_service(self._component_owner)
+        self._flow = flow._for_service(self._component_owner)
+        self._last_frame_ms = self._flow.last_update_ms
         self.lamp_provider = lamp_provider
         # 驱动模型：默认 poll_events() 时自动推进一帧，编排器无需另起定时器；
         # 若外部已有采集循环，置 False 并显式调用 process_frame()。
@@ -84,12 +91,15 @@ class PerceptionService(OfflineTimingAdvisor):
     @flow.setter
     def flow(self, value: FlowAggregator) -> None:
         with self._lock:
-            if not isinstance(value, FlowAggregator):
-                raise TypeError("flow 必须是 FlowAggregator 实例")
-            if value.scene != self.scene:
-                raise ValueError("车流聚合器的标定来源与感知服务不一致")
+            self._validate_flow(value)
             self._flow = value._for_service(self._component_owner)
             self._last_frame_ms = max(self._last_frame_ms, self._flow.last_update_ms)
+
+    def _validate_flow(self, value: FlowAggregator) -> None:
+        if not isinstance(value, FlowAggregator):
+            raise TypeError("flow 必须是 FlowAggregator 实例")
+        if value.scene != self.scene:
+            raise ValueError("车流聚合器的标定来源与感知服务不一致")
 
     @property
     def judger(self) -> EventJudger:
@@ -98,11 +108,14 @@ class PerceptionService(OfflineTimingAdvisor):
     @judger.setter
     def judger(self, value: EventJudger) -> None:
         with self._lock:
-            if not isinstance(value, EventJudger):
-                raise TypeError("judger 必须是 EventJudger 实例")
-            if value.scene != self.scene:
-                raise ValueError("事件判定器的标定与感知服务不一致")
+            self._validate_judger(value)
             self._judger = value._for_service(self._component_owner)
+
+    def _validate_judger(self, value: EventJudger) -> None:
+        if not isinstance(value, EventJudger):
+            raise TypeError("judger 必须是 EventJudger 实例")
+        if value.scene != self.scene:
+            raise ValueError("事件判定器的标定与感知服务不一致")
 
     @property
     def tracker(self) -> TrackerPort:
@@ -117,8 +130,15 @@ class PerceptionService(OfflineTimingAdvisor):
                 bind_external_tracker(value, self.scene)
             self._tracker = value
 
-    def _accept_timestamp(self, timestamp_ms: int) -> bool:
-        """持服务锁调用。最新失败帧也参与排序，旧结果不能把降级状态改回正常。"""
+    def _record_unstamped_failure(self) -> None:
+        """持服务锁调用。没有有效帧时间戳时，让此前在途的检测结果失效。"""
+        self._capture_generation += 1
+        self._processing_failed = True
+
+    def _accept_frame(self, generation: int, timestamp_ms: int) -> bool:
+        """持服务锁调用。先核对采集代次，再比较帧时间戳。"""
+        if generation != self._capture_generation:
+            return False
         if timestamp_ms < max(self._last_frame_ms, self.flow.last_update_ms):
             return False
         self._last_frame_ms = timestamp_ms
@@ -126,16 +146,21 @@ class PerceptionService(OfflineTimingAdvisor):
 
     def process_frame(self, frame: Frame | None = None) -> list[VisionEvent]:
         """允许检测并行执行，在更新轨迹、去重、队列及健康状态前统一核对帧时序。"""
-        if frame is None:
-            with self._lock:
+        with self._lock:
+            if frame is None:
                 try:
                     frame = self.source.next_frame()
                 except Exception:
-                    self._processing_failed = True
+                    self._record_unstamped_failure()
                     raise
                 if frame is None:
-                    self._processing_failed = True
+                    self._record_unstamped_failure()
                     return []
+            timestamp_ms = frame.timestamp_ms
+            if isinstance(timestamp_ms, bool) or not isinstance(timestamp_ms, int):
+                self._record_unstamped_failure()
+                raise TypeError("frame.timestamp_ms 必须是整数")
+            generation = self._capture_generation
 
         try:
             detected = _filter_by_confidence(
@@ -144,20 +169,20 @@ class PerceptionService(OfflineTimingAdvisor):
             )
         except Exception:
             with self._lock:
-                if self._accept_timestamp(frame.timestamp_ms):
+                if self._accept_frame(generation, timestamp_ms):
                     self._processing_failed = True
             raise
 
         with self._lock:
-            if not self._accept_timestamp(frame.timestamp_ms):
+            if not self._accept_frame(generation, timestamp_ms):
                 return []
             # 整帧提交成功才解除降级，跟踪、判定或聚合抛错时保留失败标志。
             self._processing_failed = True
             tracker = self.tracker
             if isinstance(tracker, SimpleTracker):
-                pairs = tracker.update_for_scene(self.scene, detected, frame.timestamp_ms)
+                pairs = tracker.update_for_scene(self.scene, detected, timestamp_ms)
             else:
-                pairs = tracker.update(detected, frame.timestamp_ms)
+                pairs = tracker.update(detected, timestamp_ms)
 
             lamp: LampPhase | None = None
             if self.lamp_provider is not None:
@@ -165,11 +190,11 @@ class PerceptionService(OfflineTimingAdvisor):
             if lamp in (None, LampPhase.UNKNOWN, LampPhase.ANY):
                 lamp = lamp_phase_from_detections(detected, self.scene.min_confidence)
 
-            events = self.judger.judge(frame.timestamp_ms, pairs, detected, lamp)
+            events = self.judger.judge(timestamp_ms, pairs, detected, lamp)
             self.flow.update(
                 detected,
                 events,
-                frame.timestamp_ms,
+                timestamp_ms,
                 pairs=pairs,
                 lamp_phase=lamp,
             )
