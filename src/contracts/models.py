@@ -243,10 +243,12 @@ class HallQueryResult(BaseModel):
     confidence: float = Field(ge=0.0, le=1.0)
     matched_doc_ids: list[str] = Field(default_factory=list)
     selected_doc_id: str = ""
+    site_id: str = ""
     checklist_items: list[str] = Field(default_factory=list)
     needs_human_review: bool = False
     fallback_reason: str = ""
     offline_audio_file: str = ""
+    block_reason: str = ""
 
 
 class QueueCallRecord(BaseModel):
@@ -333,6 +335,53 @@ class HDSAlert(BaseModel):
     level: AlertLevel
     state: str = "AlertState_ACTIVE"
     description: str = ""
+
+
+class SafetySnapshot(BaseModel):
+    """安全通道单次原子快照（配合 P0-01 / P0-R01 / P1-R19 / P1-R20）。
+
+    生产方：吴鑫（src/adapters/a3u_safety.py）。
+    消费方：任玉印（src/orchestrator/state_machine.py）。
+    严格约束（P1-R19）：
+    - `healthy`、`emergency_state`、`snapshot_seq` 必填且强类型，禁止无参默认构造充当健康证据；
+    - `snapshot_seq` 必须为严格正整数（>= 1，禁止 bool），且单调递增；
+    - `pending_critical_alerts` 保存已读到但尚未经编排确认消费的关键告警（A2000003 / H1_FATAL），
+      仅当本轮处置者完成全部本地停机核清后调用 `acknowledge_critical_alerts(snapshot_seq)` 方可释放；
+    - `sw_event_id` / `hw_event_id` 与 PR #41 的 `pending_software_estop_id` / `pending_hardware_estop_id` 等价。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    healthy: bool
+    emergency_state: EmergencyState
+    active_alerts: list[HDSAlert] = Field(default_factory=list)
+    pending_critical_alerts: list[HDSAlert] = Field(default_factory=list)
+    snapshot_seq: int
+    hds_rate_limited: bool = False
+    sw_event_id: str | None = None
+    hw_event_id: str | None = None
+    observed_monotonic_ms: float | None = None
+
+    @field_validator("healthy", "hds_rate_limited", mode="before")
+    @classmethod
+    def _require_strict_bool(cls, value: Any) -> bool:
+        if type(value) is not bool:
+            raise ValueError(f"安全快照布尔字段必须为字面 bool，收到 {type(value).__name__}")
+        return value
+
+    @field_validator("snapshot_seq", mode="before")
+    @classmethod
+    def _require_positive_int_seq(cls, value: Any) -> int:
+        if type(value) is not int or value < 1:
+            raise ValueError("安全快照 snapshot_seq 必须为 >= 1 的严格整数")
+        return value
+
+    @field_validator("emergency_state", mode="before")
+    @classmethod
+    def _require_emergency_state(cls, value: Any) -> Any:
+        if not isinstance(value, (EmergencyState, dict)):
+            raise ValueError("安全快照缺少有效的 emergency_state")
+        return value
 
 
 class SelfCheckReport(BaseModel):

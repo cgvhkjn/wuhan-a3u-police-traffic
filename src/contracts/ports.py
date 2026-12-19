@@ -9,7 +9,8 @@
 
 from __future__ import annotations
 
-from typing import Protocol, runtime_checkable
+from contextlib import AbstractContextManager
+from typing import Any, Callable, Protocol, runtime_checkable
 
 from .models import (
     AuditLogEntry,
@@ -19,6 +20,7 @@ from .models import (
     HDSAlert,
     NavTaskState,
     QueueCallRecord,
+    SafetySnapshot,
     SignalLampState,
     TimingPlanOption,
     TimingRecommendation,
@@ -56,6 +58,27 @@ class RobotAudioPort(Protocol):
     def stop_tts(self, trace_id: str) -> bool: ...
     def stop_hal_audio(self) -> bool: ...
     def health_check(self) -> bool: ...
+
+
+@runtime_checkable
+class OfflineMediaCheckPort(Protocol):
+    """吴鑫（src/adapters/）音频端口可选实时预检能力（hardware 离线/首选离线模式必选）。"""
+
+    def media_ready(self, file_name: str) -> bool:
+        """无副作用实时核验目标离线文件在 HDU 上就绪且属本站合法用途；异常或非布尔 True 视作未就绪。"""
+        ...
+
+
+@runtime_checkable
+class AudioCancelScopePort(Protocol):
+    """吴鑫（src/adapters/）音频端口可选取消域协议（P0-05）：将编排控制代次失效信号透传至提交点。
+
+    实现方应在提交临界区检查当前绑定的 `is_cancelled()`：
+    - 若在进入传输前已取消，应拒绝进入传输并返回 `(False, "CANCELLED")`（编排层不降级重发、叫号按未播报 INTERRUPTED 结算）；
+    - 已进入传输后超时/异常/缺号仍返回 `(False, "UNCONFIRMED")`，由上层按已受理不明留票或补停。
+    """
+
+    def cancel_scope(self, is_cancelled: Callable[[], bool]) -> AbstractContextManager[None]: ...
 
 
 @runtime_checkable
@@ -104,6 +127,26 @@ class RobotSafetyPort(Protocol):
 
 
 @runtime_checkable
+class SafetySnapshotPort(Protocol):
+    """吴鑫（src/adapters/）安全端口扩展协议（P0-01 / P0-R01 / P1-R19 / P1-R20）。
+
+    等价边界：
+    - 可与 PR #41 属性 `pending_software_estop_id`、`pending_hardware_estop_id`、
+      `acknowledge_hardware_estop(event_id) -> bool` 共同使用或由快照字段等价承载；
+    - 仅当端口显式暴露 `has_internal_rate_limit is True`（单调时钟 >= 5s 实测保证）时，
+      编排层才免除本地 HDS 频控；禁止仅以方法存在或私有属性 `_hds_gate` 推定已限频。
+    """
+
+    def get_safety_snapshot(self) -> SafetySnapshot:
+        """返回当次受控安全快照（必填 healthy / emergency_state / snapshot_seq>=1）。"""
+        ...
+
+    def acknowledge_critical_alerts(self, snapshot_seq: int) -> bool | None:
+        """仅当本轮处置者核清全部本地停机责任后确认消费 <= snapshot_seq 的瞬时告警；返回 False 或抛异常视为 ACK 未确认。"""
+        ...
+
+
+@runtime_checkable
 class SignalSourcePort(Protocol):
     """吴鑫（src/adapters/）：隔离测试/模拟信号灯状态源。"""
 
@@ -118,6 +161,17 @@ class HallKnowledgePort(Protocol):
 
 
 @runtime_checkable
+class HallKnowledgeSitePort(Protocol):
+    """汪佩琦（src/hall_service/）可选站点隔离与正式准入扩展协议（P0-R09 / P1-10 / P1-R16）。"""
+
+    def supports_site(self, site_id: str) -> bool: ...
+    def query_approved_kb_for_site(
+        self, req: HallQueryRequest, threshold: float, *, site_id: str
+    ) -> HallQueryResult: ...
+    def health_check(self) -> bool: ...
+
+
+@runtime_checkable
 class QueueCallPort(Protocol):
     """汪佩琦（src/hall_service/）：车管所双源叫号适配器（授权接口 + 人工录入兜底）。"""
 
@@ -125,6 +179,22 @@ class QueueCallPort(Protocol):
     def submit_manual_call(
         self, ticket_no: str, window_id: str, operator_id: str, timestamp_ms: int
     ) -> QueueCallRecord: ...
+
+
+@runtime_checkable
+class QueueAttemptSettlementPort(Protocol):
+    """汪佩琦（src/hall_service/）叫号唯一结算扩展协议（P1-10 / P1-13）：认领、播报与回执结算对齐。"""
+
+    def track_attempt(self, *args: Any, **kwargs: Any) -> AbstractContextManager[Any]: ...
+    def claim_manual_call(self, manual_call: QueueCallRecord) -> QueueCallRecord | None: ...
+    def finish_attempt(
+        self,
+        attempt: Any,
+        retry_reason: str | None = None,
+        *,
+        receipt_confirmed: bool = False,
+        audit_event_id: str | None = None,
+    ) -> None: ...
 
 
 @runtime_checkable
