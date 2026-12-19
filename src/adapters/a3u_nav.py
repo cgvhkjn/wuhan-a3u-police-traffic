@@ -182,7 +182,14 @@ class A3UNavAdapter:
                 return False, ""  # 本次明确未发送
             self._submitting = True
         try:
-            resp = self._client.post_json(url, payload)
+            try:
+                resp = self._client.post_json(url, payload)
+            except Exception:
+                # 请求可能已经送达。先锁住后续派发，再交由编排记录 UNCONFIRMED。
+                with self._lock:
+                    self._unknown_submission = True
+                logger.exception("导航提交异常，禁止重派，请人工核对设备状态")
+                return True, ""
             state = resp.data.get("state") if resp.ok is True else None
             if state == "CommonState_FAILED":
                 return False, ""

@@ -784,7 +784,11 @@ def test_a3u_safety_fail_closed_on_hds_disconnect_blocks_self_check():
     assert safety.trigger_software_estop()
     assert safety.release_software_estop()
     safety.update_ros_emergency_state(EmergencyState())
-    assert orch.confirm_recovery("op_wx", "HDS 通信已恢复", now_ms=16_000) is True
+    recovery = {}
+    if hasattr(orch, "pending_recovery_event_id"):
+        assert orch.pending_recovery_event_id
+        recovery["event_id"] = orch.pending_recovery_event_id
+    assert orch.confirm_recovery("op_wx", "HDS 通信已恢复", now_ms=16_000, **recovery) is True
     report_ok = orch.run_self_check(now_ms=16_500, operator_id="op_wx")
     assert report_ok.passed is True
     assert safety.hds_available is True
@@ -2237,7 +2241,9 @@ def test_p1_06_publicity_unknown_receipt_never_replays(assets, site, online, tim
     result = orch.handle_traffic_publicity_step(10000)
     assert not result.executed
     assert result.receipt.motion_accepted and not result.receipt.audio_accepted
-    assert ports["audit"].order[-1].result == "PARTIAL"
+    # #43 为缺号与超时单独记录 UNCONFIRMED，旧编排仅区分部分受理。
+    expected = "UNCONFIRMED" if hasattr(orch, "pending_recovery_event_id") else "PARTIAL"
+    assert ports["audit"].order[-1].result == expected
     assert orch.executor.active_trace_id == "previous"
     assert len(transport.calls) == 2
     assert transport.calls[-1][1].endswith("/PlayTTS" if online else "/PlayMediaFile")

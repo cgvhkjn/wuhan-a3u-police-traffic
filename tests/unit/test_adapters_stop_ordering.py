@@ -253,6 +253,89 @@ def test_unknown_survives_successful_software_stop():
     assert registered == [(101, 2)]
 
 
+def test_initial_snapshot_contract():
+    from contracts import models
+
+    d = Device()
+    snap = d.port.peek_safety_snapshot()
+    assert type(snap.snapshot_seq) is int and snap.snapshot_seq == 1
+    assert not snap.healthy and not d.calls
+    assert snap == d.port.peek_safety_snapshot()
+    if hasattr(models, "SafetySnapshot"):
+        assert isinstance(snap, models.SafetySnapshot)
+        models.SafetySnapshot.model_validate(snap.model_dump())
+
+
+def test_port_declares_hds_gate():
+    d = Device()
+    assert d.port.has_internal_rate_limit is True
+    for d.now in (0, 4.999, 5):
+        assert d.port.get_safety_snapshot().hds_rate_limited is True
+    assert d.calls == [(0, "HDS"), (5, "HDS")]
+
+
+@pytest.mark.parametrize("pose_first", [True, False])
+def test_nav_post_exception_latches_unknown(monkeypatch, pose_first):
+    client = AimDKRpcClient()
+    calls = []
+
+    def fail(url, payload):
+        calls.append(url)
+        raise RuntimeError("lost after send")
+
+    monkeypatch.setattr(client, "post_json", fail)
+    nav = A3UNavAdapter(rpc_client=client)
+
+    def goal():
+        return nav.navigate_to_goal(1, 7)
+
+    def pose():
+        return nav.navigate_to_pose2d(1, 0, 0, 0)
+
+    for submit in ((pose, goal) if pose_first else (goal, pose)):
+        assert submit() == (True, "")
+    assert len(calls) == 1 and not nav.last_task_id
+
+
+@pytest.mark.parametrize("raises", [False, True])
+def test_compensating_stop_blocks_ack(monkeypatch, raises):
+    d = Device()
+    original = d.port._send_estop_command
+
+    def send(enabled):
+        if not enabled:
+            assert original(False)
+            d.port.update_ros_emergency_state(EmergencyState(wired_emergency_stop=True))
+            return True
+        d.entered.set()
+        assert d.resume.wait(3)
+        if raises:
+            raise RuntimeError("lost stop response")
+        return True
+
+    monkeypatch.setattr(d.port, "_send_estop_command", send)
+    with ThreadPoolExecutor(1) as pool:
+        release = pool.submit(d.port.release_software_estop)
+        try:
+            assert d.entered.wait(2)
+            event = d.port.pending_hardware_estop_id
+            seq = d.port.peek_safety_snapshot().snapshot_seq
+            assert event and d.port.acknowledge_hardware_estop(event) is False
+            assert d.port.acknowledge_critical_alerts(seq) is False
+        finally:
+            d.resume.set()
+        if raises:
+            with pytest.raises(RuntimeError):
+                release.result(2)
+        else:
+            assert release.result(2) is False
+    assert d.port.pending_hardware_estop_id == event
+    assert d.port.peek_safety_snapshot().emergency_state.software_emergency_stop
+    monkeypatch.setattr(d.port, "_send_estop_command", original)
+    assert d.port.trigger_software_estop()
+    assert d.port.acknowledge_hardware_estop(event)
+
+
 def test_cache_guard_and_hds_boundary():
     d = Device()
     orch, _ = build_scenario_orchestrator(port_overrides={"safety": d.port})

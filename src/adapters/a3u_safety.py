@@ -16,7 +16,7 @@ import time
 import uuid
 from typing import Any, Callable
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 
 from contracts import models
 from contracts.models import (
@@ -67,19 +67,31 @@ def is_blocking_alert(alert: HDSAlert) -> bool:
 class AdapterSnapshot(getattr(models, "SafetySnapshot", BaseModel)):
     """#43 有公共快照时继承它，旧主干仍可独立使用。所有字段必须显式填写。"""
 
+    model_config = ConfigDict(extra="forbid")
     healthy: bool
     emergency_state: EmergencyState
     active_alerts: list[HDSAlert]
     pending_critical_alerts: list[HDSAlert]
-    snapshot_seq: int
+    snapshot_seq: int = Field(strict=True, ge=1)
     hds_rate_limited: bool
-    risk_version: int
-    hardware_event_id: str | None
-    software_event_id: str | None
+    risk_version: int = Field(exclude=True)
+    hw_event_id: str | None
+    sw_event_id: str | None
+
+    # 旧调用者只读别名，不向 #43 的严格契约序列化额外字段。
+    @property
+    def hardware_event_id(self) -> str | None:
+        return self.hw_event_id
+
+    @property
+    def software_event_id(self) -> str | None:
+        return self.sw_event_id
 
 
 class A3USafetyAdapter:
     """AimDK V3.3 急停与 HDS 健康诊断真机适配器（对应 RobotSafetyPort）。"""
+
+    has_internal_rate_limit = True
 
     def __init__(
         self,
@@ -127,8 +139,10 @@ class A3USafetyAdapter:
         self._ros_emergency_state: EmergencyState | None = None
         self._ros_state_updated_at: float | None = None
         self._software_estop_latched: bool = False
-        self._seq = 0
-        self._acked_seq = 0
+        self._seq = 1
+        # 快照消费与通道处置分开。旧端口只读 get_active_alerts，不积累快照回执。
+        self._unacked: dict[tuple[str, AlertLevel, str], tuple[int, HDSAlert]] = {}
+        self._snapshot_consumer = False
         self._risk_version = 0
         self._release_handoff: RpcHandoff | None = None
         self._stop_inflight = 0
@@ -267,9 +281,15 @@ class A3USafetyAdapter:
                 conflict = not self._can_release_locked(epoch)
                 self._invalidate_release_locked()
                 self._release_pending = bool(accepted and not conflict)
+                if conflict:
+                    self._stop_inflight += 1
             if conflict:
                 # 迟到的 False 可能覆盖 True。补停不确认任何 HDS 事件，也不证明物理停机。
-                confirmed = self._send_estop_command(True)
+                try:
+                    confirmed = self._send_estop_command(True)
+                finally:
+                    with self._lock:
+                        self._stop_inflight -= 1
                 logger.error("解除与新风险交错，维持锁定，请人工核验。补停回执=%s", confirmed)
                 return False
             if not accepted:
@@ -443,29 +463,38 @@ class A3USafetyAdapter:
     def peek_safety_snapshot(self) -> AdapterSnapshot:
         """原子读缓存，不查询设备。序号在同一个适配器实例内可比较。"""
         with self._lock:
+            if not self._snapshot_consumer:
+                self._snapshot_consumer = True
+                self._unacked = {k: (self._seq, a) for k, a in self._pending_alerts.items()}
+            pending = {k: alert for k, (_, alert) in self._unacked.items()}
+            pending.update(self._pending_alerts)
             return AdapterSnapshot(
                 healthy=self._monitor_healthy_locked(),
                 emergency_state=self._emergency_locked(),
                 active_alerts=[a.model_copy() for a in self._cached_alerts],
-                pending_critical_alerts=[a.model_copy() for a in self._pending_alerts.values()],
+                pending_critical_alerts=[a.model_copy() for a in pending.values()],
                 snapshot_seq=self._seq, hds_rate_limited=True, risk_version=self._risk_version,
-                hardware_event_id=self._hardware_event, software_event_id=self._software_event,
+                hw_event_id=self._hardware_event, sw_event_id=self._software_event,
             )
 
     def get_safety_snapshot(self) -> AdapterSnapshot:
         self.get_active_alerts()
         return self.peek_safety_snapshot()
 
-    def acknowledge_critical_alerts(self, snapshot_seq: int) -> None:
+    def acknowledge_critical_alerts(self, snapshot_seq: int) -> bool:
         """通用 ACK 不代表各通道停妥。硬停另需按事件号确认，H1 另需急停成功。"""
         with self._lock:
             if (
-                type(snapshot_seq) is not int or snapshot_seq != self._seq
-                or self._stop_inflight or snapshot_seq <= self._acked_seq
+                type(snapshot_seq) is not int or not 1 <= snapshot_seq <= self._seq
+                or self._stop_inflight
             ):
-                return
-            self._acked_seq = snapshot_seq
-            self._discard_confirmed_locked()
+                return False
+            consumed = [k for k, (seq, _) in self._unacked.items() if seq <= snapshot_seq]
+            for key in consumed:
+                del self._unacked[key]
+            if consumed:
+                self._seq += 1
+            return True
 
     def get_active_alerts(self) -> list[HDSAlert]:
         """读取当前与未处置的告警，健康探测和业务检查共用同一个 0.2 Hz 门控。"""
@@ -511,11 +540,16 @@ class A3USafetyAdapter:
                 self._hardware_event = uuid.uuid4().hex
             if alert.level == AlertLevel.H1_FATAL:
                 need_software = True
-            if key not in self._pending_alerts and len(self._pending_alerts) >= _MAX_PENDING_ALERTS:
+            if (
+                key not in self._pending_alerts and len(self._pending_alerts) >= _MAX_PENDING_ALERTS
+                or key not in self._unacked and len(self._unacked) >= _MAX_PENDING_ALERTS
+            ):
                 # 容量不足时保留已有证据并要求主动停机，绝不按正常状态放行。
                 new_failure = True
             else:
                 self._pending_alerts[key] = alert
+                if self._snapshot_consumer:
+                    self._unacked[key] = (self._seq, alert)
 
         if new_failure:
             self._monitor_pending = True

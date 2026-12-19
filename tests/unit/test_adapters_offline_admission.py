@@ -89,6 +89,7 @@ def _orch(site, bundle, audit, **ports):
     kb = ports.setdefault("hall_kb_port", FakeHallKnowledgePort())
     kb.site_id = _config(site).site_id
     kb.supports_site = lambda site_id: site_id == kb.site_id
+    kb.site_doc_count = lambda site_id: int(kb.supports_site(site_id))  # 仅模拟本站一条审核记录
     actions = {
         key: unit.model_copy(update={"approved_by": "TEST_ONLY_IN_MEMORY"})
         for key, unit in load_approved_actions(APPROVED_ACTIONS_YAML).items()
