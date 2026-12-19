@@ -222,7 +222,7 @@ def test_realtime_drift_overrun_reanchor_and_interrupt_safe_shutdown(tmp_path: P
 
 
 def test_port_exceptions_batched_audit_readonly_lamp_and_partial_rejection(
-    tmp_path: Path,
+    tmp_path: Path, cycle_clock,
 ):
     """验证端口异常计入 unexpected_failures、SQLite 分批补传清空、只读灯源与动作拒绝识别。"""
 
@@ -250,12 +250,8 @@ def test_port_exceptions_batched_audit_readonly_lamp_and_partial_rejection(
             return SignalLampState(phase=LampPhase.RED, timestamp_ms=1_000_000_000)
 
     class _DynamicReadOnlySignal:
-        def __init__(self) -> None:
-            self.now_ms = 1_000_000
-
         def get_latest_lamp_state(self) -> SignalLampState:
-            self.now_ms += 10_000
-            return SignalLampState(phase=LampPhase.RED, timestamp_ms=self.now_ms - 100)
+            return SignalLampState(phase=LampPhase.RED, timestamp_ms=cycle_clock() - 100)
 
     # 1) KB 异常被捕获记录、分批审计终态清空为 0、只读灯源不误记故障周期
     ckpt = tmp_path / "flaky_ckpt.json"
@@ -574,16 +570,14 @@ def test_critical2_per_channel_shutdown_on_hal_error_and_false_receipt(tmp_path:
     nav_a = FakeNavPort()
     ckpt_a = tmp_path / "crit2_hal_crash.json"
 
-    poll_count = {"n": 0}
     orig_safety = FakeSafetyPort()
     orig_get_emg = orig_safety.get_emergency_state
 
     before_interrupt = []
 
     def _interrupt_after_patrol():
-        poll_count["n"] += 1
-        # 第 45 周期已派发巡逻，快照将运行期补偿与退出复位分开。
-        if poll_count["n"] == 47:
+        # 监控还会在提交前复查。以巡逻实际在途为中断条件，避免依赖读取次数。
+        if nav_a.active_tasks:
             before_interrupt.append(
                 (list(motion_a.resets), list(motion_a.played), set(nav_a.active_tasks))
             )
@@ -613,9 +607,10 @@ def test_critical2_per_channel_shutdown_on_hal_error_and_false_receipt(tmp_path:
     assert len(played) == len(audio_a.media_calls)
     # 按契约版本选择期望值，不根据已发生的复位次数推断所测行为。
     if hasattr(SyncExecutionReceipt, "compensation_reset_ok"):
-        assert compensations == [motion_id for motion_id, _ in played]
+        expected = [motion_id for motion_id, _ in played]
+        assert compensations == motion_a.resets[:-1] == expected
         # 已补偿的动作无活跃 ID，HAL 超时仍须恰好执行一次通用复位。
-        assert motion_a.resets == [*compensations, ""]
+        assert motion_a.resets[-1:] == [""]
     else:
         # 旧执行器保留最后一次已受理的动作，退出时必须按该 ID 恰好复位一次。
         assert compensations == []
@@ -670,6 +665,8 @@ def test_critical2_per_channel_shutdown_on_hal_error_and_false_receipt(tmp_path:
     assert ckpt_b_data["shutdown_status"]["channels"]["motion"] == "failed"
     assert ckpt_b_data["shutdown_status"]["all_stopped"] is False
     assert evaluate_soak_acceptance(s_b) != []
+    with patch("tests.soak.soak_runner.run_soak_test", return_value=s_b):
+        assert soak_cli_main(["--hours", "0.1"]) == 2
 
 
 def test_high2_unified_teardown_on_pending_count_error_final_sync_interrupt_and_disk_denied(
@@ -878,7 +875,7 @@ def test_high5_site_patrol_config_advances_waypoints_and_cleans_up_on_exit():
     assert evaluate_soak_acceptance(s_fail) != []
 
 
-def test_high3_partial_execution_busy_guard_and_receipt_duration_without_order():
+def test_high3_partial_execution_busy_guard_and_receipt_duration_without_order(cycle_clock):
     """回归 High-3 与 Medium-3：部分接受保留占用（>=6000ms），无 .order 按 receipt 取时长。"""
     # 1) 15s、5s 步长，6s 动作接受但音频拒绝 -> 仅下发 2 次，相邻间隔 >= 6000ms
     class _RejectMediaAudio(FakeAudioPort):
@@ -929,13 +926,8 @@ def test_high3_partial_execution_busy_guard_and_receipt_duration_without_order()
 
     # 2) 只读绿灯源 + 无 .order 审计端口 + 未使用 20s 红灯动作 -> 60s/10s 步长精确执行 6 次
     class _ReadOnlyGreenSignal:
-        def __init__(self) -> None:
-            self._step = 0
-
         def get_latest_lamp_state(self) -> SignalLampState:
-            self._step += 1
-            ts = 1_000_000 + self._step * 10_000 - 100
-            return SignalLampState(phase=LampPhase.GREEN, timestamp_ms=ts)
+            return SignalLampState(phase=LampPhase.GREEN, timestamp_ms=cycle_clock() - 100)
 
     class _OrderlessAuditPort:
         def __init__(self) -> None:

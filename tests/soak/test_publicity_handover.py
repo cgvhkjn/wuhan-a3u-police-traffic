@@ -101,6 +101,7 @@ def test_reminder_before_prior_receipt_is_unknown(monkeypatch):
     receipt = run.remind(10500)
     assert receipt["motion_triggered"] and receipt["audio_triggered"]
     assert run.stop(15000) == (0, 6000)
+    assert run.stop(16000) == (0, 6000)
 
 
 def test_uncertain_replacement_is_not_known_worken(monkeypatch):

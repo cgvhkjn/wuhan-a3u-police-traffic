@@ -124,36 +124,35 @@ def test_virtual_reminder_follows_publicity_receipt(config):
     skew = publicity[29].metadata["start_skew_ms"]
     assert skew == 220
     assert publicity[29].timestamp_ms + skew <= reminder.timestamp_ms < publicity[30].timestamp_ms
+    (timing,) = [e for e in audit.order if e.category == "traffic_timing_recommendation"]
+    assert reminder.timestamp_ms < timing.timestamp_ms < publicity[30].timestamp_ms
     assert summary.unknown_duration_ms == 0
     assert not evaluate_soak_acceptance(summary)
 
 
-def test_missing_planned_faults_reject_acceptance(config):
+def test_missing_planned_faults_reject_acceptance(config, cycle_clock):
     class ReadOnlySignal:
-        now = 1_000_000
-
         def get_latest_lamp_state(self):
-            self.now += 10_000
-            return SignalLampState(phase=LampPhase.RED, timestamp_ms=self.now - 100)
+            return SignalLampState(phase=LampPhase.RED, timestamp_ms=cycle_clock() - 100)
 
     config = replace(config, duration_sec=3600, inject_planned_faults=True)
     summary = run_soak_test(config, ports={"signal": ReadOnlySignal()})
     assert summary.fault_count == 0 and summary.unsupported_fault_injections == 2
     assert "unsupported_fault_injections=2" in evaluate_soak_acceptance(summary)
-    assert not evaluate_soak_acceptance(run_soak_test(config))
+    assert summary.unexpected_failures == 0
+    normal = run_soak_test(config)
+    assert normal.unknown_duration_ms == 0 and normal.confirmed_faults == 2
+    assert not evaluate_soak_acceptance(normal)
 
 
-def test_readonly_property_uses_actual_signal_without_faking_faults(config):
+def test_readonly_property_uses_actual_signal_without_faking_faults(config, cycle_clock):
     class ReadOnly:
-        now = 1_000_000
-
         @property
         def lamp(self):
             raise AssertionError("不可通过读取属性探测可写性")
 
         def get_latest_lamp_state(self):
-            self.now += 10_000
-            return SignalLampState(phase=LampPhase.GREEN, timestamp_ms=self.now - 100)
+            return SignalLampState(phase=LampPhase.GREEN, timestamp_ms=cycle_clock() - 100)
 
     audit = FakeAuditLogPort()
     summary = run_soak_test(
