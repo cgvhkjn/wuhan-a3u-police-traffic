@@ -9,7 +9,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import Any, Callable
 
 from contracts.models import AimDKEndpointsConfig
 from .rpc_client import AimDKRpcClient
@@ -29,6 +29,7 @@ class A3UMotionAdapter:
         rpc_client: AimDKRpcClient | None = None,
         mc_action_rpc_port: int = 56322,
         require_motion_mode_for_health: bool = False,
+        media_guard: Callable[[str], bool] | None = None,
     ) -> None:
         """初始化动作适配器。
 
@@ -43,6 +44,7 @@ class A3UMotionAdapter:
         self._mc_action_rpc_port = int(mc_action_rpc_port)
         self._require_motion_mode = bool(require_motion_mode_for_health)
         self._last_motion_id: str = ""
+        self._media_guard = media_guard
 
         self._send_motion_url = (
             f"http://{self._endpoints.mdu_ip}:{self._endpoints.motion_rpc_port}"
@@ -64,6 +66,8 @@ class A3UMotionAdapter:
             logger.warning("拒绝非法动作请求: motion_id=%r, duration_ms=%r", motion_id, duration_ms)
             return False
 
+        if self._media_guard and not self._media_guard(normalized_id):
+            return False
         payload: dict[str, Any] = {
             "motion_id": normalized_id,
             "duration_ms": int(duration_ms),

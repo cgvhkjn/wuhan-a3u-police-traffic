@@ -100,7 +100,7 @@ def assets(tmp_path):
         "test", "fallback",
     ):
         (tmp_path / f"{stem}.pcm").write_bytes(bytes(32))
-    return OfflineSpeechAdapter(tmp_path, synthesize=lambda _: bytes(32))
+    return OfflineSpeechAdapter(tmp_path, synthesize=lambda _: bytes(32), simulation_only=True)
 
 
 def test_all_adapters_satisfy_runtime_checkable_protocols():
@@ -702,6 +702,11 @@ def test_a3u_safety_fail_closed_on_hds_disconnect_blocks_self_check():
     hds_online = False
 
     def handler(method: str, url: str, payload: dict[str, Any] | None) -> RpcResponse:
+        # 新编排失联后立即停音和复位，单独确认两条通道，避免混入停机失败。
+        if url.endswith("/SendMotionCommand") and payload.get("cmd_reset") is True:
+            return RpcResponse(True, 200, {"state": "CommonState_SUCCESS"})
+        if url.endswith("/StopPlay"):
+            return RpcResponse(True, 200, {"is_success": True})
         if url.endswith("/SetEmergencyCommand"):
             return RpcResponse(True, 200, {"state": "CommonState_SUCCESS"})
         if url.endswith("/rpc/aimdk.protocol.MotionControlActionService/GetAction"):
@@ -756,6 +761,7 @@ def test_a3u_safety_fail_closed_on_hds_disconnect_blocks_self_check():
         audit_port=FakeAuditLogPort(),
     )
 
+    assert orch.config.mode == "simulation"
     # HDS 断连时，即使 motion/audio/nav 全健康，整体自检必须 FAIL
     em_down = safety.get_emergency_state()
     assert em_down.is_triggered is True
@@ -765,7 +771,11 @@ def test_a3u_safety_fail_closed_on_hds_disconnect_blocks_self_check():
     report_fail = orch.run_self_check(now_ms=10_000, operator_id="op_wx")
     assert report_fail.passed is False
     assert report_fail.checks["estop_clear"] is False
-    assert orch.scene == SceneMode.FAULT
+    if hasattr(orch, "get_business_readiness"):
+        assert orch.scene == SceneMode.ESTOP
+        assert orch.control_owner.name == "HUMAN"
+    else:
+        assert orch.scene == SceneMode.FAULT
 
     # 恢复 HDS 并推进满 5.0 s 门控后，人工恢复并重新自检通过
     hds_online = True
@@ -774,7 +784,11 @@ def test_a3u_safety_fail_closed_on_hds_disconnect_blocks_self_check():
     assert safety.trigger_software_estop()
     assert safety.release_software_estop()
     safety.update_ros_emergency_state(EmergencyState())
-    assert orch.confirm_recovery("op_wx", "HDS 通信已恢复", now_ms=16_000) is True
+    recovery = {}
+    if hasattr(orch, "pending_recovery_event_id"):
+        assert orch.pending_recovery_event_id
+        recovery["event_id"] = orch.pending_recovery_event_id
+    assert orch.confirm_recovery("op_wx", "HDS 通信已恢复", now_ms=16_000, **recovery) is True
     report_ok = orch.run_self_check(now_ms=16_500, operator_id="op_wx")
     assert report_ok.passed is True
     assert safety.hds_available is True
@@ -1111,6 +1125,9 @@ def test_safety_expired_ros_estop_hands_off_to_hds_and_health_check_no_tcp_leak(
     assert safety.trigger_software_estop()
     hds_mode = "healthy"
     clock.advance(6.0)
+    # ROS 过期后由 HDS 核验当前状态，但不能丢弃此前未交付的上升沿。
+    assert not safety.release_software_estop()
+    assert safety.acknowledge_hardware_estop(safety.pending_hardware_estop_id)
     assert safety.release_software_estop()
     assert safety.get_emergency_state().software_emergency_stop
     clock.advance(5)
@@ -1460,19 +1477,23 @@ def test_release_does_not_accept_pre_ack_hds_query():
 def test_nav_requires_valid_server_task_id_without_retry():
     """已受理但缺有效编号时保留受理标记，不登记、不重发、不覆盖已知任务。"""
     maximum = 2**64 - 1
-    data = {"state": "CommonState_SUCCESS", "task_id": maximum}
-    transport = _StubTransport(lambda *_: RpcResponse(ok=True, status_code=200, data=data))
-    nav = A3UNavAdapter(rpc_client=AimDKRpcClient(transport=transport))
-    assert nav.navigate_to_goal(1, 2) == (True, str(maximum))
-    del data["task_id"]
-    assert nav.navigate_to_goal(1, 2) == (True, "")
-    assert nav.navigate_to_goal(1, 2, task_id=42) == (True, "")
+    # 每个无效回执使用独立设备，保证每一项都真正经过传输和解析。
     bad_ids = [None, False, True, -1, 0, "0", " ", "١٢", "+3", 4.2, [], {}, 2**64, "7" * 5000]
-    for bad in bad_ids:
-        data["task_id"] = bad
-        assert nav.navigate_to_pose2d(1, 0, 0, 0) == (True, "")
+    for index, bad in enumerate([None, None, *bad_ids]):
+        data = {"state": "CommonState_SUCCESS", "task_id": maximum}
+        transport = _StubTransport(lambda *_: RpcResponse(ok=True, status_code=200, data=data))
+        nav = A3UNavAdapter(rpc_client=AimDKRpcClient(transport=transport))
+        assert nav.navigate_to_goal(1, 2) == (True, str(maximum))
+        if index < 2:
+            del data["task_id"]
+            assert nav.navigate_to_goal(1, 2, task_id=42 if index else 0) == (True, "")
+        else:
+            data["task_id"] = bad
+            assert nav.navigate_to_pose2d(1, 0, 0, 0) == (True, "")
         assert nav.last_task_id == str(maximum)
-    assert len(transport.calls) == len(bad_ids) + 3
+        assert len(transport.calls) == 2
+        assert nav.navigate_to_goal(1, 3) == (True, "")
+        assert len(transport.calls) == 2
 
 
 def test_audio_rejects_non_boolean_flags_and_preserves_unconfirmed_receipts(assets):
@@ -1955,7 +1976,11 @@ def test_normal_ros_cannot_mask_offline_hds(site, startup):
     safety.update_ros_emergency_state(EmergencyState())
     if startup:
         assert not orch.run_self_check(10000, "op").passed
-        assert orch.scene == SceneMode.FAULT
+        if hasattr(orch, "get_business_readiness"):
+            assert orch.scene == SceneMode.ESTOP
+            assert orch.control_owner.name == "HUMAN"
+        else:
+            assert orch.scene == SceneMode.FAULT
     else:
         assert not orch.confirm_recovery("op", "核验离线", 15000)
         assert orch.control_owner.name == "HUMAN"
@@ -2216,7 +2241,9 @@ def test_p1_06_publicity_unknown_receipt_never_replays(assets, site, online, tim
     result = orch.handle_traffic_publicity_step(10000)
     assert not result.executed
     assert result.receipt.motion_accepted and not result.receipt.audio_accepted
-    assert ports["audit"].order[-1].result == "PARTIAL"
+    # #43 为缺号与超时单独记录 UNCONFIRMED，旧编排仅区分部分受理。
+    expected = "UNCONFIRMED" if hasattr(orch, "pending_recovery_event_id") else "PARTIAL"
+    assert ports["audit"].order[-1].result == expected
     assert orch.executor.active_trace_id == "previous"
     assert len(transport.calls) == 2
     assert transport.calls[-1][1].endswith("/PlayTTS" if online else "/PlayMediaFile")

@@ -61,8 +61,12 @@ class A3UNavAdapter:
             self._guard.nav_poll_interval_sec,
             monotonic_fn=monotonic_fn,
         )
+        self._state_gate.bind(self._client, self._get_state_url, 1.000001)
         self._lock = threading.Lock()
         self._last_task_id: str = ""
+        self._submitting = False
+        self._unknown_submission = False
+        self._pending_cancels: set[str] = set()
         self._cached_states: OrderedDict[str, NavTaskState] = OrderedDict()
         self._pending_polls: dict[str, object] = {}
         self._latest_probe: object | None = None
@@ -79,7 +83,7 @@ class A3UNavAdapter:
         target_id: int,
         task_id: int = 0,
     ) -> tuple[bool, str]:
-        """下发到点导航任务（task_id=0 由 PNC 自动分配），返回受理标记与任务号，受理但空号须人工核对。"""
+        """下发到点导航任务（task_id=0 由 PNC 自动分配），返回受理标记与任务号，真值配空号表示结果未知、须人工核对。"""
         payload: dict[str, Any] = {
             "task_id": int(task_id),
             "map_id": int(map_id),
@@ -97,7 +101,7 @@ class A3UNavAdapter:
         angle: float,
         task_id: int = 0,
     ) -> tuple[bool, str]:
-        """下发 2D 位姿导航任务（长度单位 m，角度单位 rad），返回受理标记与任务号，受理但空号须人工核对。"""
+        """下发 2D 位姿导航任务（长度单位 m，角度单位 rad），返回受理标记与任务号，真值配空号表示结果未知、须人工核对。"""
         payload: dict[str, Any] = {
             "task_id": int(task_id),
             "map_id": int(map_id),
@@ -155,7 +159,7 @@ class A3UNavAdapter:
         """通过 ActionGetState(task_id=0) 探测 ADU PNC 服务在线状态（遵守 < 1 Hz 门控）。"""
         with self._lock:
             if not self._state_gate.try_acquire():
-                return self._last_health_ok is True
+                return self._state_gate.owns_latest() and self._last_health_ok is True
             token = self._latest_probe = object()
 
         resp = self._client.post_json(self._get_state_url, {"task_id": 0})
@@ -170,23 +174,38 @@ class A3UNavAdapter:
         url: str,
         payload: dict[str, Any],
     ) -> tuple[bool, str]:
-        """只登记有有效编号的受理回执，保留空号供编排层按未确认结算。"""
-        resp = self._client.post_json(url, payload)
-        if not resp.ok:
-            return False, ""
-
-        accepted = resp.data.get("state") == COMMON_STATE_SUCCESS
-        if not accepted:
-            return False, ""
-
-        returned_id = self._parse_task_id(resp.data.get("task_id"))
-        if not returned_id:
-            logger.error("导航可能已受理，回执缺少有效 task_id，请核对设备状态，勿重复下发")
-            return True, ""
+        """沿用编排层三态编码。True 配空号只表示可能受理，禁止重派。"""
         with self._lock:
-            self._last_task_id = returned_id
-            self._remember_task_state_locked(returned_id, NavTaskState.RUNNING)
-        return True, returned_id
+            if self._unknown_submission:
+                return True, ""
+            if self._submitting or self._pending_cancels:
+                return False, ""  # 本次明确未发送
+            self._submitting = True
+        try:
+            try:
+                resp = self._client.post_json(url, payload)
+            except Exception:
+                # 请求可能已经送达。先锁住后续派发，再交由编排记录 UNCONFIRMED。
+                with self._lock:
+                    self._unknown_submission = True
+                logger.exception("导航提交异常，禁止重派，请人工核对设备状态")
+                return True, ""
+            state = resp.data.get("state") if resp.ok is True else None
+            if state == "CommonState_FAILED":
+                return False, ""
+            returned_id = self._parse_task_id(resp.data.get("task_id"))
+            with self._lock:
+                if state != COMMON_STATE_SUCCESS or not returned_id:
+                    # 旧端口没有核销缺号任务的授权接口。不能用软件急停或其他 ID 清除此锁。
+                    self._unknown_submission = True
+                    logger.error("导航提交未确认，禁止重派，请人工核对设备状态")
+                    return True, ""
+                self._last_task_id = returned_id
+                self._remember_task_state_locked(returned_id, NavTaskState.RUNNING)
+                return True, returned_id
+        finally:
+            with self._lock:
+                self._submitting = False
 
     @staticmethod
     def _parse_task_id(value: Any) -> str:
@@ -205,6 +224,13 @@ class A3UNavAdapter:
         key = self._parse_task_id(task_id)
         if not key:
             return False
+        with self._lock:
+            if state == NavTaskState.IDLE:
+                self._pending_cancels.add(key)
+            elif state == NavTaskState.RUNNING and (
+                self._pending_cancels or self._unknown_submission
+            ):
+                return False
         resp = self._client.post_json(url, {"task_id": int(key)})
         if not resp.ok or resp.data.get("state") != COMMON_STATE_SUCCESS:
             return False
@@ -214,8 +240,10 @@ class A3UNavAdapter:
             return False
         with self._lock:
             self._remember_task_state_locked(key, state)
-            if state == NavTaskState.IDLE and self._last_task_id == key:
-                self._last_task_id = ""
+            if state == NavTaskState.IDLE:
+                self._pending_cancels.discard(key)
+                if self._last_task_id == key:
+                    self._last_task_id = ""
         return True
 
     def _remember_task_state_locked(self, key: str, state: NavTaskState) -> None:

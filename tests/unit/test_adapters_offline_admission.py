@@ -1,6 +1,7 @@
 """离线装配、逐文件预检、问答跨站隔离和交付清单核对。只用模拟 RPC 与回环。"""
 
 import threading
+from functools import partial
 import wave
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -12,7 +13,7 @@ from adapters import (
     A3UAudioAdapter,
     AimDKRpcClient,
     HduSpeechClient,
-    OfflineSpeechAdapter,
+    OfflineSpeechAdapter as LocalAssets,
     RpcResponse,
     build_adapters_from_site_config,
     check_hall_inventory,
@@ -29,6 +30,7 @@ from tests.scenarios.helpers import (
     TIMING_PLANS_YAML,
 )
 
+OfflineSpeechAdapter = partial(LocalAssets, simulation_only=True)
 SITES = [SITE_1F_RAMP, SITE_8F_HALL]
 GUIDE = "KB_GUIDE_W03"
 OLD = "hall/KB_GUIDE_W03.pcm"
@@ -60,8 +62,42 @@ def _rpc(calls):
     return AimDKRpcClient(transport=transport)
 
 
+@pytest.fixture
+def start_mock_hardware(request):
+    """仅在内存测试中启动监控器，不修改正式审核配置。"""
+    from orchestrator.runtime import OrchestratorSupervisor
+
+    def start(orch, now):
+        assert orch.config.mode == "hardware"
+        supervisor = OrchestratorSupervisor(orch, now_ms_fn=lambda: now)
+        def finish():
+            supervisor.stop()
+            assert not supervisor.is_running
+
+        request.addfinalizer(finish)
+        report = supervisor.start()
+        assert report.passed, report.details
+        assert supervisor.is_running and supervisor._orch is orch
+        if hasattr(orch, "get_business_readiness"):
+            assert orch.get_business_readiness() == (True, {})
+        return report
+
+    return start
+
+
 def _orch(site, bundle, audit, **ports):
-    with patch("orchestrator.runtime.load_site_config", return_value=_config(site)):
+    kb = ports.setdefault("hall_kb_port", FakeHallKnowledgePort())
+    kb.site_id = _config(site).site_id
+    kb.supports_site = lambda site_id: site_id == kb.site_id
+    kb.site_doc_count = lambda site_id: int(kb.supports_site(site_id))  # 仅模拟本站一条审核记录
+    actions = {
+        key: unit.model_copy(update={"approved_by": "TEST_ONLY_IN_MEMORY"})
+        for key, unit in load_approved_actions(APPROVED_ACTIONS_YAML).items()
+    }
+    with (
+        patch("orchestrator.runtime.load_site_config", return_value=_config(site)),
+        patch("orchestrator.runtime.load_approved_actions", return_value=actions),
+    ):
         return build_orchestrator_from_files(
             site, APPROVED_ACTIONS_YAML, TIMING_PLANS_YAML, audit_port=audit,
             **bundle.as_orchestrator_kwargs(), **ports,
@@ -82,7 +118,7 @@ def test_offline_hardware_without_assets_fails_self_check(site):
 
 
 @pytest.mark.parametrize("site", SITES)
-def test_live_preflight_and_final_recheck(tmp_path, site):
+def test_live_preflight_and_final_recheck(tmp_path, site, start_mock_hardware):
     """服务健康时仍逐文件核对。预检不派发，播放前删除或清空文件仍会被拒绝。"""
     calls = []
     assets = OfflineSpeechAdapter(tmp_path, synthesize=lambda _: bytes(16))
@@ -90,7 +126,7 @@ def test_live_preflight_and_final_recheck(tmp_path, site):
         _config(site), rpc_client=_rpc(calls), offline_speech_port=assets
     )
     audio = bundle.audio_port
-    assert _orch(site, bundle, FakeAuditLogPort()).run_self_check(10000, "op").passed
+    assert start_mock_hardware(_orch(site, bundle, FakeAuditLogPort()), 10000).passed
     calls.clear()
     assert not audio.media_ready(RED)
     (tmp_path / RED).write_bytes(bytes(32))
@@ -100,6 +136,7 @@ def test_live_preflight_and_final_recheck(tmp_path, site):
     assert not audio.play_media_file(RED, "req")[0]
     assert not calls
     (tmp_path / RED).write_bytes(bytes(32))
+    assert audio.action_media_ready("traffic_stop_publicity", RED)
     assert audio.play_media_file(RED, "req") == (True, "req")
     assert calls == ["PlayMediaFile"]
 
@@ -151,8 +188,11 @@ def test_site_switch_rejects_stale_files_and_explicit_paths(tmp_path, hardware):
     for name in (OLD, "legacy.pcm"):
         assert not current.audio_port.play_media_file(name, "hall_qa_stale")[0]
     assert not calls
+    assert current.offline_speech_port.resolve_hall_answer_audio(_answer("D")) == "hall/shared.pcm"
     assert current.audio_port.play_media_file("hall/shared.pcm", "hall_qa_current")[0]
-    assert bind(eight).audio_port.play_media_file(OLD, "hall_qa_restored")[0]
+    restored = bind(eight)
+    assert restored.offline_speech_port.resolve_hall_answer_audio(_answer(GUIDE)) == OLD
+    assert restored.audio_port.play_media_file(OLD, "hall_qa_restored")[0]
     assert original.audio_port.media_ready(OLD)
 
 
@@ -206,7 +246,7 @@ def test_hdu_site_identity_and_authorized_files(tmp_path):
 
 
 @pytest.mark.parametrize("site", SITES)
-def test_muted_hall_keeps_display_only(tmp_path, site):
+def test_muted_hall_keeps_display_only(tmp_path, site, start_mock_hardware):
     """合法静音问答和叫号不发播放或制备请求。"""
     cfg = _config(site)
     calls = []
@@ -221,7 +261,7 @@ def test_muted_hall_keeps_display_only(tmp_path, site):
     )
     orch = _orch(site, bundle, audit, hall_kb_port=kb)
     orch.config.hall_audio_muted = True
-    assert orch.run_self_check(9000, "op").passed
+    assert start_mock_hardware(orch, 9000).passed
     calls.clear()
     orch.handle_hall_query(HallQueryRequest(query_text="窗口", timestamp_ms=10000))
     assert audit.order[-1].metadata["muted"] is True
@@ -271,7 +311,7 @@ def test_stale_window_table_rejected_before_synthesis_or_bind(tmp_path):
 
 
 @pytest.mark.parametrize("site", SITES)
-def test_normal_publicity_still_dispatches_once(tmp_path, site):
+def test_normal_publicity_still_dispatches_once(tmp_path, site, start_mock_hardware):
     """提供真实可读的模拟红灯素材后，两站动作、播放和审计仍正常。"""
     from contracts.models import LampPhase
 
@@ -283,7 +323,7 @@ def test_normal_publicity_still_dispatches_once(tmp_path, site):
     )
     audit = FakeAuditLogPort()
     orch = _orch(site, bundle, audit)
-    assert orch.run_self_check(9000, "op").passed
+    assert start_mock_hardware(orch, 9000).passed
     bundle.signal_port.set_phase(LampPhase.RED, timestamp_ms=10000)
     assert orch.handle_traffic_publicity_step(10100).executed
     assert calls.count("SendMotionCommand") == calls.count("PlayMediaFile") == 1
@@ -330,22 +370,29 @@ def test_all_routes_check_site_even_with_identical_windows(tmp_path, site, other
             assert not _prepare_ticket(port, win)
         rpc = AimDKRpcClient()
         requests = {
-            "/health": {},
-            "/ready": {"name": RED},
-            "/hall": {"matched_doc_ids": ["A"], "needs_human_review": False, "docs": ["A"]},
+            "/health": {"purpose": "health"},
+            "/ready": {"name": RED, "purpose": "action:traffic_stop_publicity", "docs": []},
+            "/hall": {
+                "matched_doc_ids": ["A"], "selected_doc_id": "A", "purpose": "answer",
+                "needs_human_review": False, "docs": ["A"],
+            },
             "/queue": {
                 "ticket": "A109", "window": win.window_id, "label": win.label,
-                "hint": win.direction_hint, "request_id": "a" * 32,
+                "hint": win.direction_hint, "purpose": "queue",
             },
         }
         for route, payload in requests.items():
             for missing in ({}, {"site_id": ""}, {"site_id": wrong.site_id}):
-                reply = rpc.post_json(base + route, {**payload, **missing})
+                data = {**payload, **missing, "request_id": "a" * 32}
+                reply = rpc.post_json(base + route, data)
                 assert reply.ok and reply.data["site_id"] == cfg.site_id
                 assert not reply.data["ready"] and not reply.data["name"]
         synth.assert_not_called()
         for name, allowed in [(RED, True), ("legacy.pcm", False)]:
-            data = {"site_id": cfg.site_id, "name": name}
+            data = {
+                "site_id": cfg.site_id, "name": name, "request_id": "e" * 32,
+                "purpose": "action:traffic_stop_publicity", "docs": [],
+            }
             assert rpc.post_json(base + "/ready", data).data["ready"] is allowed
         current = remote.for_site(cfg)
         assert current.health_check() and current.media_ready(RED)
@@ -365,12 +412,13 @@ def test_missing_or_inconsistent_site_echo_fails_closed(echo):
         op = url.rsplit("/", 1)[-1]
         seen.append((op, payload["site_id"]))
         data = {
-            "ready": True, "name": RED, "purpose": "action:traffic_stop_publicity", "docs": [],
+            **payload, "ready": True, "name": RED, "docs": [],
         }
         if op == "hall":
             data.update(name="a.pcm", docs=["A"], selected_doc_id="A")
         if op == "queue":
-            data.update(name="queue/call_" + "1" * 32 + ".wav", request_id=payload["request_id"])
+            data.update(name=f'queue/call_{payload["request_id"]}.wav')
+        data.pop("site_id")
         if echo is not None:
             data["site_id"] = echo
         return RpcResponse(True, 200, data)
@@ -411,6 +459,7 @@ def test_hall_full_associations_and_final_source(tmp_path, site):
                 wrong = result.model_copy(update={"matched_doc_ids": ids, "selected_doc_id": "A"})
                 assert not port.resolve_hall_answer_audio(wrong)
         data = {
+            "purpose": "answer", "request_id": "c" * 32,
             "site_id": cfg.site_id, "matched_doc_ids": ["B"], "selected_doc_id": "A",
             "docs": ["A", "C"], "needs_human_review": False,
         }
@@ -457,6 +506,7 @@ def test_purpose_isolation_and_queue_grants(tmp_path, hardware):
     assert audio.play_media_file(second, "queue_A109_test")[0]
     assert not audio.play_media_file(second, "queue_A109_repeat")[0]
     for key, unit in actions.items():
+        assert audio.action_media_ready(key, unit.offline_audio_file)
         assert audio.play_media_file(unit.offline_audio_file, f"{key}_test")[0]
     if hardware:
         assert calls == ["PlayMediaFile"] * (len(actions) + 1)
@@ -516,6 +566,7 @@ def test_hdu_ready_requires_current_queue_request(tmp_path):
         def prepare(request_id):
             data = {
                 "site_id": cfg.site_id, "request_id": request_id, "window": win.window_id,
+                "purpose": "queue",
                 "ticket": "A109", "label": win.label, "hint": win.direction_hint,
             }
             reply = rpc.post_json(base + "/queue", data).data
@@ -523,7 +574,9 @@ def test_hdu_ready_requires_current_queue_request(tmp_path):
             return reply["name"]
 
         def ready(name, **fields):
-            data = {"site_id": cfg.site_id, "name": name, **fields}
+            data = {
+                "site_id": cfg.site_id, "name": name, "purpose": "queue", "docs": [], **fields,
+            }
             return rpc.post_json(base + "/ready", data).data["ready"]
 
         first = prepare("a" * 32)
@@ -535,3 +588,39 @@ def test_hdu_ready_requires_current_queue_request(tmp_path):
         assert not ready(first, request_id="a" * 32)
         assert not ready(second, request_id="a" * 32)
         assert ready(second, request_id="b" * 32)
+
+
+@pytest.mark.parametrize("site", SITES)
+@pytest.mark.parametrize("route", ["publicity", "hall", "queue"])
+def test_missing_offline_media_never_sends_tts(tmp_path, site, route, start_mock_hardware):
+    from contracts.models import LampPhase
+
+    calls = []
+    cfg = _config(site)
+    assert cfg.network_mode == "offline_lan"
+    # 自检所需词干齐备，故意缺少票号、窗口、问答和宣传文件。
+    (tmp_path / "clips").mkdir()
+    for stem in ("请", "号办理人前往"):
+        with wave.open(str(tmp_path / "clips" / f"{stem}.wav"), "wb") as writer:
+            writer.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+            writer.writeframes(bytes(16))
+    assets = OfflineSpeechAdapter(tmp_path)
+    bundle = build_adapters_from_site_config(
+        cfg, rpc_client=_rpc(calls), offline_speech_port=assets,
+    )
+    audit = FakeAuditLogPort()
+    orch = _orch(site, bundle, audit)
+    assert start_mock_hardware(orch, 9000).passed
+    calls.clear()
+    if route == "publicity":
+        bundle.signal_port.set_phase(LampPhase.RED, timestamp_ms=10000)
+        assert not orch.handle_traffic_publicity_step(10100).executed
+    elif route == "hall":
+        orch.handle_hall_query(HallQueryRequest(query_text="换证", timestamp_ms=10100))
+    else:
+        record = QueueCallRecord(
+            ticket_no="A109", window_id="W01", source=QueueSource.MANUAL, timestamp_ms=10100
+        )
+        orch.handle_queue_call(10100, record)
+    print(cfg.site_id, route, calls, audit.order[-1].result)
+    assert not {"PlayTTS", "PlayMediaFile", "SendMotionCommand"}.intersection(calls)

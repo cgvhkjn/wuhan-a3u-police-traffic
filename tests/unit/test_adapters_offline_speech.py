@@ -1,6 +1,7 @@
 """离线语音适配回归。素材全部为临时生成的采样值，不访问设备。"""
 
 import threading
+from functools import partial
 import wave
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -11,7 +12,7 @@ from adapters import (
     A3UAudioAdapter,
     AimDKRpcClient,
     HduSpeechClient,
-    OfflineSpeechAdapter,
+    OfflineSpeechAdapter as LocalAssets,
     RpcResponse,
     build_adapters_from_site_config,
     create_hdu_server,
@@ -27,6 +28,7 @@ from tests.scenarios.helpers import (
     TIMING_PLANS_YAML,
 )
 
+OfflineSpeechAdapter = partial(LocalAssets, simulation_only=True)
 CALL = QueueCallRecord(
     ticket_no="A109", window_id="W01", source=QueueSource.MANUAL, timestamp_ms=10000
 )
@@ -90,9 +92,14 @@ def test_concurrent_publication_and_rolling_cleanup(tmp_path):
     with ThreadPoolExecutor(max_workers=4) as pool:
         names = list(pool.map(lambda _: _prepare(assets), range(12)))
     assert all(names) and len(set(names)) == 12
-    latest = _prepare(OfflineSpeechAdapter(tmp_path, keep=3))
+    restarted = OfflineSpeechAdapter(tmp_path, keep=3)
+    latest = _prepare(restarted)
+    assert restarted.media_ready(latest)
     assert not (tmp_path / first).exists()
-    assert fixed.is_file() and assets.media_ready(latest)
+    assert fixed.is_file() and (tmp_path / latest).is_file()
+    with wave.open(str(tmp_path / latest)) as saved:
+        assert saved.getnframes() == 64
+    assert not assets.media_ready(latest)
     assert len(list((tmp_path / "queue").iterdir())) == 4
 
 
