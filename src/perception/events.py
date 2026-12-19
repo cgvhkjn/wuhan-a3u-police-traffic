@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import threading
 from typing import Iterable
 
 from contracts.models import EventType, LampPhase, VisionEvent
@@ -19,10 +20,12 @@ from .calibration import (
     distance_point_to_segment,
     is_wrong_way,
     point_in_polygon,
+    segment_intersects_polygon,
 )
 from .detection import OBSTACLE_LABELS, RIDER_LABELS, TWO_WHEELER_LABELS, VEHICLE_LABELS
 from .types import (
     Detection,
+    LineCrossingMemory,
     TrackState,
     bbox_area,
     bbox_center,
@@ -109,7 +112,9 @@ class EventJudger:
     """基于匿名轨迹、匿名检测与灯态输出疑似线索事件。"""
 
     def __init__(self, scene: SceneConfig, dedup_window_ms: int | None = None) -> None:
-        self.scene = scene
+        self._scene = scene
+        self._binding_lock = threading.Lock()
+        self._owner: object | None = None
         # 显式传入的 dedup_window_ms 已是毫秒，不得再乘 1000；
         # 只有 scene.dedup_window_sec 是秒，需要换算为毫秒。
         self._dedup_window_ms = (
@@ -118,6 +123,21 @@ class EventJudger:
             else int(scene.dedup_window_sec * 1000)
         )
         self._last_emitted: dict[tuple[str, str, str], int] = {}
+
+    @property
+    def scene(self) -> SceneConfig:
+        """事件去重状态不能跨标定复用。"""
+        return self._scene
+
+    def _for_service(self, owner: object) -> EventJudger:
+        """同标定交接只继承去重窗口，另一服务的匿名轨迹编号不能用于去重。"""
+        with self._binding_lock:
+            if self._owner is None or self._owner is owner:
+                self._owner = owner
+                return self
+            local = EventJudger(self.scene, dedup_window_ms=self._dedup_window_ms)
+            local._owner = owner
+            return local
 
     def judge(
         self,
@@ -142,26 +162,28 @@ class EventJudger:
                 None,
             )
             previous_lane = None
+            crossing_lanes = []
             if len(track_points) >= 2:
-                previous_lane = next(
-                    (
-                        candidate
-                        for candidate in self.scene.lanes
-                        if point_in_polygon(track_points[-2], candidate.polygon)
-                    ),
-                    None,
-                )
-            crossing_lane = next(
-                (
-                    candidate
-                    for candidate in (previous_lane, lane)
-                    if candidate is not None
-                    and crossed_line(track_points, candidate.stop_line)
-                ),
-                None,
-            )
+                step = (track_points[-2], track_points[-1])
+                for candidate in self.scene.lanes:
+                    if not segment_intersects_polygon(step, candidate.polygon):
+                        continue
+                    if previous_lane is None and point_in_polygon(step[0], candidate.polygon):
+                        previous_lane = candidate
+                    if candidate.stop_line is None:
+                        continue
+                    # 同一步可能离开主道并穿越支道。每条线独立更新，不能在首个 ROI 停止。
+                    line_key = f"{candidate.roi_id}:{candidate.stop_line!r}"
+                    memory = state.line_crossing_memory.setdefault(line_key, LineCrossingMemory())
+                    if crossed_line(
+                        track_points,
+                        candidate.stop_line,
+                        crossing_memory=memory,
+                        observation_count=state.observation_count,
+                    ):
+                        crossing_lanes.append(candidate)
             zone = self.scene.zone_for(center)
-            event_lane = crossing_lane or lane or previous_lane
+            event_lane = lane or previous_lane
             zone_id = event_lane.roi_id if event_lane else (zone.zone_id if zone else "unzoned")
 
             # 头盔关联：基于头盔自身面积重叠率，回写 state.helmet_seen，
@@ -180,11 +202,7 @@ class EventJudger:
                 point_in_polygon(center, z.polygon) for z in helmet_zones
             )
 
-            # 用运动起点所在车道关联停止线，车辆刚越线离开 ROI 时仍可判定。
-            crossing = crossing_lane is not None
             red_light = lamp_phase == LampPhase.RED
-            line_lane = crossing_lane or lane
-            line_kind = line_lane.stop_line_kind if line_lane else LINE_KIND_SIGNAL_STOP
 
             # 1. 未戴头盔：仅针对骑手/二轮车上乘员/no_helmet 标签。
             if (
@@ -201,19 +219,16 @@ class EventJudger:
             # 2/4. 闯红灯与越线互斥，且区分线类型：
             # - signal_stop：仅红灯期越线报 RED_LIGHT_RUN；绿灯正常通过不报违规。
             # - no_cross：禁越实线/警戒线，任意灯态越线均报 LINE_CROSSING。
-            if crossing and det.label in VEHICLE_LABELS | RIDER_LABELS:
-                if line_kind == LINE_KIND_SIGNAL_STOP:
-                    if red_light:
-                        events.append(
-                            self._emit(
-                                EventType.RED_LIGHT_RUN, zone_id, state, now_ms, det.confidence
-                            )
-                        )
-                else:
+            if det.label in VEHICLE_LABELS | RIDER_LABELS:
+                for crossed_lane in crossing_lanes:
+                    if crossed_lane.stop_line_kind == LINE_KIND_SIGNAL_STOP:
+                        if not red_light:
+                            continue
+                        event_type = EventType.RED_LIGHT_RUN
+                    else:
+                        event_type = EventType.LINE_CROSSING
                     events.append(
-                        self._emit(
-                            EventType.LINE_CROSSING, zone_id, state, now_ms, det.confidence
-                        )
+                        self._emit(event_type, crossed_lane.roi_id, state, now_ms, det.confidence)
                     )
 
             # 3. 逆行：车道许可方向 + 方向余弦约束，限定车辆/骑手类别。
@@ -242,10 +257,10 @@ class EventJudger:
                 det.label in VEHICLE_LABELS
                 and lane
                 and lane.stop_line
-                and not crossing
+                and not crossing_lanes
                 and distance_point_to_segment(center, lane.stop_line)
                 <= self.scene.line_press_tolerance_px
-                and (line_kind == LINE_KIND_NO_CROSS or red_light)
+                and (lane.stop_line_kind == LINE_KIND_NO_CROSS or red_light)
             ):
                 events.append(
                     self._emit(EventType.LINE_PRESSING, zone_id, state, now_ms, det.confidence)

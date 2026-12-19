@@ -30,6 +30,13 @@ orchestrator = build_orchestrator_from_files(
 自行调用 `process_frame()`，避免重复推进。`_queue`、`flow` 由 `RLock` 保护，
 事件队列用有界 `deque(maxlen=2048)`，停机时调用 `close()` 释放 ROS 2 节点。
 
+## 标定、组件交接与帧顺序
+
+- 服务、聚合器和判定器创建后绑定只读标定。站点来源统一去除首尾空白，缺失时保持为空。跨站或同站换标定须新建服务。
+- 同一标定允许在构造或运行时交接组件。首次注入和本服务重复赋值保留实例。其他服务接收 `FlowAggregator` 时复制当时的计数、时间戳和占道解除进度，接收 `EventJudger` 时只继承去重窗口。两端后续写入独立，事件队列和去重记录留在原服务。
+- 外接跟踪器在赋值时核验标定。构造时 `None` 选用默认组件，运行中将 `flow`、`judger` 或 `tracker` 设为 `None` 会抛出 `TypeError` 并保留原实例。
+- 检测可以并行。比最新已处理帧时间戳更小的结果不更新轨迹、事件、聚合或健康状态。取帧抛错、未取到帧或时间戳类型不合法时，快照降级到时间戳 0，此前在途的检测结果也会失效。故障后接收的有效帧处理成功即可恢复。检测异常仍传给该帧调用方。
+
 ## 真机帧源
 
 默认相机为 `/hal/head_stereo_left_fisheye_camera/rgb`（2400×1800 @ 30FPS）。
@@ -76,8 +83,14 @@ orchestrator = build_orchestrator_from_files(
 
 ## 跨点位迁移（04-12）
 
-只替换 `SceneConfig` 中的车道多边形、许可方向、停止线与区域配置，判定逻辑不变。
-`load_scene_config()` 支持 YAML/JSON；点位配置由简浩在 `configs/sites/` 维护。
+使用新 `SceneConfig` 装配 `PerceptionService`。`load_scene_config()` 支持 YAML/JSON，
+点位配置由简浩在 `configs/sites/` 维护。
+
+内置 `SimpleTracker` 在站点或标定变化时自动清除旧轨迹。外接 `TrackerPort` 实例
+首次接入时绑定完整 `SceneConfig`，切换站点或标定时须创建新的跟踪器实例。
+旧服务关闭后，仍存活的跟踪器保留绑定。跨场景装配时会抛出 `ValueError`。
+外接跟踪器须支持 Python 弱引用，这样跟踪器销毁后绑定会自动释放。若实现定义了
+`__slots__` 且基类不支持弱引用，在 `__slots__` 中加入 `"__weakref__"`。
 
 ## 本地测试
 

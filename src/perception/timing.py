@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import time
 from typing import Any
 
 from contracts.models import (
@@ -45,6 +46,7 @@ _RISK_TRIGGER_KEYS = frozenset(
 )
 _RISK_SCORE = 6.0
 _NORMAL_SCORE = 2.0
+_MAX_SNAPSHOT_AGE_MS = 60_000
 
 
 def _plan_matches_intersection(
@@ -134,16 +136,29 @@ class OfflineTimingAdvisor:
                 estimated_queue_reduction_pct=0.0,
             )
 
-        eligible_plans = [
+        intersection_plans = [
             plan for plan in plans if _plan_matches_intersection(snapshot, plan)
         ]
+        eligible_plans = [
+            plan
+            for plan in intersection_plans
+            if any(
+                _period_matches(snapshot.period_label, period)
+                for period in plan.applicable_periods
+            )
+        ]
         if not eligible_plans:
+            reason = (
+                "离线方案路口不匹配"
+                if not intersection_plans
+                else "当前时段没有适用的离线方案"
+            )
             return TimingRecommendation(
                 intersection_id=snapshot.intersection_id,
                 recommended_plan_id="NO_VALID_DATA",
-                recommended_plan_name="方案路口归属不匹配，暂不推荐",
+                recommended_plan_name="无适用离线方案，暂不推荐",
                 rationale=(
-                    "离线方案未通过路口归属双重校验，未生成配时建议与效果估计，"
+                    f"{reason}，未生成配时建议与效果估计，"
                     "请人工复核；仅用于本地模拟验证，禁止接入真实信号控制系统。"
                 ),
                 simulation_only=True,
@@ -186,7 +201,15 @@ class OfflineTimingAdvisor:
         - intersection_id 空白：路口归属无法确认，拒绝输出正常建议；
         - 负值计数：契约 Field(ge=0) 已挡，这里再兜底防止绕过 pydantic 的调用。
         """
-        if snapshot.timestamp_ms <= 0:
+        now_ms = int(time.time() * 1000)
+        age_ms = now_ms - snapshot.timestamp_ms
+        if (
+            snapshot.timestamp_ms <= 0
+            or age_ms < 0
+            or age_ms > _MAX_SNAPSHOT_AGE_MS
+        ):
+            return False
+        if not snapshot.source_site_id or not snapshot.source_site_id.strip():
             return False
         if not snapshot.intersection_id or not snapshot.intersection_id.strip():
             return False

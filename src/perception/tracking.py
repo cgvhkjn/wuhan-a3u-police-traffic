@@ -8,17 +8,49 @@
 
 from __future__ import annotations
 
+import threading
+import weakref
 from typing import Iterable, Protocol
 
 from .anonymity import make_anonymous_track_id
+from .calibration import SceneConfig
 from .types import Detection, TrackState, bbox_iou
 
 
 class TrackerPort(Protocol):
+    """外接实现须支持弱引用，每个实例只接收同一站点及标定的帧。"""
+
     def update(
         self, detections: Iterable[Detection], now_ms: int
     ) -> list[tuple[TrackState, Detection]]:
         """返回本帧完成关联的 (轨迹状态, 检测) 对。"""
+
+
+_external_tracker_scenes: dict[int, tuple[weakref.ReferenceType[TrackerPort], SceneConfig]] = {}
+_external_tracker_lock = threading.RLock()
+
+
+def bind_external_tracker(tracker: TrackerPort, scene: SceneConfig) -> None:
+    """按实例绑定标定，直到跟踪器本身释放。"""
+    key = id(tracker)
+    with _external_tracker_lock:
+        binding = _external_tracker_scenes.get(key)
+        if binding is not None and binding[0]() is tracker:
+            if binding[1] != scene:
+                raise ValueError("外接跟踪器已绑定其他站点或标定，请创建新的跟踪器实例")
+            return
+
+        def forget(reference: weakref.ReferenceType[TrackerPort]) -> None:
+            with _external_tracker_lock:
+                current = _external_tracker_scenes.get(key)
+                if current is not None and current[0] is reference:
+                    del _external_tracker_scenes[key]
+
+        try:
+            reference = weakref.ref(tracker, forget)
+        except TypeError as exc:
+            raise TypeError("外接跟踪器须支持弱引用，使用 __slots__ 时请包含 __weakref__") from exc
+        _external_tracker_scenes[key] = (reference, scene)
 
 
 class SimpleTracker:
@@ -35,6 +67,20 @@ class SimpleTracker:
         self._prefix = id_prefix
         self._tracks: dict[str, TrackState] = {}
         self._counter = 0
+        self._scene: SceneConfig | None = None
+        self._scene_lock = threading.Lock()
+
+    def update_for_scene(
+        self, scene: SceneConfig, detections: Iterable[Detection], now_ms: int
+    ) -> list[tuple[TrackState, Detection]]:
+        """每帧核对标定，避免多个服务交替使用跟踪器时串用旧轨迹。"""
+
+        with self._scene_lock:
+            if self._scene != scene:
+                # 同站点换线也须丢弃旧轨迹及其越线记忆，保留递增的匿名 ID。
+                self._tracks.clear()
+                self._scene = scene
+            return self.update(detections, now_ms)
 
     @property
     def tracks(self) -> dict[str, TrackState]:
