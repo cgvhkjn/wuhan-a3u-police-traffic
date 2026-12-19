@@ -93,37 +93,30 @@ class SceneConfig:
     def __post_init__(self) -> None:
         """拒绝无效阈值字段（V05）；保留 obstruction_min_ms=0 等合法边界。"""
 
-        def invalid(value: Any, low: float, high: float | None = None) -> bool:
-            return value < low or (high is not None and value > high)
-
-        if invalid(self.min_confidence, 0.0, 1.0):
-            raise ValueError("min_confidence 必须在 [0, 1]")
-        if (
-            not isinstance(self.wrong_way_min_points, int)
-            or isinstance(self.wrong_way_min_points, bool)
-            or self.wrong_way_min_points < 2
+        site_id = self.source_site_id.strip() if isinstance(self.source_site_id, str) else ""
+        object.__setattr__(self, "source_site_id", site_id)
+        for name, minimum in (
+            ("wrong_way_min_points", 2),
+            ("obstruction_min_ms", 0),
+            ("stationary_frames_for_obstruction", 2),
+            ("congestion_person_threshold", 1),
         ):
-            raise ValueError("wrong_way_min_points 必须是 >= 2 的整数")
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+                raise ValueError(f"{name} 必须是 >= {minimum} 的整数")
+        for name in ("min_confidence", "wrong_way_min_cos"):
+            value = getattr(self, name)
+            if not _is_finite_number(value) or not 0 <= value <= 1:
+                raise ValueError(f"{name} 必须是 [0, 1] 内的有限数")
+        for name in ("line_press_tolerance_px", "dedup_window_sec"):
+            value = getattr(self, name)
+            if not _is_finite_number(value) or value < 0:
+                raise ValueError(f"{name} 必须是 >= 0 的有限数")
         if (
             not _is_finite_number(self.wrong_way_min_distance_px)
             or self.wrong_way_min_distance_px <= 0
         ):
             raise ValueError("wrong_way_min_distance_px 必须是有限正数（> 0）")
-        if (
-            not _is_finite_number(self.wrong_way_min_cos)
-            or not 0 <= self.wrong_way_min_cos <= 1
-        ):
-            raise ValueError("wrong_way_min_cos 必须是 [0, 1] 内的有限数")
-        if invalid(self.line_press_tolerance_px, 0.0):
-            raise ValueError("line_press_tolerance_px 必须 >= 0")
-        if invalid(self.obstruction_min_ms, 0):
-            raise ValueError("obstruction_min_ms 必须 >= 0")
-        if invalid(self.stationary_frames_for_obstruction, 2):
-            raise ValueError("stationary_frames_for_obstruction 必须 >= 2")
-        if invalid(self.congestion_person_threshold, 1):
-            raise ValueError("congestion_person_threshold 必须 >= 1")
-        if invalid(self.dedup_window_sec, 0.0):
-            raise ValueError("dedup_window_sec 必须 >= 0")
 
     def lane(self, roi_id: str) -> LaneConfig | None:
         return next((lane for lane in self.lanes if lane.roi_id == roi_id), None)
@@ -145,32 +138,9 @@ class SceneConfig:
 
         # 唯一配置入口 (V05)：所有感知阈值统一按 "顶层 -> perception 嵌套 ->
         # 默认值" 解析，避免部分字段只读顶层导致 perception 下的非默认值被丢弃。
-        def cfg(key: str, default: Any, cast: Any) -> Any:
-            if key in raw:
-                value = raw[key]
-            elif key in perception:
-                value = perception[key]
-            else:
-                value = default
-            return cast(value)
-
-        def positive_finite_distance(value: Any) -> float:
-            # 先检查 YAML 原始类型，避免 bool 经 float(True) 变成 1.0。
-            if isinstance(value, bool):
-                raise ValueError(
-                    "wrong_way_min_distance_px 必须是有限正数（> 0）"
-                )
-            try:
-                converted = float(value)
-            except (TypeError, ValueError, OverflowError) as exc:
-                raise ValueError(
-                    "wrong_way_min_distance_px 必须是有限正数（> 0）"
-                ) from exc
-            if not math.isfinite(converted) or converted <= 0:
-                raise ValueError(
-                    "wrong_way_min_distance_px 必须是有限正数（> 0）"
-                )
-            return converted
+        # 保留原始类型交由 __post_init__ 统一校验，避免 int 截断或把布尔转成数值。
+        def cfg(key: str, default: Any) -> Any:
+            return raw.get(key, perception.get(key, default))
 
         lanes_raw = raw.get("lanes", perception.get("lanes", []))
         zones_raw = raw.get("zones", perception.get("zones", []))
@@ -227,33 +197,21 @@ class SceneConfig:
                     for i, poly in enumerate(polygons)
                 )
 
-        dedup = cfg("dedup_window_sec", 10.0, float)
-        wrong_way_min_points_raw = cfg("wrong_way_min_points", 3, lambda value: value)
-        if isinstance(wrong_way_min_points_raw, bool) or (
-            isinstance(wrong_way_min_points_raw, float)
-            and not wrong_way_min_points_raw.is_integer()
-        ):
-            raise ValueError("wrong_way_min_points 必须是整数")
-        wrong_way_min_points = int(wrong_way_min_points_raw)
         return cls(
             scene_id=raw.get("scene_id", site.get("site_id", "unnamed_scene")),
-            source_site_id=str(site.get("site_id", raw.get("site_id", "")) or "").strip(),
+            source_site_id=site.get("site_id", raw.get("site_id", "")),
             lanes=lanes,
             zones=zones,
-            min_confidence=cfg("min_confidence", 0.5, float),
-            wrong_way_min_points=wrong_way_min_points,
-            wrong_way_min_distance_px=cfg(
-                "wrong_way_min_distance_px", 15.0, positive_finite_distance
-            ),
-            wrong_way_min_cos=cfg("wrong_way_min_cos", 0.7, float),
-            line_press_tolerance_px=cfg("line_press_tolerance_px", 12.0, float),
-            stationary_frames_for_obstruction=cfg(
-                "stationary_frames_for_obstruction", 12, int
-            ),
-            obstruction_min_ms=cfg("obstruction_min_ms", 1500, int),
-            congestion_person_threshold=cfg("congestion_person_threshold", 8, int),
-            dedup_window_sec=dedup,
-            camera_topic=cfg("camera_topic", "", str),
+            min_confidence=cfg("min_confidence", 0.5),
+            wrong_way_min_points=cfg("wrong_way_min_points", 3),
+            wrong_way_min_distance_px=cfg("wrong_way_min_distance_px", 15.0),
+            wrong_way_min_cos=cfg("wrong_way_min_cos", 0.7),
+            line_press_tolerance_px=cfg("line_press_tolerance_px", 12.0),
+            stationary_frames_for_obstruction=cfg("stationary_frames_for_obstruction", 12),
+            obstruction_min_ms=cfg("obstruction_min_ms", 1500),
+            congestion_person_threshold=cfg("congestion_person_threshold", 8),
+            dedup_window_sec=cfg("dedup_window_sec", 10.0),
+            camera_topic=str(cfg("camera_topic", "")),
         )
 
 

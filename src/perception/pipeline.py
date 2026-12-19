@@ -52,54 +52,112 @@ class PerceptionService(OfflineTimingAdvisor):
         lamp_provider: Callable[[], LampPhase | None] | None = None,
         auto_step_on_poll: bool = True,
     ) -> None:
-        self.scene = scene
+        self._scene = scene
+        self._lock = threading.RLock()
+        self._component_owner = object()
+        self._last_frame_ms = 0
         self.source = source or MockFrameSource()
         self.detector = detector or MockDetector()
-        if judger is not None and judger.scene != scene:
-            raise ValueError("事件判定器的标定与感知服务不一致")
-        if flow is not None and flow.scene != scene:
-            raise ValueError("车流聚合器的标定来源与感知服务不一致")
+        self.judger = judger if judger is not None else EventJudger(scene)
+        self.flow = flow if flow is not None else FlowAggregator(scene)
         self.tracker = tracker if tracker is not None else SimpleTracker()
-        if not isinstance(self.tracker, SimpleTracker):
-            bind_external_tracker(self.tracker, scene)
-        self.judger = judger or EventJudger(scene)
-        self.flow = flow or FlowAggregator(scene)
         self.lamp_provider = lamp_provider
         # 驱动模型：默认 poll_events() 时自动推进一帧，编排器无需另起定时器；
         # 若外部已有采集循环，置 False 并显式调用 process_frame()。
         self.auto_step_on_poll = auto_step_on_poll
         self._queue: deque[VisionEvent] = deque(maxlen=MAX_EVENT_QUEUE)
-        self._lock = threading.RLock()
         self._processing_failed = False
 
+    @property
+    def scene(self) -> SceneConfig:
+        """换标定须新建服务，避免沿用旧轨迹和待取事件。"""
+        return self._scene
+
+    @property
+    def bound_site_id(self) -> str:
+        return self.scene.source_site_id
+
+    @property
+    def flow(self) -> FlowAggregator:
+        return self._flow
+
+    @flow.setter
+    def flow(self, value: FlowAggregator) -> None:
+        with self._lock:
+            if not isinstance(value, FlowAggregator):
+                raise TypeError("flow 必须是 FlowAggregator 实例")
+            if value.scene != self.scene:
+                raise ValueError("车流聚合器的标定来源与感知服务不一致")
+            self._flow = value._for_service(self._component_owner)
+            self._last_frame_ms = max(self._last_frame_ms, self._flow.last_update_ms)
+
+    @property
+    def judger(self) -> EventJudger:
+        return self._judger
+
+    @judger.setter
+    def judger(self, value: EventJudger) -> None:
+        with self._lock:
+            if not isinstance(value, EventJudger):
+                raise TypeError("judger 必须是 EventJudger 实例")
+            if value.scene != self.scene:
+                raise ValueError("事件判定器的标定与感知服务不一致")
+            self._judger = value._for_service(self._component_owner)
+
+    @property
+    def tracker(self) -> TrackerPort:
+        return self._tracker
+
+    @tracker.setter
+    def tracker(self, value: TrackerPort) -> None:
+        with self._lock:
+            if not callable(getattr(value, "update", None)):
+                raise TypeError("tracker 必须提供可调用的 update 方法")
+            if not isinstance(value, SimpleTracker):
+                bind_external_tracker(value, self.scene)
+            self._tracker = value
+
+    def _accept_timestamp(self, timestamp_ms: int) -> bool:
+        """持服务锁调用。最新失败帧也参与排序，旧结果不能把降级状态改回正常。"""
+        if timestamp_ms < max(self._last_frame_ms, self.flow.last_update_ms):
+            return False
+        self._last_frame_ms = timestamp_ms
+        return True
+
     def process_frame(self, frame: Frame | None = None) -> list[VisionEvent]:
+        """允许检测并行执行，在更新轨迹、去重、队列及健康状态前统一核对帧时序。"""
+        if frame is None:
+            with self._lock:
+                try:
+                    frame = self.source.next_frame()
+                except Exception:
+                    self._processing_failed = True
+                    raise
+                if frame is None:
+                    self._processing_failed = True
+                    return []
+
         try:
-            return self._process_frame(frame)
+            detected = _filter_by_confidence(
+                filter_anonymous_detections(self.detector.detect(frame)),
+                self.scene.min_confidence,
+            )
         except Exception:
-            self._processing_failed = True
+            with self._lock:
+                if self._accept_timestamp(frame.timestamp_ms):
+                    self._processing_failed = True
             raise
 
-    def _process_frame(self, frame: Frame | None = None) -> list[VisionEvent]:
-        """驱动一帧；真机由定时器/回调调用，本地测试可直接传模拟帧。"""
-
-        current = frame if frame is not None else self.source.next_frame()
-        if current is None:
-            self._processing_failed = True
-            return []
-
-        # 一致性过滤：先按 min_confidence 过滤，再送入跟踪与车流统计，
-        # 避免低置信度检测污染轨迹与计数。
-        detected = _filter_by_confidence(
-            filter_anonymous_detections(self.detector.detect(current)),
-            self.scene.min_confidence,
-        )
         with self._lock:
+            if not self._accept_timestamp(frame.timestamp_ms):
+                return []
+            # 整帧提交成功才解除降级，跟踪、判定或聚合抛错时保留失败标志。
+            self._processing_failed = True
             tracker = self.tracker
             if isinstance(tracker, SimpleTracker):
-                pairs = tracker.update_for_scene(self.scene, detected, current.timestamp_ms)
+                pairs = tracker.update_for_scene(self.scene, detected, frame.timestamp_ms)
             else:
-                bind_external_tracker(tracker, self.scene)
-                pairs = tracker.update(detected, current.timestamp_ms)
+                pairs = tracker.update(detected, frame.timestamp_ms)
 
             lamp: LampPhase | None = None
             if self.lamp_provider is not None:
@@ -107,11 +165,11 @@ class PerceptionService(OfflineTimingAdvisor):
             if lamp in (None, LampPhase.UNKNOWN, LampPhase.ANY):
                 lamp = lamp_phase_from_detections(detected, self.scene.min_confidence)
 
-            events = self.judger.judge(current.timestamp_ms, pairs, detected, lamp)
+            events = self.judger.judge(frame.timestamp_ms, pairs, detected, lamp)
             self.flow.update(
                 detected,
                 events,
-                current.timestamp_ms,
+                frame.timestamp_ms,
                 pairs=pairs,
                 lamp_phase=lamp,
             )
@@ -143,9 +201,10 @@ class PerceptionService(OfflineTimingAdvisor):
             # 源降级或无帧时返回"无效快照"（timestamp_ms=0），供下游
             # recommend_plan 识别并拒绝输出正常建议与效果估计。
             now_ms = int(time.time() * 1000)
-            frame_age_ms = now_ms - self.flow.last_update_ms
+            frame_age_ms = now_ms - snapshot.timestamp_ms
             if (
-                not self.flow.last_update_ms
+                not snapshot.timestamp_ms
+                or snapshot.timestamp_ms < self._last_frame_ms
                 or frame_age_ms < 0
                 or frame_age_ms > MAX_FLOW_SNAPSHOT_AGE_MS
                 or self._processing_failed
@@ -195,10 +254,7 @@ class PerceptionService(OfflineTimingAdvisor):
     ) -> TimingRecommendation:
         """继承自 OfflineTimingAdvisor，显式声明便于契约核对。"""
 
-        if (
-            not self.scene.source_site_id.strip()
-            or snapshot.source_site_id.strip() != self.scene.source_site_id.strip()
-        ):
+        if not self.bound_site_id or snapshot.source_site_id.strip() != self.bound_site_id:
             return TimingRecommendation(
                 intersection_id=snapshot.intersection_id,
                 recommended_plan_id="NO_VALID_DATA",

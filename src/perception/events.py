@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import threading
 from typing import Iterable
 
 from contracts.models import EventType, LampPhase, VisionEvent
@@ -111,7 +112,9 @@ class EventJudger:
     """基于匿名轨迹、匿名检测与灯态输出疑似线索事件。"""
 
     def __init__(self, scene: SceneConfig, dedup_window_ms: int | None = None) -> None:
-        self.scene = scene
+        self._scene = scene
+        self._binding_lock = threading.Lock()
+        self._owner: object | None = None
         # 显式传入的 dedup_window_ms 已是毫秒，不得再乘 1000；
         # 只有 scene.dedup_window_sec 是秒，需要换算为毫秒。
         self._dedup_window_ms = (
@@ -120,6 +123,21 @@ class EventJudger:
             else int(scene.dedup_window_sec * 1000)
         )
         self._last_emitted: dict[tuple[str, str, str], int] = {}
+
+    @property
+    def scene(self) -> SceneConfig:
+        """事件去重状态不能跨标定复用。"""
+        return self._scene
+
+    def _for_service(self, owner: object) -> EventJudger:
+        """同标定交接只继承去重窗口，另一服务的匿名轨迹编号不能用于去重。"""
+        with self._binding_lock:
+            if self._owner is None or self._owner is owner:
+                self._owner = owner
+                return self
+            local = EventJudger(self.scene, dedup_window_ms=self._dedup_window_ms)
+            local._owner = owner
+            return local
 
     def judge(
         self,
