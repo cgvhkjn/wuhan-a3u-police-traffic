@@ -4,8 +4,8 @@ from .models import CheckResult, GateReport, format_markdown_report, format_term
 from .snapshot import DEFAULT_PR_OVERLAYS, SnapshotContext, prepare_snapshot
 
 __all__ = [
-    "CheckResult",
     "DEFAULT_PR_OVERLAYS",
+    "CheckResult",
     "GateReport",
     "SnapshotContext",
     "format_markdown_report",

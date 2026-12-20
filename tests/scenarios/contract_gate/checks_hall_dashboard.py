@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import ast
 import inspect
-from pathlib import Path
 import tempfile
 import time
+from pathlib import Path
 from typing import Any
 
 from .models import CheckResult
@@ -30,7 +30,12 @@ def _build_minimal_hardware_orch(
     kb: Any,
     site_id: str = "wuhan_jiangan_8f_hall_sim",
 ) -> tuple[Any, Any]:
-    from adapters import AimDKRpcClient, HduSpeechClient, RpcResponse, build_adapters_from_site_config
+    from adapters import (
+        AimDKRpcClient,
+        HduSpeechClient,
+        RpcResponse,
+        build_adapters_from_site_config,
+    )
     from dashboard.audit_store import SQLiteAuditLogStore
     from hall_service.queue_service import DualSourceQueueService
     from orchestrator import MissionOrchestrator, load_approved_actions, load_site_config
@@ -98,30 +103,41 @@ def _check_c01_multisite_kb_hardware_admission(root: Path) -> CheckResult:
         status="approved",
         site_ids=["wuhan_jiangan_8f_hall_sim"],
     )
-    kb = ApprovedKnowledgeBase([doc], site_id=None, allow_unscoped=False)
-    with tempfile.TemporaryDirectory(prefix="gate_c01_") as tmp_dir:
-        orch, sup = _build_minimal_hardware_orch(root, Path(tmp_dir) / "audit.db", kb=kb)
-        try:
-            report = sup.start()
-            kb_ok = report.checks.get("formal_hall_kb", True) is True and report.passed
-            detail = (
-                "多站点正式知识库 (site_id=None, site_ids=['wuhan_jiangan_8f_hall_sim']) 通过 hardware 启动自检"
-                if kb_ok
-                else f"hardware 启动自检失败: checks={report.checks}, details={report.details.get('formal_hall_kb', report.details)}"
-            )
-            return CheckResult(
-                check_id="C01",
-                severity="P0",
-                boundary="Orchestrator ↔ HallKnowledgeBase",
-                owners=("任玉印", "汪佩琦"),
-                title="多站点正式知识库 (site_id=None) 的 hardware 启动自检准入协议",
-                passed=kb_ok,
-                detail=detail,
-                files=("src/orchestrator/state_machine.py", "src/hall_service/knowledge_base.py"),
-            )
-        finally:
-            sup.stop()
-            orch._audit.close()
+
+    def startup(document: KnowledgeDoc) -> tuple[bool, bool, str]:
+        kb = ApprovedKnowledgeBase([document], site_id=None, allow_unscoped=False)
+        with tempfile.TemporaryDirectory(prefix="gate_c01_") as tmp_dir:
+            orch, sup = _build_minimal_hardware_orch(root, Path(tmp_dir) / "audit.db", kb=kb)
+            try:
+                report = sup.start()
+                # 编排器只向 checks 追加未就绪项。缺少该键本身不能证明执行了知识库门禁。
+                rejected = report.checks.get("formal_hall_kb") is False
+                reason = report.details.get("formal_hall_kb", "")
+                if not report.passed and not reason:
+                    reason = str(report.details)
+                return report.passed, rejected, reason
+            finally:
+                sup.stop()
+                orch._audit.close()
+
+    valid, blocked, reason = startup(doc)
+    other_valid, other_blocked, other_reason = startup(
+        doc.model_copy(update={"site_ids": ["qa_other_site"]})
+    )
+    ok = valid is True and not blocked and other_valid is False and other_blocked
+    return CheckResult(
+        check_id="C01",
+        severity="P0",
+        boundary="Orchestrator ↔ HallKnowledgeBase",
+        owners=("任玉印", "汪佩琦"),
+        title="未预绑定站点的正式知识库 hardware 启动自检（模拟 RPC）",
+        passed=ok,
+        detail=(
+            f"本站自检通过={valid}（{reason or '无拒绝记录'}），"
+            f"异站库被知识库门禁拒绝={other_blocked and not other_valid}（{other_reason or '无拒绝记录'}）"
+        ),
+        files=("src/orchestrator/state_machine.py", "src/hall_service/knowledge_base.py"),
+    )
 
 
 def _check_c02_dashboard_recovery_protocol(root: Path) -> CheckResult:
@@ -129,7 +145,9 @@ def _check_c02_dashboard_recovery_protocol(root: Path) -> CheckResult:
     from orchestrator import state_machine as sm_mod
 
     app_py = (root / "src" / "dashboard" / "app.py").read_text(encoding="utf-8")
-    index_html = (root / "src" / "dashboard" / "templates" / "index.html").read_text(encoding="utf-8")
+    index_html = (root / "src" / "dashboard" / "templates" / "index.html").read_text(
+        encoding="utf-8"
+    )
     tree = ast.parse(app_py)
 
     recovery_body_fields: dict[str, ast.AST | None] = {}
@@ -156,13 +174,15 @@ def _check_c02_dashboard_recovery_protocol(root: Path) -> CheckResult:
     untrusted = getattr(sm_mod, "_UNTRUSTED_DEFAULT_OPERATORS", frozenset())
 
     issues: list[str] = []
-    if orch_has_event_id and "event_id" not in recovery_body_fields:
+    if not orch_has_event_id:
+        issues.append("编排器 confirm_recovery 缺少 event_id 入口")
+    if "event_id" not in recovery_body_fields:
         issues.append("dashboard/app.py RecoveryBody 缺少 event_id 字段")
-    if orch_has_event_id and "event_id" not in confirm_call_kw:
+    if "event_id" not in confirm_call_kw:
         issues.append("dashboard/app.py /api/recovery 调用 confirm_recovery 未透传 event_id")
-    if orch_has_event_id and "pending_recovery_event_id" not in index_html:
+    if "pending_recovery_event_id" not in index_html:
         issues.append("dashboard/templates/index.html 未读取并提交 pending_recovery_event_id")
-    if "dashboard_operator" in untrusted and '"dashboard_operator"' in app_py:
+    if "dashboard_operator" in untrusted:
         op_val = recovery_body_fields.get("operator_id")
         if op_val is not None and "dashboard_operator" in ast.unparse(op_val):
             issues.append(
@@ -175,7 +195,7 @@ def _check_c02_dashboard_recovery_protocol(root: Path) -> CheckResult:
         severity="P0",
         boundary="Orchestrator ↔ Dashboard",
         owners=("汪佩琦", "任玉印"),
-        title="看板 /api/recovery 恢复凭据 (event_id) 与操作员默认身份对齐",
+        title="看板 /api/recovery 恢复凭据与操作员默认身份（静态检查）",
         passed=passed,
         detail="前后端恢复凭据与身份门禁已对齐" if passed else "；".join(issues),
         files=(
@@ -206,21 +226,38 @@ def _check_c03_queue_finish_attempt_signature() -> CheckResult:
 
     p_sig = inspect.signature(proto.finish_attempt)
     q_sig = inspect.signature(DualSourceQueueService.finish_attempt)
-    p_param = p_sig.parameters.get("retry_reason")
-    q_param = q_sig.parameters.get("retry_reason")
-
     issues: list[str] = []
-    if p_param is None or q_param is None:
-        issues.append("finish_attempt 缺少 retry_reason 参数")
-    else:
-        if p_param.kind != q_param.kind:
-            issues.append(
-                f"retry_reason 传参类型不一致: ports.py 为 {p_param.kind.name}，queue_service.py 为 {q_param.kind.name}"
-            )
-        if (p_param.default is inspect.Parameter.empty) != (q_param.default is inspect.Parameter.empty):
-            issues.append(
-                f"retry_reason 默认值不一致: ports.py default={p_param.default!r}，queue_service.py default={q_param.default!r}"
-            )
+    for key in ("attempt", "retry_reason", "receipt_confirmed", "audit_event_id"):
+        expected = p_sig.parameters.get(key)
+        actual = q_sig.parameters.get(key)
+        if expected is None or actual is None:
+            issues.append(f"端口或实现缺少 {key}")
+            continue
+        if expected.kind != actual.kind:
+            issues.append(f"{key} 参数类型 {expected.kind.name} / {actual.kind.name}")
+        if type(expected.default) is not type(actual.default) or expected.default != actual.default:
+            issues.append(f"{key} 默认值不同")
+    if list(p_sig.parameters) != list(q_sig.parameters):
+        issues.append("形参名称或顺序不同")
+    # 只绑定参数，避免对真实队列进行结算。兼容当前调用也不能抵消签名不一致。
+    bindings = []
+    for label, args, kwargs in (
+        (
+            "显式关键字",
+            (),
+            {"retry_reason": None, "receipt_confirmed": False, "audit_event_id": None},
+        ),
+        ("省略", (), {}),
+        ("位置传参", (None,), {}),
+    ):
+        try:
+            q_sig.bind(None, object(), *args, **kwargs)
+        except TypeError:
+            bindings.append(f"{label}不可绑定")
+            if label == "显式关键字":
+                issues.append("实现不接受编排器的关键字调用")
+        else:
+            bindings.append(f"{label}可绑定")
 
     passed = len(issues) == 0
     return CheckResult(
@@ -230,7 +267,7 @@ def _check_c03_queue_finish_attempt_signature() -> CheckResult:
         owners=("任玉印", "汪佩琦"),
         title="QueueAttemptSettlementPort.finish_attempt 参数签名一致性",
         passed=passed,
-        detail="契约与实现签名完全一致" if passed else "；".join(issues),
+        detail="；".join([*issues, "实现签名绑定（retry_reason）" + "、".join(bindings)]),
         files=("src/contracts/ports.py", "src/hall_service/queue_service.py"),
     )
 
@@ -299,7 +336,10 @@ def _check_c05_demo_dashboard_motion_audio_chain(root: Path) -> CheckResult:
             if hasattr(orch._signal, "set_phase"):
                 orch._signal.set_phase(LampPhase.RED, timestamp_ms=now_ms)
             decision = orch.handle_traffic_publicity_step(now_ms=now_ms)
-            motion_ok = bool(decision.executed and decision.receipt and decision.receipt.motion_accepted)
+            receipt = decision.receipt
+            motion_ok = bool(
+                decision.executed and receipt and receipt.motion_accepted and receipt.audio_accepted
+            )
             return CheckResult(
                 check_id="C05",
                 severity="P1",
@@ -310,9 +350,14 @@ def _check_c05_demo_dashboard_motion_audio_chain(root: Path) -> CheckResult:
                 detail=(
                     "演示装配下标准手势与语音同步派发成功"
                     if motion_ok
-                    else f"演示装配下宣传执行失败: executed={decision.executed}, reason={decision.reason}, receipt={decision.receipt}"
+                    else f"演示装配未完整派发，动作受理={getattr(receipt, 'motion_accepted', None)}，"
+                    f"语音受理={getattr(receipt, 'audio_accepted', None)}，原因={decision.reason}"
                 ),
-                files=("src/dashboard/demo.py", "src/adapters/__init__.py", "src/adapters/offline_speech.py"),
+                files=(
+                    "src/dashboard/demo.py",
+                    "src/adapters/__init__.py",
+                    "src/adapters/offline_speech.py",
+                ),
             )
         finally:
             store.close()
@@ -375,7 +420,7 @@ def _check_c06_hall_query_result_site_id() -> CheckResult:
         detail=(
             f"HallQueryResult.site_id 已填充 {res_site!r}"
             if ok
-            else f"query_approved_kb_for_site 返回的 HallQueryResult.site_id={res_site!r}（为空，未写入当前检索站点）"
+            else f"query_approved_kb_for_site 返回的 HallQueryResult.site_id={res_site!r}，与请求站点 wuhan_jiangan_8f_hall_sim 不一致"
         ),
         files=("src/hall_service/knowledge_base.py", "src/orchestrator/state_machine.py"),
     )

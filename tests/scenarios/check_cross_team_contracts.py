@@ -18,22 +18,23 @@ from __future__ import annotations
 
 import argparse
 import logging
-from pathlib import Path
 import sys
 import time
+from pathlib import Path
 
 _SCRIPT_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
-from contract_gate import (  # noqa: E402
+from contract_gate import (
     CheckResult,
     GateReport,
     format_markdown_report,
     format_terminal_report,
     prepare_snapshot,
 )
-from contract_gate.snapshot import parse_overlay_spec  # noqa: E402
+from contract_gate.models import EXPECTED_IDS
+from contract_gate.snapshot import parse_overlay_spec
 
 
 def _default_repo_dir() -> Path:
@@ -74,7 +75,15 @@ def run_all_checks(snapshot_root: Path, label: str) -> GateReport:
         ):
             try:
                 results.extend(runner(snapshot_root))
-            except Exception as exc:
+            except (
+                ImportError,
+                AttributeError,
+                OSError,
+                TypeError,
+                ValueError,
+                RuntimeError,
+                LookupError,
+            ) as exc:
                 results.append(
                     CheckResult(
                         check_id=f"ERR_{group_name.upper()}",
@@ -93,6 +102,21 @@ def run_all_checks(snapshot_root: Path, label: str) -> GateReport:
                 sys.path.remove(p)
         _purge_project_modules()
 
+    ids = [r.check_id for r in results]
+    missing = [key for key in EXPECTED_IDS if key not in ids]
+    invalid = sorted({key for key in ids if key not in EXPECTED_IDS or ids.count(key) != 1})
+    if missing or invalid:
+        results.append(
+            CheckResult(
+                check_id="ERR_COVERAGE",
+                severity="P0",
+                boundary="QA",
+                owners=("简浩",),
+                title="门禁检查项不完整或重复",
+                passed=False,
+                detail=f"缺失 {missing}，重复或异常 {invalid}",
+            )
+        )
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     return GateReport(target_label=label, elapsed_ms=elapsed_ms, results=results)
 
@@ -163,7 +187,12 @@ def main(argv: list[str] | None = None) -> int:
         report = run_all_checks(snap.root, snap.label)
 
     output = format_markdown_report(report) if args.markdown else format_terminal_report(report)
-    print(output)
+    # Windows 管道可能采用 GBK，保留完整的中文及门禁符号。
+    try:
+        print(output)
+    except UnicodeEncodeError:
+        sys.stdout.reconfigure(encoding="utf-8")
+        print(output)
     return 0 if report.passed else 1
 
 

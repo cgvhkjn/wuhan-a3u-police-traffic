@@ -19,6 +19,9 @@ class CheckResult:
     files: tuple[str, ...] = ()
 
 
+EXPECTED_IDS = tuple(f"C{i:02d}" for i in range(1, 15))
+
+
 @dataclass
 class GateReport:
     """门禁全量运行汇总。"""
@@ -29,7 +32,8 @@ class GateReport:
 
     @property
     def passed(self) -> bool:
-        return all(r.passed for r in self.results)
+        ids = sorted(r.check_id for r in self.results)
+        return tuple(ids) == EXPECTED_IDS and all(r.passed is True for r in self.results)
 
     @property
     def failed_results(self) -> list[CheckResult]:
@@ -45,7 +49,9 @@ def format_terminal_report(report: GateReport) -> str:
     total = len(report.results)
     passed_cnt = sum(1 for r in report.results if r.passed)
     failed_cnt = total - passed_cnt
-    verdict = "PASS (允许进入测试联调)" if report.passed else "BLOCKED (跨组契约未对齐，退回开发整改)"
+    verdict = (
+        "PASS (允许进入测试联调)" if report.passed else "BLOCKED (跨组契约未对齐，退回开发整改)"
+    )
 
     lines = [
         "=" * 86,
@@ -80,7 +86,11 @@ def format_markdown_report(report: GateReport) -> str:
     """生成可直接粘贴至 GitHub PR / Issue 评论区的 Markdown 表格。"""
     total = len(report.results)
     failed_cnt = len(report.failed_results)
-    badge = "✅ PASS" if report.passed else f"❌ BLOCKED（{failed_cnt}/{total} 项未通过，P0={report.p0_failed_count}）"
+    badge = (
+        "✅ PASS"
+        if report.passed
+        else f"❌ BLOCKED（{failed_cnt}/{total} 项未通过，P0={report.p0_failed_count}）"
+    )
     lines = [
         f"### 跨组接口契约自动化门禁结果：{badge}",
         f"- **核验基线**：`{report.target_label}`（耗时 `{report.elapsed_ms:.0f} ms`）",
@@ -92,5 +102,7 @@ def format_markdown_report(report: GateReport) -> str:
         st = "PASS" if r.passed else "**FAIL**"
         owners = "、".join(r.owners)
         detail = r.detail.replace("|", "\\|").replace("\n", " ")
-        lines.append(f"| `{r.check_id}` | `{r.severity}` | {st} | {owners} | {r.title} | {detail} |")
+        lines.append(
+            f"| `{r.check_id}` | `{r.severity}` | {st} | {owners} | {r.title} | {detail} |"
+        )
     return "\n".join(lines)

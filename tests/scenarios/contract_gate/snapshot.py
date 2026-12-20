@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
-from dataclasses import dataclass
-from pathlib import Path
 import shutil
 import subprocess
 import tarfile
 import tempfile
-from typing import Iterator
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
 
 # 默认四方待合入 PR 覆盖映射（按 docs/architecture/team_worksplit_and_onboarding.md 目录所有权隔离）
 DEFAULT_PR_OVERLAYS: tuple[tuple[str, tuple[str, ...]], ...] = (
