@@ -24,6 +24,11 @@ orchestrator = build_orchestrator_from_files(
 
 两个 Port 可以注入同一个实例（`PerceptionService` 同时满足），也可以拆开注入。
 
+离线回放时，给 `PerceptionService` 和单独装配的 `OfflineTimingAdvisor`
+传入同一个 `clock_ms_fn`。回调返回与 `Frame.timestamp_ms` 同一时间基准的
+整数毫秒值，默认使用系统时间。帧龄允许 0 至 60,000 ms（含边界）。
+缺失、超期或时间戳超前的快照会使推荐结果降级为 `NO_VALID_DATA`。
+
 **驱动模型**：编排层只通过 `poll_events()` 轮询，没有独立采集循环，因此
 `PerceptionService(auto_step_on_poll=True)`（默认）会在每次 `poll_events()` 时自动
 推进一帧相机采集。若外部已有独立采集循环，显式传 `auto_step_on_poll=False` 并

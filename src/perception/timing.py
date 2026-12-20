@@ -11,7 +11,7 @@
 from __future__ import annotations
 
 import time
-from typing import Any
+from typing import Any, Callable
 
 from contracts.models import (
     TimingPlanOption,
@@ -46,22 +46,21 @@ _RISK_TRIGGER_KEYS = frozenset(
 )
 _RISK_SCORE = 6.0
 _NORMAL_SCORE = 2.0
-_MAX_SNAPSHOT_AGE_MS = 60_000
+MAX_FLOW_SNAPSHOT_AGE_MS = 60_000
 
 
 def _plan_matches_intersection(
     snapshot: TrafficFlowSnapshot, plan: TimingPlanOption
 ) -> bool:
-    """契约支持时校验方案路口归属，兼容旧版无该字段的方案对象。"""
+    """允许旧版或未限定路口的方案，已限定路口的方案须匹配快照。"""
 
     plan_intersection_id = getattr(plan, "intersection_id", None)
     if plan_intersection_id is None:
         return True
-    return (
-        isinstance(plan_intersection_id, str)
-        and bool(plan_intersection_id.strip())
-        and plan_intersection_id == snapshot.intersection_id
-    )
+    if not isinstance(plan_intersection_id, str):
+        return False
+    plan_intersection_id = plan_intersection_id.strip()
+    return not plan_intersection_id or plan_intersection_id == snapshot.intersection_id.strip()
 
 
 def _has_risk(snapshot: TrafficFlowSnapshot) -> bool:
@@ -114,6 +113,9 @@ def _trigger_score(snapshot: TrafficFlowSnapshot, cond: dict[str, Any]) -> float
 class OfflineTimingAdvisor:
     """基于规则的可解释方案匹配器，规则来源为交警队离线配时文档。"""
 
+    def __init__(self, *, clock_ms_fn: Callable[[], int] | None = None) -> None:
+        self._clock_ms_fn = clock_ms_fn
+
     def recommend_plan(
         self, snapshot: TrafficFlowSnapshot, plans: list[TimingPlanOption]
     ) -> TimingRecommendation:
@@ -123,7 +125,8 @@ class OfflineTimingAdvisor:
         # V03 数据有效性门禁：无帧/陈旧帧/源降级时，get_flow_snapshot 返回
         # timestamp_ms=0 的无效快照。此时不输出正常方案与效果估计，降级为
         # 转人工复核的推荐（仍保持 simulation_only，绝不接真实信控）。
-        if not self._snapshot_valid(snapshot):
+        now_ms = self._clock_ms_fn() if self._clock_ms_fn is not None else None
+        if not self._snapshot_valid(snapshot, now_ms=now_ms):
             return TimingRecommendation(
                 intersection_id=snapshot.intersection_id,
                 recommended_plan_id="NO_VALID_DATA",
@@ -194,19 +197,22 @@ class OfflineTimingAdvisor:
         )
 
     @staticmethod
-    def _snapshot_valid(snapshot: TrafficFlowSnapshot) -> bool:
+    def _snapshot_valid(
+        snapshot: TrafficFlowSnapshot, *, now_ms: int | None = None
+    ) -> bool:
         """帧数据与路口归属的基本有效性校验（V03）。
 
         - timestamp_ms <= 0：无帧 / 陈旧帧 / 源降级（由 get_flow_snapshot 置 0）；
         - intersection_id 空白：路口归属无法确认，拒绝输出正常建议；
         - 负值计数：契约 Field(ge=0) 已挡，这里再兜底防止绕过 pydantic 的调用。
         """
-        now_ms = int(time.time() * 1000)
+        if now_ms is None:
+            now_ms = int(time.time() * 1000)
         age_ms = now_ms - snapshot.timestamp_ms
         if (
             snapshot.timestamp_ms <= 0
             or age_ms < 0
-            or age_ms > _MAX_SNAPSHOT_AGE_MS
+            or age_ms > MAX_FLOW_SNAPSHOT_AGE_MS
         ):
             return False
         if not snapshot.source_site_id or not snapshot.source_site_id.strip():

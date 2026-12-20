@@ -1506,6 +1506,77 @@ def test_timing_plan_intersection_id_is_checked_when_contract_field_exists():
     assert accepted.recommended_plan_id == matching[0].plan_id
 
 
+@pytest.mark.parametrize(
+    ("plan_intersection_id", "expected_plan_id"),
+    [
+        (None, "PLAN_OFF_PEAK"),
+        ("   ", "PLAN_OFF_PEAK"),
+        (" jiangan_sim_t_junction_01 ", "PLAN_OFF_PEAK"),
+        ("other_intersection", "NO_VALID_DATA"),
+    ],
+)
+def test_timing_normalizes_optional_plan_intersection(
+    plan_intersection_id, expected_plan_id
+):
+    plan_data = _plans()[0].model_dump(exclude={"intersection_id"})
+    if plan_intersection_id is not None:
+        plan_data["intersection_id"] = plan_intersection_id
+    plan = TimingPlanOption(**plan_data)
+    snapshot = _snapshot(
+        intersection_id=" jiangan_sim_t_junction_01", period_label="10:00-11:00"
+    )
+
+    result = OfflineTimingAdvisor().recommend_plan(snapshot, [plan])
+
+    assert result.recommended_plan_id == expected_plan_id
+    assert result.simulation_only
+
+
+@pytest.mark.parametrize(
+    "snapshot_fields", [{"intersection_id": " "}, {"source_site_id": ""}]
+)
+def test_unbound_timing_plan_still_requires_snapshot_attribution(snapshot_fields):
+    plan = TimingPlanOption(**_plans()[0].model_dump(exclude={"intersection_id"}))
+    snapshot = _snapshot(period_label="10:00-11:00", **snapshot_fields)
+    result = OfflineTimingAdvisor().recommend_plan(snapshot, [plan])
+
+    assert result.recommended_plan_id == "NO_VALID_DATA"
+    assert result.estimated_queue_reduction_pct == 0.0
+    assert result.simulation_only
+
+
+@pytest.mark.parametrize(
+    ("frame_age_ms", "valid"),
+    [(0, True), (60_000, True), (60_001, False), (-1, False), (None, False)],
+)
+def test_timing_uses_shared_replay_clock_for_frame_age(frame_age_ms, valid):
+    now_ms = 100_000
+
+    def clock_ms():
+        return now_ms
+
+    service = PerceptionService(_scene(), clock_ms_fn=clock_ms, auto_step_on_poll=False)
+    advisor = OfflineTimingAdvisor(clock_ms_fn=clock_ms)
+    now_ms += 2 * 60 * 60 * 1000
+    frame_ms = 0 if frame_age_ms is None else now_ms - frame_age_ms
+    service.process_frame(Frame(timestamp_ms=frame_ms))
+
+    snapshot = service.get_flow_snapshot("jiangan_sim_t_junction_01", "10:00-11:00")
+    raw_snapshot = snapshot.model_copy(update={"timestamp_ms": frame_ms})
+
+    assert snapshot.timestamp_ms == (frame_ms if valid else 0)
+    assert snapshot.source_site_id == service.bound_site_id
+    expected_plan_id = "PLAN_OFF_PEAK" if valid else "NO_VALID_DATA"
+    for configured_advisor, candidate in (
+        (advisor, raw_snapshot),
+        (service, snapshot),
+    ):
+        result = configured_advisor.recommend_plan(candidate, _plans()[:1])
+        assert result.recommended_plan_id == expected_plan_id
+        assert result.estimated_queue_reduction_pct == (5.0 if valid else 0.0)
+        assert result.simulation_only
+
+
 def test_timing_rejects_blank_stale_and_inapplicable_source_data(monkeypatch):
     monkeypatch.setattr("perception.pipeline.time.time", lambda: 100.0)
     advisor = PerceptionService(_scene())

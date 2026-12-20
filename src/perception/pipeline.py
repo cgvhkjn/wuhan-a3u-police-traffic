@@ -23,13 +23,12 @@ from .camera import FrameSource, MockFrameSource
 from .detection import DetectorPort, MockDetector, filter_anonymous_detections
 from .events import EventJudger, lamp_phase_from_detections
 from .flow import FlowAggregator
-from .timing import OfflineTimingAdvisor
+from .timing import MAX_FLOW_SNAPSHOT_AGE_MS, OfflineTimingAdvisor
 from .tracking import SimpleTracker, TrackerPort, bind_external_tracker
 from .types import Detection, Frame
 
 # 8 小时压测内存有界化：待取事件队列上限（满时丢弃最旧）。
 MAX_EVENT_QUEUE = 2048
-MAX_FLOW_SNAPSHOT_AGE_MS = 60_000
 
 
 def _filter_by_confidence(
@@ -51,7 +50,10 @@ class PerceptionService(OfflineTimingAdvisor):
         flow: FlowAggregator | None = None,
         lamp_provider: Callable[[], LampPhase | None] | None = None,
         auto_step_on_poll: bool = True,
+        *,
+        clock_ms_fn: Callable[[], int] | None = None,
     ) -> None:
+        super().__init__(clock_ms_fn=clock_ms_fn)
         self._scene = scene
         self._lock = threading.RLock()
         self._component_owner = object()
@@ -227,10 +229,14 @@ class PerceptionService(OfflineTimingAdvisor):
                 )
             # 源降级或无帧时返回"无效快照"（timestamp_ms=0），供下游
             # recommend_plan 识别并拒绝输出正常建议与效果估计。
-            now_ms = int(time.time() * 1000)
+            now_ms = (
+                self._clock_ms_fn()
+                if self._clock_ms_fn is not None
+                else int(time.time() * 1000)
+            )
             frame_age_ms = now_ms - snapshot.timestamp_ms
             if (
-                not snapshot.timestamp_ms
+                snapshot.timestamp_ms <= 0
                 or snapshot.timestamp_ms < self._last_frame_ms
                 or frame_age_ms < 0
                 or frame_age_ms > MAX_FLOW_SNAPSHOT_AGE_MS
