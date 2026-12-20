@@ -24,4 +24,5 @@
 - 只读灯源按实际灯色运行。不能注入的故障仍计入 `unsupported_fault_injections`。
 - 并发发布检查点时，最后一次成功替换的完整报告生效。Windows 短暂占用会有限重试，持续拒写时保留原文件并报错。需要分别留存的运行请使用不同路径。
 - 视觉评估会校验回调实际返回的整批时间戳。混合片段只统计拦截前已放行的事件，继承编排器已有的去重状态。
+- 离线供帧时，将同一个 `ReplayClock` 传给 `run_soak_test(vision_clock=...)`、`PerceptionService(clock_ms_fn=...)` 和 `OfflineTimingAdvisor(clock_ms_fn=...)`。配时请求比供帧晚 30 ms，帧龄以请求时刻为准。使用 `vision_feed_fn` 时，`NO_VALID_DATA` 计入 `unexpected_failures`，即使审计显示 `SIMULATION_ONLY` 也须核对 `plan_id`。旧版测试仅模拟采集时钟，有兼容警告时不能据此判定 C13 通过。
 - 问答桩将未收录的车牌变更流程转导办，具体号牌、车主信息和变更记录查询仍转人工复核。

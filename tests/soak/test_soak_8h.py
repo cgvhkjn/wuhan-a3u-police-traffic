@@ -28,14 +28,7 @@ from contracts import (
 )
 from orchestrator import MissionOrchestrator, load_approved_actions, load_site_config
 from orchestrator.state_machine import ArbitrationDecision
-from perception import (
-    Detection,
-    Frame,
-    MockDetector,
-    OfflineTimingAdvisor,
-    PerceptionService,
-    load_scene_config,
-)
+from perception import Detection, Frame
 from tests.fakes.in_memory_ports import (
     FakeAudioPort,
     FakeAuditLogPort,
@@ -48,7 +41,9 @@ from tests.scenarios.helpers import (
     APPROVED_ACTIONS_YAML,
     SITE_1F_RAMP,
     SITE_8F_HALL,
+    ReplayClock,
     ScenarioHallKnowledgePort,
+    build_peak_replay_ports,
 )
 from tests.soak.soak_runner import (
     SoakConfig,
@@ -329,18 +324,16 @@ def test_port_exceptions_batched_audit_readonly_lamp_and_partial_rejection(
     assert broken_ckpt.exists()
 
 
-def test_soak_runner_integrates_pr6_adapters_and_pr7_perception_ports():
+def test_soak_runner_integrates_pr6_adapters_and_pr7_perception_ports(monkeypatch):
     """验证压测器同时直连 PR #6 仿真适配层与 PR #7 真实视觉/离线配时模块跑通联调。"""
     site_cfg = load_site_config(SITE_1F_RAMP)
     bundle = build_adapters_from_site_config(site_cfg)
     # 大厅问答与叫号依赖 TTS 播报，正向联调需开启仿真 TTS 引擎可用标志
     bundle.audio_port.tts_online = True  # type: ignore[attr-defined]
-    scene_cfg = load_scene_config(SITE_1F_RAMP)
-    detector = MockDetector([Detection("rider", (200, 180, 280, 320), 0.95)])
-    perception_svc = PerceptionService(
-        scene_cfg, detector=detector, auto_step_on_poll=False
-    )
-    timing_advisor = OfflineTimingAdvisor()
+    rider = Detection("rider", (200, 180, 280, 320), 0.95)
+    clock = ReplayClock()
+    perception_svc, timing_advisor = build_peak_replay_ports(clock, monkeypatch, rider)
+    audit = FakeAuditLogPort()
 
     def _feed_frames(cycle_no: int, ts_ms: int) -> None:
         perception_svc.process_frame(Frame(timestamp_ms=ts_ms - 33))
@@ -360,8 +353,10 @@ def test_soak_runner_integrates_pr6_adapters_and_pr7_perception_ports():
             **bundle.as_orchestrator_kwargs(),
             "perception": perception_svc,
             "timing": timing_advisor,
+            "audit": audit,
         },
         vision_feed_fn=_feed_frames,
+        vision_clock=clock,
     )
 
     assert summary.run_status == "completed"
@@ -373,6 +368,11 @@ def test_soak_runner_integrates_pr6_adapters_and_pr7_perception_ports():
     assert summary.bound_port_types["motion"] == "SimMotionAdapter"
     assert summary.bound_port_types["perception"] == "PerceptionService"
     assert summary.bound_port_types["timing"] == "OfflineTimingAdvisor"
+    (timing,) = [e for e in audit.order if e.category == "traffic_timing_recommendation"]
+    assert timing.timestamp_ms == clock()
+    assert timing.metadata["main_queue_len"] == 9
+    assert timing.metadata["plan_id"] == "PLAN_MAIN_PEAK"
+    assert timing.metadata["simulation_only"] is True
     assert summary.fault_count == 2
     assert summary.estop_count == 1
     assert summary.manual_takeover_count == 2
@@ -382,6 +382,49 @@ def test_soak_runner_integrates_pr6_adapters_and_pr7_perception_ports():
         st != NavTaskState.RUNNING for st in bundle.nav_port.tasks.values()  # type: ignore[attr-defined]
     )
     assert evaluate_soak_acceptance(summary) == []
+
+
+def test_soak_replay_clock_checks_age_at_recommendation_and_recovers(monkeypatch):
+    """虚拟推进两小时，按配时请求的时刻判断帧龄，拒绝异常帧后仍可恢复。"""
+    clock = ReplayClock()
+    service, advisor = build_peak_replay_ports(clock, monkeypatch)
+    audit = FakeAuditLogPort()
+    # 每 30 轮配时一次，配时比供帧晚 30 ms。None 表示这轮没有新帧。
+    ages_ms = iter((0, 60_000, 60_001, -1, None, 30))
+    request_times = []
+
+    def feed(_cycle: int, ts_ms: int) -> None:
+        assert clock() == ts_ms
+        request_times.append(ts_ms + 30)
+        age = next(ages_ms)
+        if age is not None:
+            service.process_frame(Frame(timestamp_ms=request_times[-1] - age))
+
+    summary = run_soak_test(
+        SoakConfig(
+            site_config_path=SITE_1F_RAMP,
+            duration_sec=7_200,
+            step_interval_sec=40,
+            inject_planned_faults=False,
+            inject_manual_interventions=False,
+            track_memory=False,
+        ),
+        ports={"perception": service, "timing": advisor, "audit": audit},
+        vision_feed_fn=feed,
+        vision_clock=clock,
+    )
+    assert summary.run_status == "completed" and summary.completed_cycles == 180
+    timings = [e for e in audit.order if e.category == "traffic_timing_recommendation"]
+    assert [e.timestamp_ms for e in timings] == request_times
+    assert [e.metadata["main_queue_len"] for e in timings] == [9, 9, 0, 0, 0, 9]
+    assert [e.metadata["plan_id"] for e in timings] == [
+        "PLAN_MAIN_PEAK", "PLAN_MAIN_PEAK", "NO_VALID_DATA",
+        "NO_VALID_DATA", "NO_VALID_DATA", "PLAN_MAIN_PEAK",
+    ]
+    assert all(e.metadata["simulation_only"] and e.human_review_required for e in timings)
+    assert summary.unexpected_failures == 3
+    assert sum("NO_VALID_DATA" in note for note in summary.failure_notes) == 3
+    assert "unexpected_failures=3" in evaluate_soak_acceptance(summary)
 
 
 def test_soak_cli_entrypoint_writes_valid_json_report(tmp_path: Path):

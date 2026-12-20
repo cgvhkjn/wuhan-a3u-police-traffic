@@ -64,6 +64,7 @@ from tests.scenarios.datasets import OUT_OF_SCOPE_HALL_QA_CASES, STANDARD_HALL_Q
 from tests.scenarios.helpers import (
     APPROVED_ACTIONS_YAML,
     SITE_1F_RAMP,
+    ReplayClock,
     build_scenario_orchestrator,
 )
 
@@ -889,11 +890,19 @@ def run_soak_test(
     *,
     ports: dict[str, Any] | None = None,
     vision_feed_fn: Callable[[int, int], None] | None = None,
+    vision_clock: ReplayClock | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
     monotonic_fn: Callable[[], float] = time.monotonic,
     wall_time_fn: Callable[[], float] = time.time,
 ) -> SoakSummary:
-    """执行连续压测并返回基于 MissionOrchestrator.get_runtime_snapshot() 汇总的压测报告。"""
+    """执行连续压测并返回基于 MissionOrchestrator.get_runtime_snapshot() 汇总的压测报告。
+
+    回放时将同一个 vision_clock 传给感知服务和配时器的 clock_ms_fn。
+    由压测器按业务步骤推进，不能用待校验帧的时间戳校准当前时间。
+    传入 vision_feed_fn 的每轮配时都应得到有效推荐，降级会计入非预期失败。
+    """
+    if vision_clock is None:
+        vision_clock = ReplayClock()
     if cfg.duration_sec <= 0:
         raise ValueError("duration_sec 必须大于 0")
     if not math.isfinite(cfg.audit_sync_timeout_sec) or cfg.audit_sync_timeout_sec <= 0:
@@ -1004,6 +1013,7 @@ def run_soak_test(
         wall_start_ms = int(wall_time_fn() * 1000) if cfg.realtime else None
         wall_last_ms = wall_start_ms
         start_ms = wall_start_ms if wall_start_ms is not None else 1_000_000
+        vision_clock.now_ms = start_ms
         check_start_mono = monotonic_fn() if cfg.realtime else 0.0
         self_check = orch.run_self_check(now_ms=start_ms, operator_id="soak_runner")
         if not self_check.passed:
@@ -1522,8 +1532,9 @@ def run_soak_test(
 
             if cycle_no % 30 == 0:
                 perc_port = resolved_ports["perception"]
+                vision_clock.now_ms = now_ts + 120
                 if vision_feed_fn is not None:
-                    vision_feed_fn(cycle_no, now_ts + 120)
+                    vision_feed_fn(cycle_no, vision_clock())
                 elif hasattr(perc_port, "events"):
                     perc_port.events = [
                         VisionEvent(
@@ -1531,15 +1542,22 @@ def run_soak_test(
                             zone_id="jiangan_1f_ramp_zone",
                             track_id=f"anon_soak_{cycle_no}",
                             confidence=0.90,
-                            timestamp_ms=now_ts + 120,
+                            timestamp_ms=vision_clock(),
                         )
                     ]
-                orch.handle_vision_events(now_ms=now_ts + 130)
-                orch.handle_traffic_timing_step(
+                vision_clock.now_ms = now_ts + 130
+                orch.handle_vision_events(now_ms=vision_clock())
+                vision_clock.now_ms = now_ts + 150
+                recommendation = orch.handle_traffic_timing_step(
                     intersection_id="jiangan_sim_t_junction_01",
                     period_label="08:00-09:00",
-                    now_ms=now_ts + 150,
+                    now_ms=vision_clock(),
                 )
+                if (
+                    vision_feed_fn is not None
+                    and recommendation.recommended_plan_id == "NO_VALID_DATA"
+                ):
+                    _record_unexpected(cycle_no, "回放帧未产生有效配时推荐 (NO_VALID_DATA)")
 
             if cycle_no % 45 == 0:
                 # 派发新航点前清理上一次尚未结束的自有导航任务，防止活跃任务泄漏（High-5）

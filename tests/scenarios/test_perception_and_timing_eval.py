@@ -16,13 +16,17 @@ from perception import (
     Detection,
     Frame,
     MockDetector,
-    OfflineTimingAdvisor,
     PerceptionService,
     load_scene_config,
 )
 from tests.fakes.in_memory_ports import FakePerceptionPort
 from tests.scenarios.datasets import ALL_EIGHT_PERCEPTION_EVENT_TYPES
-from tests.scenarios.helpers import SITE_1F_RAMP, build_scenario_orchestrator
+from tests.scenarios.helpers import (
+    SITE_1F_RAMP,
+    ReplayClock,
+    build_peak_replay_ports,
+    build_scenario_orchestrator,
+)
 from tests.scenarios.perception_evaluator import (
     SimulatedClipSegment,
     evaluate_perception_segments,
@@ -351,19 +355,18 @@ def test_perception_evaluator_guards_input_flapping_noop_feed_and_mixed_redline(
     assert rep_mix.normal_false_alarm_rate == 1.0
 
 
-def test_real_pr7_perception_service_and_offline_timing_advisor_integration():
+def test_real_pr7_perception_service_and_offline_timing_advisor_integration(monkeypatch):
     """直连尹文卓 PR #7 真实 load_scene_config + PerceptionService + OfflineTimingAdvisor。"""
-    scene_cfg = load_scene_config(SITE_1F_RAMP)
-    detector = MockDetector([Detection("rider", (200, 180, 280, 320), 0.96)])
-    service = PerceptionService(scene_cfg, detector=detector, auto_step_on_poll=False)
-    advisor = OfflineTimingAdvisor()
+    rider = Detection("rider", (200, 180, 280, 320), 0.96)
+    clock = ReplayClock(now_ms=1_000)
+    service, advisor = build_peak_replay_ports(clock, monkeypatch, rider)
 
     orch, ports = build_scenario_orchestrator(
         SITE_1F_RAMP,
         online_audit=False,
         port_overrides={"perception": service, "timing": advisor},
     )
-    assert orch.run_self_check(now_ms=1_000, operator_id="op_jh").passed is True
+    assert orch.run_self_check(now_ms=clock(), operator_id="op_jh").passed is True
 
     seg = SimulatedClipSegment(
         segment_id="REAL-PR7-NO-HELMET",
@@ -375,6 +378,7 @@ def test_real_pr7_perception_service_and_offline_timing_advisor_integration():
     )
 
     def _replay_frames(s: SimulatedClipSegment) -> None:
+        clock.now_ms = s.now_ms
         service.process_frame(Frame(timestamp_ms=s.now_ms - 33))
         service.process_frame(Frame(timestamp_ms=s.now_ms))
 
@@ -385,13 +389,20 @@ def test_real_pr7_perception_service_and_offline_timing_advisor_integration():
     assert report.total_fp == 0
     assert report.total_fn == 0
 
+    clock.now_ms = seg.now_ms + 5_000
     rec = orch.handle_traffic_timing_step(
         intersection_id="jiangan_sim_t_junction_01",
         period_label="08:00-09:00",
-        now_ms=25_000,
+        now_ms=clock(),
     )
     assert rec.simulation_only is True
-    assert ports["audit"].order[-1].result == "SIMULATION_ONLY"
+    assert rec.recommended_plan_id == "PLAN_MAIN_PEAK"
+    assert rec.estimated_queue_reduction_pct > 0
+    entry = ports["audit"].order[-1]
+    assert entry.timestamp_ms == clock()
+    assert entry.result == "SIMULATION_ONLY"
+    assert entry.metadata["main_queue_len"] == 9
+    assert entry.metadata["plan_id"] == rec.recommended_plan_id
 
 
 def test_1f_ramp_branch_lane_red_light_run_and_green_control_replay():
