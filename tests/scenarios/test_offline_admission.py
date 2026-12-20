@@ -64,11 +64,15 @@ def hardware(request):
     return site.model_copy(update={"mode": "hardware"})
 
 
+def _hardware_supervisor(orch):
+    return OrchestratorSupervisor(orch, now_ms_fn=lambda: 900)
+
+
 @pytest.fixture
 def start_hardware(request):
     """只启动使用内存传输的监督器。无论断言结果如何，都要停止后台线程。"""
     def start(orch):
-        supervisor = OrchestratorSupervisor(orch, now_ms_fn=lambda: 900)
+        supervisor = _hardware_supervisor(orch)
         request.addfinalizer(supervisor.stop)
         report = supervisor.start()
         assert report.passed, report.details
@@ -76,6 +80,23 @@ def start_hardware(request):
         assert orch.get_business_readiness() == (True, {})
 
     return start
+
+
+class _SiteKnowledge(FakeHallKnowledgePort):
+    """仅在内存中登记本站测试条目，默认对应替身的换证答复。"""
+
+    def __init__(self, site_id, doc_ids=("KB_DL_RENEW_01",)):
+        self.site_id = site_id
+        self._doc_ids = tuple(doc_ids)
+
+    def supports_site(self, site_id):
+        return bool(self.site_id) and site_id == self.site_id
+
+    def site_doc_count(self, site_id):
+        return len(self._doc_ids) if self.supports_site(site_id) else 0
+
+    def health_check(self):
+        return self.site_doc_count(self.site_id) > 0
 
 
 def _assemble(cfg, rpc, *, missing=False, host=None, knowledge=None, placeholders=False):
@@ -93,12 +114,14 @@ def _assemble(cfg, rpc, *, missing=False, host=None, knowledge=None, placeholder
             key: unit.model_copy(update={"approved_by": "TEST_ONLY_IN_MEMORY"})
             for key, unit in actions.items()
         }
+    if knowledge is None:
+        knowledge = _SiteKnowledge(cfg.site_id)
     orch = MissionOrchestrator(
         cfg,
         actions,
         **ports,
         audit_port=audit,
-        hall_kb_port=knowledge or FakeHallKnowledgePort(),
+        hall_kb_port=knowledge,
         queue_port=queue,
     )
     return orch, audit, queue
@@ -121,10 +144,12 @@ def test_hardware_gate_blocks_dispatch(hardware, gate):
     rpc = SiteRPC(hardware)
     kb = ApprovedKnowledgeBase([], site_id=hardware.site_id) if gate == "formal_hall_kb" else None
     orch, _, _ = _assemble(hardware, rpc, knowledge=kb, placeholders=gate == "approved_actions")
-    supervisor = None if gate == "safety_monitor" else OrchestratorSupervisor(orch)
+    supervisor = None if gate == "safety_monitor" else _hardware_supervisor(orch)
     try:
-        report = orch.run_self_check(900, "qa")
+        # 只有缺主管反例直接自检，其余通过主管的启动流程隔离待测门禁。
+        report = supervisor.start() if supervisor is not None else orch.run_self_check(900, "qa")
         assert not report.passed
+        assert supervisor is None or not supervisor.is_running
         assert {k for k, ok in report.checks.items() if not ok} == {gate}, report.details
         assert orch.scene == SceneMode.FAULT
         with pytest.raises(RuntimeError):
@@ -382,10 +407,11 @@ def test_cross_site_health_blocks_startup(client, remote):
     cfg = _site(client)
     rpc = SiteRPC(_site(remote))
     orch, _, _ = _assemble(cfg, rpc)
-    supervisor = OrchestratorSupervisor(orch)
+    supervisor = _hardware_supervisor(orch)
     try:
-        report = orch.run_self_check(900, "qa")
+        report = supervisor.start()
         assert not report.passed and orch.scene == SceneMode.FAULT
+        assert not supervisor.is_running
         assert {k for k, ok in report.checks.items() if not ok} == {"offline_speech"}, report.details
     finally:
         supervisor.stop()
@@ -433,7 +459,7 @@ def test_answer_origin_controls_playback(ids, explicit, review, selected, expect
     if selected:
         # 模拟扩展端口，只在有明确来源的组添加字段。旧结果仍走原始类型。
         answer = answer.model_copy(update={"selected_doc_id": selected})
-    kb = FakeHallKnowledgePort()
+    kb = _SiteKnowledge(cfg.site_id, DOCS)
     orch, audit, _ = _assemble(cfg, rpc, knowledge=kb)
     start_hardware(orch)
     with patch.object(kb, "query_approved_kb", return_value=answer):
@@ -460,7 +486,7 @@ def test_answer_origin_controls_playback(ids, explicit, review, selected, expect
 def test_foreign_answer_cannot_use_local_clip(local, remote, start_hardware):
     cfg = _site(local)
     rpc = SiteRPC(cfg)
-    kb = FakeHallKnowledgePort()
+    kb = _SiteKnowledge(cfg.site_id, DOCS)
     orch, audit, _ = _assemble(cfg, rpc, knowledge=kb)
     start_hardware(orch)
     answer = HallQueryResult(
