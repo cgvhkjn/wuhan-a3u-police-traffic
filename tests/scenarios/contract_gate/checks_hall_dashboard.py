@@ -1,0 +1,381 @@
+"""契约门禁组 A：编排契约层 (src/contracts, src/orchestrator) ↔ 大厅服务与复核看板层 (src/hall_service, src/dashboard)。"""
+
+from __future__ import annotations
+
+import ast
+import inspect
+from pathlib import Path
+import tempfile
+import time
+from typing import Any
+
+from .models import CheckResult
+
+
+def run_hall_dashboard_checks(root: Path) -> list[CheckResult]:
+    return [
+        _check_c01_multisite_kb_hardware_admission(root),
+        _check_c02_dashboard_recovery_protocol(root),
+        _check_c03_queue_finish_attempt_signature(),
+        _check_c04_queue_audit_metadata_ticket_no(root),
+        _check_c05_demo_dashboard_motion_audio_chain(root),
+        _check_c06_hall_query_result_site_id(),
+    ]
+
+
+def _build_minimal_hardware_orch(
+    root: Path,
+    db_path: Path,
+    *,
+    kb: Any,
+    site_id: str = "wuhan_jiangan_8f_hall_sim",
+) -> tuple[Any, Any]:
+    from adapters import AimDKRpcClient, HduSpeechClient, RpcResponse, build_adapters_from_site_config
+    from dashboard.audit_store import SQLiteAuditLogStore
+    from hall_service.queue_service import DualSourceQueueService
+    from orchestrator import MissionOrchestrator, load_approved_actions, load_site_config
+    from orchestrator.runtime import OrchestratorSupervisor
+
+    site_cfg = load_site_config(root / "configs" / "sites" / "jiangan_8f_hall_sim.yaml")
+    hw_cfg = site_cfg.model_copy(update={"mode": "hardware", "site_id": site_id})
+
+    def fake_rpc(_method: str, url: str, payload: dict, _timeout: float) -> Any:
+        route = url.rsplit("/", 1)[-1]
+        if route == "health":
+            return RpcResponse(
+                True,
+                200,
+                {
+                    "ready": True,
+                    "purpose": "health",
+                    "site_id": site_id,
+                    "request_id": payload.get("request_id", ""),
+                },
+            )
+        table = {
+            "GetAlertList": {"data": {"alerts": []}},
+            "GetAction": {"info": {"current_action": "MotionControlAction_MOTION"}},
+            "ActionGetState": {"state": "PncServiceState_IDLE"},
+            "GetAudioStatus": {"tts_status": "TTSStatusType_Stop"},
+            "SendMotionCommand": {"state": "CommonState_SUCCESS"},
+            "PlayMediaFile": {"is_sucess": True, "trace_id": payload.get("trace_id", "t1")},
+        }
+        return RpcResponse(True, 200, table.get(route, {}))
+
+    client = AimDKRpcClient(transport=fake_rpc)
+    hdu = HduSpeechClient(hw_cfg.aimdk.hdu_ip, 9001, client=client)
+    bundle = build_adapters_from_site_config(hw_cfg, rpc_client=client, offline_speech_port=hdu)
+    actions = {
+        k: u.model_copy(update={"approved_by": "江岸交警车管中队王警官"})
+        for k, u in load_approved_actions(root / "configs" / "approved_actions.yaml").items()
+    }
+    store = SQLiteAuditLogStore(db_path)
+    queue = DualSourceQueueService(allowed_windows=[w.window_id for w in hw_cfg.windows])
+    orch = MissionOrchestrator(
+        config=hw_cfg,
+        approved_actions=actions,
+        **bundle.as_orchestrator_kwargs(),
+        audit_port=store,
+        hall_kb_port=kb,
+        queue_port=queue,
+    )
+    sup = OrchestratorSupervisor(orch, now_ms_fn=lambda: 1000)
+    return orch, sup
+
+
+def _check_c01_multisite_kb_hardware_admission(root: Path) -> CheckResult:
+    """C01: 多站点未预绑单站 (site_id=None) 正式 ApprovedKnowledgeBase 在 hardware 自检中的准入对齐。"""
+    from hall_service.knowledge_base import ApprovedKnowledgeBase, KnowledgeDoc
+
+    doc = KnowledgeDoc(
+        doc_id="KB_POL_RENEW_TIME",
+        title="驾驶证期满换证时限",
+        question="驾驶证期满换证可以提前多久办理",
+        answer="期满前九十日内可申请换证。",
+        checklist=["身份证明原件"],
+        approved_by="江岸交警车管大队李警官",
+        approved_at="2026-12-08",
+        status="approved",
+        site_ids=["wuhan_jiangan_8f_hall_sim"],
+    )
+    kb = ApprovedKnowledgeBase([doc], site_id=None, allow_unscoped=False)
+    with tempfile.TemporaryDirectory(prefix="gate_c01_") as tmp_dir:
+        orch, sup = _build_minimal_hardware_orch(root, Path(tmp_dir) / "audit.db", kb=kb)
+        try:
+            report = sup.start()
+            kb_ok = report.checks.get("formal_hall_kb", True) is True and report.passed
+            detail = (
+                "多站点正式知识库 (site_id=None, site_ids=['wuhan_jiangan_8f_hall_sim']) 通过 hardware 启动自检"
+                if kb_ok
+                else f"hardware 启动自检失败: checks={report.checks}, details={report.details.get('formal_hall_kb', report.details)}"
+            )
+            return CheckResult(
+                check_id="C01",
+                severity="P0",
+                boundary="Orchestrator ↔ HallKnowledgeBase",
+                owners=("任玉印", "汪佩琦"),
+                title="多站点正式知识库 (site_id=None) 的 hardware 启动自检准入协议",
+                passed=kb_ok,
+                detail=detail,
+                files=("src/orchestrator/state_machine.py", "src/hall_service/knowledge_base.py"),
+            )
+        finally:
+            sup.stop()
+            orch._audit.close()
+
+
+def _check_c02_dashboard_recovery_protocol(root: Path) -> CheckResult:
+    """C02: 看板 /api/recovery 前后端与 MissionOrchestrator.confirm_recovery 事件凭据及身份门禁对齐。"""
+    from orchestrator import state_machine as sm_mod
+
+    app_py = (root / "src" / "dashboard" / "app.py").read_text(encoding="utf-8")
+    index_html = (root / "src" / "dashboard" / "templates" / "index.html").read_text(encoding="utf-8")
+    tree = ast.parse(app_py)
+
+    recovery_body_fields: dict[str, ast.AST | None] = {}
+    confirm_call_kw: set[str] = set()
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef) and node.name == "RecoveryBody":
+            for stmt in node.body:
+                if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                    recovery_body_fields[stmt.target.id] = stmt.value
+        if isinstance(node, ast.Call):
+            is_confirm = (
+                isinstance(node.func, ast.Attribute) and node.func.attr == "confirm_recovery"
+            ) or (
+                node.args
+                and isinstance(node.args[0], ast.Attribute)
+                and node.args[0].attr == "confirm_recovery"
+            )
+            if is_confirm:
+                confirm_call_kw.update(kw.arg for kw in node.keywords if kw.arg)
+
+    sig = inspect.signature(sm_mod.MissionOrchestrator.confirm_recovery)
+    orch_has_event_id = "event_id" in sig.parameters
+    untrusted = getattr(sm_mod, "_UNTRUSTED_DEFAULT_OPERATORS", frozenset())
+
+    issues: list[str] = []
+    if orch_has_event_id and "event_id" not in recovery_body_fields:
+        issues.append("dashboard/app.py RecoveryBody 缺少 event_id 字段")
+    if orch_has_event_id and "event_id" not in confirm_call_kw:
+        issues.append("dashboard/app.py /api/recovery 调用 confirm_recovery 未透传 event_id")
+    if orch_has_event_id and "pending_recovery_event_id" not in index_html:
+        issues.append("dashboard/templates/index.html 未读取并提交 pending_recovery_event_id")
+    if "dashboard_operator" in untrusted and '"dashboard_operator"' in app_py:
+        op_val = recovery_body_fields.get("operator_id")
+        if op_val is not None and "dashboard_operator" in ast.unparse(op_val):
+            issues.append(
+                "RecoveryBody.operator_id 默认值 'dashboard_operator' 位于 state_machine._UNTRUSTED_DEFAULT_OPERATORS 黑名单内"
+            )
+
+    passed = len(issues) == 0
+    return CheckResult(
+        check_id="C02",
+        severity="P0",
+        boundary="Orchestrator ↔ Dashboard",
+        owners=("汪佩琦", "任玉印"),
+        title="看板 /api/recovery 恢复凭据 (event_id) 与操作员默认身份对齐",
+        passed=passed,
+        detail="前后端恢复凭据与身份门禁已对齐" if passed else "；".join(issues),
+        files=(
+            "src/dashboard/app.py",
+            "src/dashboard/templates/index.html",
+            "src/orchestrator/state_machine.py",
+        ),
+    )
+
+
+def _check_c03_queue_finish_attempt_signature() -> CheckResult:
+    """C03: ports.QueueAttemptSettlementPort.finish_attempt 与 DualSourceQueueService.finish_attempt 参数签名对齐。"""
+    from contracts import ports
+    from hall_service.queue_service import DualSourceQueueService
+
+    proto = getattr(ports, "QueueAttemptSettlementPort", None)
+    if proto is None:
+        return CheckResult(
+            check_id="C03",
+            severity="P1",
+            boundary="Contracts ↔ QueueService",
+            owners=("任玉印", "汪佩琦"),
+            title="叫号结算端口 finish_attempt 方法签名一致性",
+            passed=False,
+            detail="contracts.ports 尚未定义 QueueAttemptSettlementPort 显式契约",
+            files=("src/contracts/ports.py", "src/hall_service/queue_service.py"),
+        )
+
+    p_sig = inspect.signature(proto.finish_attempt)
+    q_sig = inspect.signature(DualSourceQueueService.finish_attempt)
+    p_param = p_sig.parameters.get("retry_reason")
+    q_param = q_sig.parameters.get("retry_reason")
+
+    issues: list[str] = []
+    if p_param is None or q_param is None:
+        issues.append("finish_attempt 缺少 retry_reason 参数")
+    else:
+        if p_param.kind != q_param.kind:
+            issues.append(
+                f"retry_reason 传参类型不一致: ports.py 为 {p_param.kind.name}，queue_service.py 为 {q_param.kind.name}"
+            )
+        if (p_param.default is inspect.Parameter.empty) != (q_param.default is inspect.Parameter.empty):
+            issues.append(
+                f"retry_reason 默认值不一致: ports.py default={p_param.default!r}，queue_service.py default={q_param.default!r}"
+            )
+
+    passed = len(issues) == 0
+    return CheckResult(
+        check_id="C03",
+        severity="P1",
+        boundary="Contracts ↔ QueueService",
+        owners=("任玉印", "汪佩琦"),
+        title="QueueAttemptSettlementPort.finish_attempt 参数签名一致性",
+        passed=passed,
+        detail="契约与实现签名完全一致" if passed else "；".join(issues),
+        files=("src/contracts/ports.py", "src/hall_service/queue_service.py"),
+    )
+
+
+def _check_c04_queue_audit_metadata_ticket_no(root: Path) -> CheckResult:
+    """C04: 编排器 handle_queue_call 写入的审计记录 metadata 是否显式携带结构化 ticket_no。"""
+    from adapters import build_adapters_from_site_config
+    from dashboard.audit_store import SQLiteAuditLogStore
+    from hall_service.queue_service import DualSourceQueueService
+    from orchestrator import MissionOrchestrator, load_approved_actions, load_site_config
+
+    site_cfg = load_site_config(root / "configs" / "sites" / "jiangan_8f_hall_sim.yaml")
+    actions = load_approved_actions(root / "configs" / "approved_actions.yaml")
+    bundle = build_adapters_from_site_config(site_cfg)
+    with tempfile.TemporaryDirectory(prefix="gate_c04_") as tmp_dir:
+        store = SQLiteAuditLogStore(Path(tmp_dir) / "audit.db")
+        try:
+            queue = DualSourceQueueService(allowed_windows=[w.window_id for w in site_cfg.windows])
+            orch = MissionOrchestrator(
+                config=site_cfg,
+                approved_actions=actions,
+                **bundle.as_orchestrator_kwargs(),
+                audit_port=store,
+                queue_port=queue,
+            )
+            queue.submit_manual_call("A108", "W01", "staff_01", 1000)
+            orch.handle_queue_call(now_ms=1100)
+            q_params = inspect.signature(store.query_recent).parameters
+            q_kw = {"site_id": site_cfg.site_id} if "site_id" in q_params else {}
+            rows = store.query_recent(limit=5, category="queue_call", **q_kw)
+            has_ticket_key = bool(rows) and rows[0].get("metadata", {}).get("ticket_no") == "A108"
+            return CheckResult(
+                check_id="C04",
+                severity="P1",
+                boundary="Orchestrator ↔ AuditStore",
+                owners=("任玉印", "汪佩琦"),
+                title="叫号审计记录 metadata['ticket_no'] 结构化回执字段（免除正则扒 summary）",
+                passed=has_ticket_key,
+                detail=(
+                    "queue_call 审计 metadata 已显式包含 ticket_no='A108'"
+                    if has_ticket_key
+                    else f"queue_call 审计 metadata 缺失 ticket_no（实测 metadata={rows[0].get('metadata') if rows else None}），SQLiteAuditLogStore 仍被迫用正则解析中文 summary"
+                ),
+                files=("src/orchestrator/state_machine.py", "src/dashboard/audit_store.py"),
+            )
+        finally:
+            store.close()
+
+
+def _check_c05_demo_dashboard_motion_audio_chain(root: Path) -> CheckResult:
+    """C05: dashboard.demo.build_demo_dashboard 装配出的编排器能否正常派发标准宣传手势动作。"""
+    from contracts.models import LampPhase
+    from dashboard.audit_store import SQLiteAuditLogStore
+    from dashboard.demo import build_demo_dashboard
+    from orchestrator import MissionOrchestrator
+
+    with tempfile.TemporaryDirectory(prefix="gate_c05_") as tmp_dir:
+        store = SQLiteAuditLogStore(Path(tmp_dir) / "audit.db")
+        try:
+            demo_bundle = build_demo_dashboard(root / "configs", store)
+            opts = dict(demo_bundle["orchestrator_options"])
+            opts["audit_port"] = store
+            opts["queue_port"] = demo_bundle["queue_service"]
+            orch = MissionOrchestrator(**opts)
+            now_ms = int(time.time() * 1000)
+            if hasattr(orch._signal, "set_phase"):
+                orch._signal.set_phase(LampPhase.RED, timestamp_ms=now_ms)
+            decision = orch.handle_traffic_publicity_step(now_ms=now_ms)
+            motion_ok = bool(decision.executed and decision.receipt and decision.receipt.motion_accepted)
+            return CheckResult(
+                check_id="C05",
+                severity="P1",
+                boundary="DashboardDemo ↔ Adapters",
+                owners=("汪佩琦", "吴鑫"),
+                title="领导探班演示装配 (build_demo_dashboard) 手势动作与语音同步可达性",
+                passed=motion_ok,
+                detail=(
+                    "演示装配下标准手势与语音同步派发成功"
+                    if motion_ok
+                    else f"演示装配下宣传执行失败: executed={decision.executed}, reason={decision.reason}, receipt={decision.receipt}"
+                ),
+                files=("src/dashboard/demo.py", "src/adapters/__init__.py", "src/adapters/offline_speech.py"),
+            )
+        finally:
+            store.close()
+
+
+def _check_c06_hall_query_result_site_id() -> CheckResult:
+    """C06: ApprovedKnowledgeBase.query_approved_kb_for_site 返回结果是否携带命中的 site_id。"""
+    from contracts.models import HallQueryRequest, HallQueryResult
+    from hall_service.knowledge_base import ApprovedKnowledgeBase, KnowledgeDoc
+
+    if "site_id" not in HallQueryResult.model_fields:
+        return CheckResult(
+            check_id="C06",
+            severity="P2",
+            boundary="Contracts ↔ HallKnowledgeBase",
+            owners=("任玉印", "汪佩琦"),
+            title="HallQueryResult.site_id 结果级站点溯源字段填充",
+            passed=False,
+            detail="HallQueryResult 模型尚未包含 site_id 字段",
+            files=("src/contracts/models.py", "src/hall_service/knowledge_base.py"),
+        )
+
+    doc = KnowledgeDoc(
+        doc_id="KB_01",
+        title="驾驶证期满换证",
+        question="驾驶证期满换证怎么办理",
+        answer="期满前九十日内可换证。",
+        approved_by="王警官",
+        approved_at="2026-12-08",
+        status="approved",
+        site_ids=["wuhan_jiangan_8f_hall_sim"],
+    )
+    kb = ApprovedKnowledgeBase([doc])
+    fn = getattr(kb, "query_approved_kb_for_site", None)
+    if not callable(fn):
+        return CheckResult(
+            check_id="C06",
+            severity="P2",
+            boundary="Contracts ↔ HallKnowledgeBase",
+            owners=("汪佩琦",),
+            title="HallQueryResult.site_id 结果级站点溯源字段填充",
+            passed=False,
+            detail="ApprovedKnowledgeBase 未实现 query_approved_kb_for_site",
+            files=("src/hall_service/knowledge_base.py",),
+        )
+    res = fn(
+        HallQueryRequest(query_text="驾驶证期满换证怎么办理", timestamp_ms=1000),
+        0.5,
+        site_id="wuhan_jiangan_8f_hall_sim",
+    )
+    res_site = getattr(res, "site_id", "")
+    ok = res_site == "wuhan_jiangan_8f_hall_sim"
+    return CheckResult(
+        check_id="C06",
+        severity="P2",
+        boundary="Orchestrator ↔ HallKnowledgeBase",
+        owners=("汪佩琦",),
+        title="HallQueryResult.site_id 结果级站点溯源字段填充",
+        passed=ok,
+        detail=(
+            f"HallQueryResult.site_id 已填充 {res_site!r}"
+            if ok
+            else f"query_approved_kb_for_site 返回的 HallQueryResult.site_id={res_site!r}（为空，未写入当前检索站点）"
+        ),
+        files=("src/hall_service/knowledge_base.py", "src/orchestrator/state_machine.py"),
+    )
