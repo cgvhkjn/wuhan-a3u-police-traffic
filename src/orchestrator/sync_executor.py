@@ -119,6 +119,34 @@ class SyncActionAudioExecutor:
             return
         yield
 
+    @contextmanager
+    def _motion_cancel_scope(
+        self, is_cancelled: Callable[[], bool] | None
+    ) -> Iterator[None]:
+        """A01：若动作端口实现 MotionCancelScopePort，将编排取消判定透传至动作提交临界区。"""
+        fn = self._effective_cancel_fn(is_cancelled)
+        scope_fn = getattr(self._motion, "cancel_scope", None)
+        if fn is not None and callable(scope_fn):
+            with scope_fn(fn):
+                yield
+            return
+        yield
+
+    def _check_motion_matches_action(
+        self,
+        unit: ApprovedActionUnit,
+        is_cancelled: Callable[[], bool] | None = None,
+    ) -> bool:
+        """C09：若动作端口实现 MotionActionMatchPort，在派发前校验动作与审核音频映射一致，避免先执行后复位。"""
+        match_fn = getattr(self._motion, "matches_action", None)
+        if not callable(match_fn):
+            return True
+        try:
+            with self._motion_cancel_scope(is_cancelled):
+                return match_fn(unit) is True
+        except Exception:
+            return False
+
     def _cancelled_after_motion(
         self, unit: ApprovedActionUnit, motion_ok: bool
     ) -> SyncExecutionReceipt:
@@ -183,7 +211,11 @@ class SyncActionAudioExecutor:
                 return True
         if self._require_media_ready and not network_online:
             return True
-        if getattr(self._audio, "_tts_online", None) is False:
+        # C11：优先读取公开只读属性 tts_online，兼容旧实现私有 _tts_online
+        tts_online = getattr(self._audio, "tts_online", None)
+        if tts_online is None:
+            tts_online = getattr(self._audio, "_tts_online", None)
+        if tts_online is False:
             return True
         if getattr(self._audio, "_require_offline_media", None) is True and not network_online:
             return True
@@ -221,8 +253,10 @@ class SyncActionAudioExecutor:
         is_cancelled: Callable[[], bool] | None = None,
         *,
         pre_dispatch_check: Callable[[], bool] | None = None,
+        local_validity_check: Callable[[], bool] | None = None,
+        recheck_signal_predicate: Callable[[float], bool] | None = None,
     ) -> SyncExecutionReceipt:
-        """同步触发动作与播报（P0-R07/08/09、P1-R09/10/12）。"""
+        """同步触发动作与播报（A01/A02、C09/C11、P0-R07/08/09、P1-R09/10/12）。"""
         self._assert_admission()
         req_trace = f"{unit.action_id}_{uuid.uuid4().hex[:8]}"
 
@@ -239,9 +273,13 @@ class SyncActionAudioExecutor:
 
         use_online_tts = (not self._prefer_offline) and self._can_use_online_tts(network_online)
         ran_external_media_check = False
+        media_check_elapsed_ms = 0.0
         if not use_online_tts:
             ran_external_media_check = hasattr(self._audio, "media_ready")
-            if not self._check_offline_media_ready(unit.offline_audio_file, is_cancelled):
+            t_media_start = time.monotonic() * 1000.0
+            media_ok = self._check_offline_media_ready(unit.offline_audio_file, is_cancelled)
+            media_check_elapsed_ms = max(0.0, time.monotonic() * 1000.0 - t_media_start)
+            if not media_ok:
                 return SyncExecutionReceipt(
                     action_id=unit.action_id,
                     motion_id=unit.motion_id,
@@ -262,9 +300,50 @@ class SyncActionAudioExecutor:
                     start_skew_ms=0.0,
                 )
 
-        # P0-R09 & P1-R12：外部媒体预检完成后、动作派发紧邻前复核准入（如主管仍在运行）与灯态/指令有效期
+        # C09：动作派发前校验动作-音频映射匹配，不匹配直接拒发（动作与音频 RPC 均为 0）
+        if not self._check_motion_matches_action(unit, is_cancelled):
+            return SyncExecutionReceipt(
+                action_id=unit.action_id,
+                motion_id=unit.motion_id,
+                trace_id="",
+                audio_mode="motion_action_mismatch",
+                motion_accepted=False,
+                audio_accepted=False,
+                start_skew_ms=0.0,
+            )
+
+        # P0-R09 / C11 / P1-R12：先执行零 I/O 准入、取消与本地时钟有效性校验；
+        # 仅当外部媒体预检确实发生显著阻塞或时钟前进（或调用方显式要求）时才重读外部信号灯。
         self._assert_admission()
-        if ran_external_media_check and pre_dispatch_check is not None and pre_dispatch_check() is not True:
+        if self._effective_cancel(is_cancelled):
+            return SyncExecutionReceipt(
+                action_id=unit.action_id,
+                motion_id=unit.motion_id,
+                trace_id="",
+                audio_mode="cancelled",
+                motion_accepted=False,
+                audio_accepted=False,
+                start_skew_ms=0.0,
+            )
+        if local_validity_check is not None and local_validity_check() is not True:
+            return SyncExecutionReceipt(
+                action_id=unit.action_id,
+                motion_id=unit.motion_id,
+                trace_id="",
+                audio_mode="cancelled",
+                motion_accepted=False,
+                audio_accepted=False,
+                start_skew_ms=0.0,
+            )
+        should_recheck_signal = (
+            ran_external_media_check
+            and pre_dispatch_check is not None
+            and (
+                recheck_signal_predicate is None
+                or recheck_signal_predicate(media_check_elapsed_ms) is True
+            )
+        )
+        if should_recheck_signal and pre_dispatch_check is not None and pre_dispatch_check() is not True:
             return SyncExecutionReceipt(
                 action_id=unit.action_id,
                 motion_id=unit.motion_id,
@@ -278,23 +357,49 @@ class SyncActionAudioExecutor:
         mono_start = time.monotonic() * 1000.0
         t_motion = self._clock_ms()
 
-        # P1-R09：严格布尔判定动作回执；异常或非字面 bool（如整数 1）一律判动作结果未知
+        # A01 / A02 / P1-R09：透传动作取消域并严格三态判定回执（区分明确拒绝、提交前取消、未知）
         motion_ok = False
         motion_unknown = False
+        motion_cancelled = False
         try:
-            raw_motion = self._motion.play_motion(
-                motion_id=unit.motion_id,
-                duration_ms=unit.duration_ms,
-                auto_reset=True,
-            )
+            with self._motion_cancel_scope(is_cancelled):
+                raw_motion = self._motion.play_motion(
+                    motion_id=unit.motion_id,
+                    duration_ms=unit.duration_ms,
+                    auto_reset=True,
+                )
             if raw_motion is True:
                 motion_ok = True
             elif raw_motion is False:
                 motion_ok = False
+            elif isinstance(raw_motion, tuple) and len(raw_motion) == 2:
+                m_ok, m_tag = raw_motion
+                tag_upper = m_tag.strip().upper() if isinstance(m_tag, str) else ""
+                if m_ok is False and tag_upper == "CANCELLED":
+                    motion_cancelled = True
+                elif m_ok is False and tag_upper == "UNCONFIRMED":
+                    motion_unknown = True
+                elif m_ok is True and tag_upper not in ("UNCONFIRMED", "CANCELLED"):
+                    motion_ok = True
+                elif m_ok is False:
+                    motion_ok = False
+                else:
+                    motion_unknown = True
             else:
                 motion_unknown = True
         except Exception:
             motion_unknown = True
+
+        if motion_cancelled:
+            return SyncExecutionReceipt(
+                action_id=unit.action_id,
+                motion_id=unit.motion_id,
+                trace_id="",
+                audio_mode="cancelled",
+                motion_accepted=False,
+                audio_accepted=False,
+                start_skew_ms=0.0,
+            )
 
         if motion_unknown:
             return SyncExecutionReceipt(
@@ -308,8 +413,9 @@ class SyncActionAudioExecutor:
                 motion_unknown=True,
             )
 
+        # C11：动作与语音同步窗口内禁止额外外部拉灯，仅执行零 I/O 取消及本地时钟有效期校验
         if self._effective_cancel(is_cancelled) or (
-            pre_dispatch_check is not None and pre_dispatch_check() is not True
+            local_validity_check is not None and local_validity_check() is not True
         ):
             return self._cancelled_after_motion(unit, motion_ok)
 

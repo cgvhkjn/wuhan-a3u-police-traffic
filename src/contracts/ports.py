@@ -13,6 +13,7 @@ from contextlib import AbstractContextManager
 from typing import Any, Callable, Protocol, runtime_checkable
 
 from .models import (
+    ApprovedActionUnit,
     AuditLogEntry,
     EmergencyState,
     HallQueryRequest,
@@ -32,17 +33,50 @@ from .models import (
 
 @runtime_checkable
 class RobotMotionPort(Protocol):
-    """吴鑫（src/adapters/）：对应 AimDK MotionCommandService/SendMotionCommand。"""
+    """吴鑫（src/adapters/）：对应 AimDK MotionCommandService/SendMotionCommand。
 
-    def play_motion(self, motion_id: str, duration_ms: int, auto_reset: bool = True) -> bool: ...
+    三态回执语义（A02 / P1-R09）：
+    - 字面 `True`（或 `(True, ...)`）：明确受理；
+    - 字面 `False`（或 `(False, reason)` 且 `reason` 非 `"UNCONFIRMED"`/`"CANCELLED"`）：明确拒绝；
+    - `(False, "CANCELLED")`：提交临界区前被取消，不播放关联语音、不留未知锁；
+    - `(False, "UNCONFIRMED")`、抛出异常或返回非布尔值：判定 `motion_unknown=True`，严禁继续播音或重派。
+    """
+
+    def play_motion(
+        self, motion_id: str, duration_ms: int, auto_reset: bool = True
+    ) -> bool | tuple[bool, str]: ...
     def pause_motion(self, motion_id: str) -> bool: ...
     def reset_motion(self, motion_id: str = "") -> bool: ...
     def health_check(self) -> bool: ...
 
 
 @runtime_checkable
+class MotionCancelScopePort(Protocol):
+    """吴鑫（src/adapters/）动作端口可选取消域协议（A01）：将编排控制代次失效信号透传至提交点。
+
+    实现方应在进入底层传输（如 `post_json`）临界区前检查当前绑定的 `is_cancelled()`：
+    - 提交前已取消时拒绝下发并返回 `(False, "CANCELLED")`（编排层不播放关联语音、不留未知锁）；
+    - 已进入传输但超时/异常/响应缺失状态字段时，应抛出异常或返回 `(False, "UNCONFIRMED")`。
+    """
+
+    def cancel_scope(self, is_cancelled: Callable[[], bool]) -> AbstractContextManager[None]: ...
+
+
+@runtime_checkable
+class MotionActionMatchPort(Protocol):
+    """吴鑫（src/adapters/）动作端口可选审核动作-录音匹配校验协议（C09）。"""
+
+    def matches_action(self, unit: ApprovedActionUnit) -> bool:
+        """无副作用核验目标动作与离线音频是否属于同一份已审核映射；非字面 True 或异常一律拒发。"""
+        ...
+
+
+@runtime_checkable
 class RobotAudioPort(Protocol):
-    """吴鑫（src/adapters/）：对应 AimDK TTSService & HalAudioService。"""
+    """吴鑫（src/adapters/）：对应 AimDK TTSService & HalAudioService。
+
+    公开属性约定（C11）：适配器应暴露公开只读布尔属性 `tts_online: bool`（不再依赖私有 `_tts_online`）。
+    """
 
     def play_tts(self, text: str, trace_id: str, domain: str = "wuhan_traffic") -> tuple[bool, str]:
         """联网 TTS 播报，返回 (is_accepted, actual_trace_id)。"""
@@ -118,12 +152,49 @@ class RobotNavPort(Protocol):
 
 
 @runtime_checkable
+class NavUnknownClearancePort(Protocol):
+    """吴鑫（src/adapters/）导航端口可选未知提交人工核销协议（C08 · P0）。
+
+    跨组核销顺序约定：
+    1. 编排层完成操作员具名身份、服务端鉴权、事件绑定、核查依据与待核清存在性校验；
+    2. 读取 `get_pending_unknown_nav()` 获取待核清记录（含本地 `event_id`、目标点/位姿、原因）；
+    3. 调用 `acknowledge_unknown_submission_cleared(event_id=..., operator_id=..., evidence=..., now_ms=...)`；
+    4. 仅当适配器返回字面 `True` 且期间无新安全风险时，编排层方可结算自身未知锁并写入 `CLEARED` 审计。
+    """
+
+    def get_pending_unknown_nav(self) -> dict[str, Any] | None: ...
+
+    def acknowledge_unknown_submission_cleared(
+        self,
+        *,
+        event_id: str,
+        operator_id: str,
+        evidence: str,
+        now_ms: int,
+    ) -> bool: ...
+
+
+@runtime_checkable
 class RobotSafetyPort(Protocol):
     """吴鑫（src/adapters/）：对应 AimDK HalEmergencyService & HDSService。"""
 
     def trigger_software_estop(self) -> bool: ...
     def get_emergency_state(self) -> EmergencyState: ...
     def get_active_alerts(self) -> list[HDSAlert]: ...
+
+
+@runtime_checkable
+class SoftwareEstopReleasePort(Protocol):
+    """吴鑫（src/adapters/）安全端口可选软件急停受控解除协议（C07 · P0）。
+
+    跨组恢复顺序约定：
+    授权及当前事件凭据校验、本地停机核清、确认无硬急停及阻断告警后，由编排层调用 `release_software_estop()`；
+    返回 `True` 仅表示解除请求已受理，编排层必须随后获取解除后的新鲜设备安全态确认解除完成，
+    并完成全量必需端口复检与提交前本地安全态复核后，方可恢复 `IDLE`。
+    适配器可选暴露只读布尔属性 `software_estop_release_pending: bool` 以区分等待设备确认态。
+    """
+
+    def release_software_estop(self) -> bool: ...
 
 
 @runtime_checkable
@@ -162,13 +233,24 @@ class HallKnowledgePort(Protocol):
 
 @runtime_checkable
 class HallKnowledgeSitePort(Protocol):
-    """汪佩琦（src/hall_service/）可选站点隔离与正式准入扩展协议（P0-R09 / P1-10 / P1-R16）。"""
+    """汪佩琦（src/hall_service/）可选站点隔离与正式准入扩展协议（C01 / P0-R09 / P1-10 / P1-R16）。"""
 
     def supports_site(self, site_id: str) -> bool: ...
     def query_approved_kb_for_site(
         self, req: HallQueryRequest, threshold: float, *, site_id: str
     ) -> HallQueryResult: ...
     def health_check(self) -> bool: ...
+
+
+@runtime_checkable
+class HallKnowledgeSiteCountPort(Protocol):
+    """汪佩琦（src/hall_service/）多站点正式知识库按站计数扩展协议（C01 · P0）。
+
+    当正式知识库未预绑定单一站点（`site_id=None`）时，应暴露 `site_doc_count(site_id)`（及可选 `site_health_check(site_id)`），
+    保证计数、健康检查与查询使用同一可信站点范围，不依赖隐式 ContextVar 侧信道。
+    """
+
+    def site_doc_count(self, site_id: str) -> int: ...
 
 
 @runtime_checkable
@@ -221,7 +303,11 @@ class PerceptionPort(Protocol):
 
 @runtime_checkable
 class TrafficTimingAdvisorPort(Protocol):
-    """尹文卓（src/perception/）：基于交警离线红绿灯方案库的态势研判与模拟配时建议。"""
+    """尹文卓（src/perception/）：基于交警离线红绿灯方案库的态势研判与模拟配时建议。
+
+    参考时钟约定（C13）：实现方可通过构造注入 `clock_ms_fn` 或在 `recommend_plan` 接受可选关键字
+    `now_ms: int | None = None` 对齐虚拟回放时钟；编排层会在签名支持时自动传入 `now_ms=now_ms`。
+    """
 
     def recommend_plan(
         self, snapshot: TrafficFlowSnapshot, plans: list[TimingPlanOption]

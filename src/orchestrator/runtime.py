@@ -118,9 +118,27 @@ def build_orchestrator_from_files(
     if failures:
         raise TypeError("模块契约校验失败：\n - " + "\n - ".join(failures))
 
+    for cb_name in ("recovery_authenticator", "clock_ms_fn", "monotonic_fn"):
+        cb_val = ports.get(cb_name)
+        if cb_val is not None and not callable(cb_val):
+            raise TypeError(f"模块契约校验失败：{cb_name} 必须为可调用对象或 None")
+
     site_cfg = load_site_config(site_config_path)
     actions = load_approved_actions(approved_actions_path)
     plans = load_offline_timing_plans(timing_plans_path) if timing_plans_path else []
+
+    extra_kwargs: dict[str, Any] = {}
+    for opt_name in (
+        "vision_action_map",
+        "clock_ms_fn",
+        "recovery_authenticator",
+        "monotonic_fn",
+        "max_vision_event_age_ms",
+        "max_vision_event_future_skew_ms",
+        "signal_recheck_threshold_ms",
+    ):
+        if opt_name in ports and ports[opt_name] is not None:
+            extra_kwargs[opt_name] = ports[opt_name]
 
     return MissionOrchestrator(
         config=site_cfg,
@@ -137,6 +155,7 @@ def build_orchestrator_from_files(
         timing_advisor_port=ports.get("timing_advisor_port"),
         offline_speech_port=ports.get("offline_speech_port"),
         offline_timing_plans=plans,
+        **extra_kwargs,
     )
 
 
