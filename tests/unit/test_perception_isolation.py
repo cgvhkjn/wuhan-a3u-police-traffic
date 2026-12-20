@@ -374,6 +374,43 @@ def test_capture_failure_discards_inflight_frame_and_allows_recovery(
     assert (snapshot.timestamp_ms, snapshot.pedestrian_count) == (99_950, 1)
 
 
+@pytest.mark.parametrize("read_error", [False, True])
+def test_replayed_last_frame_after_capture_failure_cannot_restore_snapshot(monkeypatch, read_error):
+    original = Frame(100_000)
+    frames = iter([original, None, original, Frame(100_001)])
+    source = MockFrameSource()
+
+    def read():
+        frame = next(frames)
+        if frame is None and read_error:
+            raise OSError("capture failed")
+        return frame
+
+    monkeypatch.setattr(source, "next_frame", read)
+    monkeypatch.setattr("perception.pipeline.time.time", lambda: 101)
+    service = PerceptionService(
+        SCENE, source=source, detector=MockDetector([PERSON]), auto_step_on_poll=False
+    )
+
+    def snapshot():
+        value = service.get_flow_snapshot("I", "L")
+        return value.timestamp_ms, value.pedestrian_count, value.source_site_id
+
+    service.process_frame()
+    assert snapshot() == (100_000, 1, "A")
+    if read_error:
+        with pytest.raises(OSError, match="capture failed"):
+            service.process_frame()
+    else:
+        assert service.process_frame() == []
+    assert snapshot() == (0, 0, "A")
+    assert service.process_frame() == []
+    assert snapshot() == (0, 0, "A")
+    assert next(iter(service.tracker.tracks.values())).observation_count == 1
+    service.process_frame()
+    assert snapshot() == (100_001, 1, "A")
+
+
 @pytest.mark.parametrize("timestamp", ["bad", True, 100_001.0])
 def test_invalid_timestamp_is_reported_before_detection_and_degrades(timestamp, monkeypatch):
     seen = []

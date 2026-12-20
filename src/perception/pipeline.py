@@ -139,7 +139,9 @@ class PerceptionService(OfflineTimingAdvisor):
         """持服务锁调用。先核对采集代次，再比较帧时间戳。"""
         if generation != self._capture_generation:
             return False
-        if timestamp_ms < max(self._last_frame_ms, self.flow.last_update_ms):
+        watermark = max(self._last_frame_ms, self.flow.last_update_ms)
+        # 降级后必须看到更新的帧；同一毫秒的重投无法证明采集已恢复。
+        if timestamp_ms < watermark or (self._processing_failed and timestamp_ms == watermark):
             return False
         self._last_frame_ms = timestamp_ms
         return True
