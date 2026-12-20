@@ -148,7 +148,8 @@ class A3USafetyAdapter:
         self._stop_inflight = 0
         self._stopping_events: set[str] = set()
         self._stop_epoch = 0
-        self._release_pending = False
+        # 受理后保留标记，直到新风险使本次解除失效。设备确认仅清除软急停锁存。
+        self._release_accepted = False
 
     @property
     def hds_available(self) -> bool | None:
@@ -189,9 +190,14 @@ class A3USafetyAdapter:
             or (self._software_event is not None and alert.level == AlertLevel.H1_FATAL)
         }
 
+    @property
+    def _release_pending(self) -> bool:
+        """持锁读取。受理后且尚未取得新设备证据时仍须保持锁定。"""
+        return self._release_accepted and self._software_estop_latched
+
     def _invalidate_release_locked(self) -> None:
         self._stop_epoch += 1
-        self._release_pending = False
+        self._release_accepted = False
         if self._release_handoff is not None:
             self._release_handoff.revoke()
 
@@ -258,8 +264,10 @@ class A3USafetyAdapter:
         )
 
     def release_software_estop(self) -> bool:
-        """受理之后仍须新设备证据。与新风险交错的在途解除按未确认处理。"""
+        """仅本次新指令被受理时返回 True。重复调用不能代替设备状态确认。"""
         with self._lock:
+            if self._release_handoff is not None:
+                return False
             epoch = self._stop_epoch
         self.get_active_alerts()
 
@@ -268,7 +276,10 @@ class A3USafetyAdapter:
                 return self._can_release_locked(epoch)
 
         with self._lock:
-            if self._release_handoff is not None or not self._can_release_locked(epoch):
+            # 本轮 HDS 可能刚确认上一次解除。此时不能重发指令并重新锁存。
+            if self._release_accepted or self._release_handoff is not None:
+                return False
+            if not self._can_release_locked(epoch):
                 return False
             self._release_handoff = RpcHandoff(commit)
         try:
@@ -280,7 +291,7 @@ class A3USafetyAdapter:
                 self._software_estop_latched = True
                 conflict = not self._can_release_locked(epoch)
                 self._invalidate_release_locked()
-                self._release_pending = bool(accepted and not conflict)
+                self._release_accepted = bool(accepted and not conflict)
                 if conflict:
                     self._stop_inflight += 1
             if conflict:
@@ -338,7 +349,6 @@ class A3USafetyAdapter:
                     self._hardware_event = uuid.uuid4().hex
             if self._release_pending and not state.is_triggered and self._hds_clear_locked():
                 self._software_estop_latched = False
-                self._release_pending = False
             self._ros_emergency_state = state.model_copy()
             self._ros_state_updated_at = received
 
@@ -591,7 +601,6 @@ class A3USafetyAdapter:
                 and self._hds_clear_locked()
             ):
                 self._software_estop_latched = False
-                self._release_pending = False
 
     def health_check(self) -> bool:
         """与告警读取共用 HDS 门控、校验和缓存，不回退到裸 TCP 探测。"""

@@ -10,7 +10,10 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
+import uuid
 from collections import OrderedDict
+from dataclasses import dataclass
 from typing import Any, Callable
 
 from contracts.models import AimDKEndpointsConfig, NavTaskState, PollingGuardConfig
@@ -26,6 +29,19 @@ def _as_clean_str(value: Any) -> str:
     if value is None:
         return ""
     return str(value).strip()
+
+
+@dataclass(frozen=True, slots=True)
+class _UnknownNavigation:
+    """未获可信回执的原始请求。仅供本机排查，事件号不是设备任务号或核销凭据。"""
+
+    event_id: str
+    submitted_at: float
+    map_id: int
+    requested_task_id: int
+    target_id: int | None
+    pose: tuple[float, float, float] | None
+    reason: str
 
 
 class A3UNavAdapter:
@@ -57,20 +73,26 @@ class A3UNavAdapter:
         self._resume_url = f"{pnc_base}/ActionResume"
         self._cancel_url = f"{pnc_base}/ActionCancel"
 
+        self._monotonic = monotonic_fn or time.monotonic
         self._state_gate = MinIntervalGate(
             self._guard.nav_poll_interval_sec,
-            monotonic_fn=monotonic_fn,
+            monotonic_fn=self._monotonic,
         )
         self._state_gate.bind(self._client, self._get_state_url, 1.000001)
         self._lock = threading.Lock()
         self._last_task_id: str = ""
         self._submitting = False
-        self._unknown_submission = False
+        self._pending_nav: _UnknownNavigation | None = None
         self._pending_cancels: set[str] = set()
         self._cached_states: OrderedDict[str, NavTaskState] = OrderedDict()
         self._pending_polls: dict[str, object] = {}
         self._latest_probe: object | None = None
         self._last_health_ok: bool | None = None
+
+    @property
+    def _unknown_submission(self) -> bool:
+        # 锁定状态只取决于未核清记录，避免布尔标记与记录各自更新。
+        return self._pending_nav is not None
 
     @property
     def last_task_id(self) -> str:
@@ -188,27 +210,44 @@ class A3UNavAdapter:
                 return False, ""  # 本次明确未发送
             self._submitting = True
         try:
+            # 在交给传输层之前复制标量，避免错误回执或原地修改污染目标和时间。
+            event_id = uuid.uuid4().hex
+            submitted_at = self._monotonic()
+            map_id, requested_id = payload["map_id"], payload["task_id"]
+            target_id = payload.get("target_id")
+            pose = None
+            if target_id is None:
+                position = payload["pose"]["position"]
+                pose = (position["x"], position["y"], payload["pose"]["angle"])
+
             try:
                 resp = self._client.post_json(url, payload)
+                state = resp.data.get("state") if resp.ok is True else None
+                returned_id = self._parse_task_id(resp.data.get("task_id")) if resp.ok else ""
             except Exception:
-                # 请求可能已经送达。先锁住后续派发，再交由编排记录 UNCONFIRMED。
-                with self._lock:
-                    self._unknown_submission = True
-                logger.exception("导航提交异常，禁止重派，请人工核对设备状态")
-                return True, ""
-            state = resp.data.get("state") if resp.ok is True else None
-            if state == "CommonState_FAILED":
-                return False, ""
-            returned_id = self._parse_task_id(resp.data.get("task_id"))
+                reason = "rpc_exception"
+            else:
+                if state == "CommonState_FAILED":
+                    return False, ""
+                if resp.ok is not True:
+                    reason = "rpc_failed"
+                elif state != COMMON_STATE_SUCCESS:
+                    reason = "invalid_state"
+                elif not returned_id:
+                    reason = "invalid_task_id"
+                else:
+                    with self._lock:
+                        self._last_task_id = returned_id
+                        self._remember_task_state_locked(returned_id, NavTaskState.RUNNING)
+                    return True, returned_id
+
+            # 请求可能已经送达。核清协议尚未确定，急停、探活和其他任务回执均不能解锁。
             with self._lock:
-                if state != COMMON_STATE_SUCCESS or not returned_id:
-                    # 旧端口没有核销缺号任务的授权接口。不能用软件急停或其他 ID 清除此锁。
-                    self._unknown_submission = True
-                    logger.error("导航提交未确认，禁止重派，请人工核对设备状态")
-                    return True, ""
-                self._last_task_id = returned_id
-                self._remember_task_state_locked(returned_id, NavTaskState.RUNNING)
-                return True, returned_id
+                self._pending_nav = _UnknownNavigation(
+                    event_id, submitted_at, map_id, requested_id, target_id, pose, reason,
+                )
+            logger.error("导航提交未确认，禁止重派，事件=%s 原因=%s", event_id, reason)
+            return True, ""
         finally:
             with self._lock:
                 self._submitting = False

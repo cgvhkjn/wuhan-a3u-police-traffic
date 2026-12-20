@@ -104,6 +104,64 @@ def test_release_loses_to_new_stop(monkeypatch, inflight):
     assert d.port.get_emergency_state().software_emergency_stop
 
 
+@pytest.mark.parametrize("confirm", ["ros", "hds", "on_retry"])
+def test_release_once_until_next_software_stop(confirm):
+    d = Device()
+    assert d.port.trigger_software_estop()
+    assert d.port.release_software_estop()
+    d.now = 1
+    assert not d.port.release_software_estop()
+    assert d.port.get_emergency_state().software_emergency_stop
+    if confirm == "ros":
+        d.port.update_ros_emergency_state(EmergencyState())
+    else:
+        d.now = 6
+        if confirm == "hds":
+            assert not d.port.get_emergency_state().is_triggered
+    # 重试本身可能读到解除后的第一份新 HDS，不能再次发送解除并重新锁存。
+    assert not d.port.release_software_estop()
+    assert not d.port.peek_safety_snapshot().emergency_state.is_triggered
+    assert [t for t, flag in d.calls if flag == "HDS"] == ([0] if confirm == "ros" else [0, 6])
+    assert d.port.trigger_software_estop()
+    assert d.port.release_software_estop()
+    assert [v for _, v in d.calls if type(v) is bool] == [True, False, True, False]
+
+
+def test_release_duplicate_during_rpc_and_after_ack():
+    d = Device()
+    assert d.port.trigger_software_estop()
+    d.block = False
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(d.port.release_software_estop)
+        try:
+            assert d.entered.wait(2)
+            assert not pool.submit(d.port.release_software_estop).result(2)
+        finally:
+            d.resume.set()
+        assert first.result(2)
+    assert not d.port.release_software_estop()
+    assert d.calls == [(0, True), (0, "HDS"), (0, False)]
+    assert d.port.get_emergency_state().is_triggered
+
+
+def test_release_failed_receipt_allows_retry_but_new_stop_invalidates_old_ack():
+    d = Device()
+    assert d.port.trigger_software_estop()
+    d.reply = LOST
+    assert not d.port.release_software_estop()
+    d.port.update_ros_emergency_state(EmergencyState())
+    assert d.port.get_emergency_state().is_triggered
+    d.reply = OK
+    assert d.port.release_software_estop()
+    assert d.port.trigger_software_estop()
+    d.port.update_ros_emergency_state(EmergencyState())
+    assert d.port.get_emergency_state().is_triggered
+    assert d.port.release_software_estop()
+    d.port.update_ros_emergency_state(EmergencyState())
+    assert not d.port.get_emergency_state().is_triggered
+    assert [v for _, v in d.calls if type(v) is bool] == [True, False, False, True, False]
+
+
 @pytest.mark.parametrize("channel", ["wired", "wireless"])
 def test_active_ros_forbids_release(channel):
     d = Device()
@@ -185,6 +243,93 @@ def test_nav_unknown_blocks_another_dispatch(reply):
     with pytest.raises(RuntimeError):
         orch.dispatch_patrol_waypoint(1, 8, "op", 10100)
     assert registered == [(101, 7)]
+
+
+@pytest.mark.parametrize("pose", [False, True])
+@pytest.mark.parametrize(("reply", "reason"), [
+    (LOST, "rpc_failed"),
+    (RpcResponse(True, 200, {"state": "unexpected"}), "invalid_state"),
+    (OK, "invalid_task_id"),
+    (RpcResponse(True, 200, {**OK.data, "task_id": 0}), "invalid_task_id"),
+])
+def test_unknown_nav_preserves_first_request(pose, reply, reason):
+    calls = []
+    clock = [11.0]
+
+    def send(method, url, data, timeout):
+        calls.append(url.rsplit("/", 1)[1])
+        clock[0] += 3
+        data["map_id"] = 99
+        if "pose" in data:
+            data["pose"]["position"]["x"] = 99
+        else:
+            data["target_id"] = 99
+        return reply
+
+    nav = A3UNavAdapter(rpc_client=AimDKRpcClient(transport=send), monotonic_fn=lambda: clock[0])
+    if pose:
+        assert nav.navigate_to_pose2d(2, 1.5, -2, 0.25, 31) == (True, "")
+    else:
+        assert nav.navigate_to_goal(2, 201, 31) == (True, "")
+    pending = nav._pending_nav
+    assert pending.event_id and pending.submitted_at == 11.0 and pending.reason == reason
+    assert pending.map_id == 2 and pending.requested_task_id == 31
+    assert pending.target_id == (None if pose else 201)
+    assert pending.pose == ((1.5, -2, 0.25) if pose else None)
+    with pytest.raises(AttributeError):
+        pending.map_id = 3
+    assert not nav.health_check() and not nav.resume_task("31")
+    assert nav.navigate_to_goal(2, 202) == (True, "")
+    assert nav.navigate_to_pose2d(2, 0, 0, 0) == (True, "")
+    assert nav._pending_nav is pending and nav._unknown_submission is True
+    assert calls == ["PlanningNaviToPose2D" if pose else "PlanningNaviToGoal"]
+
+
+def test_unknown_nav_concurrent_submit_keeps_first_event(caplog):
+    entered, finish = threading.Event(), threading.Event()
+    calls = []
+
+    def send(method, url, payload, timeout):
+        calls.append(payload["target_id"])
+        entered.set()
+        assert finish.wait(5)
+        return LOST
+
+    nav = A3UNavAdapter(rpc_client=AimDKRpcClient(transport=send))
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(nav.navigate_to_goal, 2, 201)
+        try:
+            assert entered.wait(2)
+            assert pool.submit(nav.navigate_to_goal, 2, 202).result(2) == (False, "")
+            assert nav._pending_nav is None
+        finally:
+            finish.set()
+        assert first.result(2) == (True, "")
+    pending = nav._pending_nav
+    assert pending.target_id == 201 and pending.event_id in caplog.text
+    assert nav.navigate_to_goal(2, 202) == (True, "")
+    assert nav._pending_nav is pending and calls == [201]
+
+
+def test_unknown_nav_independent_of_known_task_cancel():
+    replies = iter([
+        RpcResponse(True, 200, {"state": "CommonState_FAILED"}),
+        RpcResponse(True, 200, {**OK.data, "task_id": 81}),
+        LOST,
+        RpcResponse(True, 200, {**OK.data, "task_id": 82}),
+        RpcResponse(True, 200, {**OK.data, "task_id": 81}),
+    ])
+    nav = A3UNavAdapter(rpc_client=AimDKRpcClient(transport=lambda *_: next(replies)))
+    assert nav.navigate_to_goal(2, 199) == (False, "")
+    assert nav.navigate_to_goal(2, 200) == (True, "81")
+    assert nav._pending_nav is None
+    assert nav.navigate_to_goal(2, 201) == (True, "")
+    pending = nav._pending_nav
+    assert pending.target_id == 201 and nav.last_task_id == "81"
+    assert not nav.cancel_task("81")
+    assert nav.cancel_task("81") and not nav.last_task_id
+    assert nav._pending_nav is pending and not nav.health_check()
+    assert nav.navigate_to_goal(2, 202) == (True, "")
 
 
 def test_nav_cancel_per_id():
@@ -300,6 +445,8 @@ def test_nav_post_exception_latches_unknown(monkeypatch, pose_first):
     for submit in ((pose, goal) if pose_first else (goal, pose)):
         assert submit() == (True, "")
     assert len(calls) == 1 and not nav.last_task_id
+    assert nav._pending_nav.reason == "rpc_exception"
+    assert nav._pending_nav.target_id == (None if pose_first else 7)
 
 
 @pytest.mark.parametrize("raises", [False, True])
