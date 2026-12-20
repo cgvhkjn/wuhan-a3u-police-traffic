@@ -140,6 +140,136 @@ def _check_c01_multisite_kb_hardware_admission(root: Path) -> CheckResult:
     )
 
 
+def _recovery_denied(response: Any) -> bool:
+    # 路由缺失、服务异常、格式错误或假值 0 均不能算拒绝成功。
+    if response.status_code in (400, 401, 403, 409, 422):
+        return True
+    if response.status_code != 200:
+        return False
+    body = response.json()
+    return isinstance(body, dict) and body.get("recovered") is False
+
+
+def _forwarded_once(confirm: Any, event: str, operator: str) -> bool:
+    if confirm.call_count != 1:
+        return False
+    kwargs = confirm.call_args.kwargs
+    return (
+        kwargs.get("operator_id") == operator
+        and kwargs.get("event_id") == event
+        and type(kwargs.get("now_ms")) is int
+        and kwargs["now_ms"] > 0
+    )
+
+
+def _replay_dashboard(orch: Any, rpc: Any, issues: list[str]) -> str:
+    from unittest.mock import patch
+
+    from fastapi.testclient import TestClient
+
+    from dashboard.app import create_app
+
+    from .checks_adapters import _is_idle, _latest, _locked, _ros_frame, _staff_record
+
+    credentials = ("staff_01", "test-only")
+    app = create_app(
+        orchestrator=orch,
+        audit_store=orch._audit,
+        sync_interval_s=0,
+        operator_credentials=credentials,
+    )
+
+    def arm() -> str:
+        _ros_frame(orch, wired=True)
+        orch.poll_safety_monitors(now_ms=int(rpc.now * 1000))
+        _ros_frame(orch)
+        return orch.pending_recovery_event_id
+
+    # 用真实的上一轮事件作重放凭据，先建立正常恢复的编排对照。
+    old = arm()
+    if (
+        not _locked(orch, old)
+        or orch.confirm_recovery(
+            operator_id="staff_01", note="模拟上一轮", event_id=old, now_ms=11000
+        )
+        is not True
+        or not _is_idle(orch)
+    ):
+        issues.append("编排对照未完成硬急停事件绑定与恢复")
+        return "路由未执行"
+    previous = _latest(orch, "manual_recovery")
+    rpc.now += 6
+    event = arm()
+    if old == event or not _locked(orch, event):
+        issues.append("新急停未生成独立事件")
+        return "路由未执行"
+
+    with (
+        TestClient(app, base_url="https://testserver", raise_server_exceptions=False) as client,
+        patch.object(orch, "confirm_recovery", wraps=orch.confirm_recovery) as confirm,
+    ):
+        url = "/api/recovery"
+        body = {"operator_id": "staff_01", "note": "模拟现场确认", "event_id": event}
+        anonymous = client.post(url, json=body)
+        if anonymous.status_code not in (401, 403) or confirm.called or not _locked(orch, event):
+            issues.append("匿名请求未被鉴权层拦截")
+        client.auth = credentials
+        snapshot = client.get("/api/snapshot")
+        if snapshot.status_code != 200 or snapshot.json().get("pending_recovery_event_id") != event:
+            issues.append("快照缺少当前事件或返回了错误凭据")
+        for label, token in (("缺失", None), ("空白", " "), ("旧事件重放", old), ("伪造身份", old)):
+            invalid = dict(body)
+            if token is None:
+                del invalid["event_id"]
+            else:
+                invalid["event_id"] = token
+            # 允许路由直接拒绝身份不匹配，若进入编排则必须使用认证身份。
+            if label == "伪造身份":
+                invalid["operator_id"] = "dashboard_operator"
+            confirm.reset_mock()
+            reply = client.post(url, json=invalid)
+            if (
+                token == old
+                and confirm.called
+                and confirm.call_args.kwargs.get("operator_id") != credentials[0]
+            ):
+                issues.append("客户端身份覆盖了已认证操作员")
+            if (
+                not _recovery_denied(reply)
+                or not _locked(orch, event)
+                or _latest(orch, "manual_recovery") != previous
+            ):
+                issues.append(f"{label}未安全拒绝（HTTP {reply.status_code}）")
+
+        confirm.reset_mock()
+        reply = client.post(url, json=body)
+        kwargs = confirm.call_args.kwargs if confirm.call_count == 1 else {}
+        if not _forwarded_once(confirm, event, credentials[0]):
+            issues.append("未将已认证身份和当前事件原样交给编排器")
+        result = reply.json() if reply.status_code == 200 else {}
+        recovered = result.get("recovered")
+        if (
+            recovered is not True
+            or not _is_idle(orch)
+            or result.get("scene") != "IDLE"
+            or result.get("control_owner") != "AUTO"
+            or not _staff_record(orch, "manual_recovery", "RECOVERED", kwargs.get("now_ms"))
+            or _latest(orch, "manual_recovery") == previous
+        ):
+            issues.append("当前事件未完成 IDLE/AUTO 恢复和本人审计")
+        else:
+            completed = _latest(orch, "manual_recovery")
+            if (
+                not _recovery_denied(client.post(url, json=body))
+                or not _is_idle(orch)
+                or _latest(orch, "manual_recovery") != completed
+            ):
+                issues.append("已消费的事件可重复恢复")
+        if rpc.unexpected:
+            issues.append(f"未建模 RPC {rpc.unexpected}")
+        return f"匿名 HTTP {anonymous.status_code}，当前事件 HTTP {reply.status_code} recovered={recovered}"
+
+
 def _check_c02_dashboard_recovery_protocol(root: Path) -> CheckResult:
     """C02: 看板 /api/recovery 前后端与 MissionOrchestrator.confirm_recovery 事件凭据及身份门禁对齐。"""
     from orchestrator import state_machine as sm_mod
@@ -189,15 +319,26 @@ def _check_c02_dashboard_recovery_protocol(root: Path) -> CheckResult:
                 "RecoveryBody.operator_id 默认值 'dashboard_operator' 位于 state_machine._UNTRUSTED_DEFAULT_OPERATORS 黑名单内"
             )
 
+    from .checks_adapters import _GateRPC, _make_fake_hardware_orch
+
+    evidence = "编排缺少绑定接口，路由未执行"
+    if orch_has_event_id:
+        with tempfile.TemporaryDirectory(prefix="gate_c02_") as tmp:
+            rpc = _GateRPC()
+            orch = _make_fake_hardware_orch(root, Path(tmp) / "audit.db", rpc)
+            try:
+                evidence = _replay_dashboard(orch, rpc, issues)
+            finally:
+                orch._audit.close()
     passed = len(issues) == 0
     return CheckResult(
         check_id="C02",
         severity="P0",
         boundary="Orchestrator ↔ Dashboard",
         owners=("汪佩琦", "任玉印"),
-        title="看板 /api/recovery 恢复凭据与操作员默认身份（静态检查）",
+        title="看板恢复凭据、认证身份与真实路由回放",
         passed=passed,
-        detail="前后端恢复凭据与身份门禁已对齐" if passed else "；".join(issues),
+        detail="；".join([*issues, evidence]),
         files=(
             "src/dashboard/app.py",
             "src/dashboard/templates/index.html",

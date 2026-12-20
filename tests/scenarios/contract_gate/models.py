@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import json
+from dataclasses import asdict, dataclass, field
+
+from .snapshot import Source
 
 
 @dataclass(frozen=True)
@@ -17,6 +20,23 @@ class CheckResult:
     passed: bool
     detail: str
     files: tuple[str, ...] = ()
+    exception_status: str = ""
+    expected: str = ""
+
+    def __post_init__(self) -> None:
+        status = self.status
+        if status not in {"PASS", "FAIL", "BLOCKED", "ERROR", "NOT_RUN"} or (
+            self.passed is not (status == "PASS")
+        ):
+            raise ValueError("门禁状态与布尔判定不一致")
+
+    @property
+    def status(self) -> str:
+        return self.exception_status or ("PASS" if self.passed else "FAIL")
+
+    @property
+    def reason(self) -> str:
+        return "" if self.passed else self.detail
 
 
 EXPECTED_IDS = tuple(f"C{i:02d}" for i in range(1, 15))
@@ -30,6 +50,9 @@ class GateReport:
     elapsed_ms: float
     results: list[CheckResult] = field(default_factory=list)
 
+    source_commits: tuple[Source, ...] = ()
+    environment: dict[str, str] = field(default_factory=dict)
+
     @property
     def passed(self) -> bool:
         ids = sorted(r.check_id for r in self.results)
@@ -42,6 +65,26 @@ class GateReport:
     @property
     def p0_failed_count(self) -> int:
         return sum(1 for r in self.results if (not r.passed) and r.severity == "P0")
+
+    def to_json(self) -> str:
+        data = asdict(self)
+        data.update(passed=self.passed, p0_blockers=self.p0_failed_count)
+        for item, result in zip(data["results"], self.results):
+            item.pop("exception_status")
+            item.update(
+                status=result.status,
+                actual=result.detail,
+                evidence=result.files,
+                blocking_reason=result.reason,
+            )
+        return json.dumps(data, ensure_ascii=False, indent=2)
+
+
+def _provenance(report: GateReport) -> list[str]:
+    lines = [f"- {s.ref} @ {s.sha} ({', '.join(s.paths) or '基线'})" for s in report.source_commits]
+    if report.environment:
+        lines.append("- " + " / ".join(f"{k}={v}" for k, v in report.environment.items()))
+    return lines
 
 
 def format_terminal_report(report: GateReport) -> str:
@@ -57,11 +100,12 @@ def format_terminal_report(report: GateReport) -> str:
         "=" * 86,
         f"武汉赛题3 跨组接口与协议准入门禁 | {verdict}",
         f"检查目标: {report.target_label}",
-        f"耗时: {report.elapsed_ms:.0f} ms | 总计: {total} 项 | 通过: {passed_cnt} | 失败: {failed_cnt} (其中 P0 阻断: {report.p0_failed_count})",
+        *_provenance(report),
+        f"耗时: {report.elapsed_ms:.0f} ms | 总计: {total} 项 | 通过: {passed_cnt} | 未通过: {failed_cnt} (其中 P0 阻断: {report.p0_failed_count})",
         "=" * 86,
     ]
     for r in report.results:
-        icon = "[PASS]" if r.passed else "[FAIL]"
+        icon = f"[{r.status}]"
         owners = "/".join(r.owners)
         lines.append(f"{icon} [{r.check_id}][{r.severity}] ({owners}) {r.title}")
         if not r.passed:
@@ -95,13 +139,17 @@ def format_markdown_report(report: GateReport) -> str:
         f"### 跨组接口契约自动化门禁结果：{badge}",
         f"- **核验基线**：`{report.target_label}`（耗时 `{report.elapsed_ms:.0f} ms`）",
         "",
+        *_provenance(report),
+        "",
         "| 编号 | 级别 | 状态 | 责任方 | 契约检查项 | 核验结论 / 失败原因 |",
         "| :--- | :--- | :--- | :--- | :--- | :--- |",
     ]
     for r in report.results:
-        st = "PASS" if r.passed else "**FAIL**"
+        st = "PASS" if r.passed else f"**{r.status}**"
         owners = "、".join(r.owners)
         detail = r.detail.replace("|", "\\|").replace("\n", " ")
+        if r.files:
+            detail += " · " + ", ".join(r.files)
         lines.append(
             f"| `{r.check_id}` | `{r.severity}` | {st} | {owners} | {r.title} | {detail} |"
         )

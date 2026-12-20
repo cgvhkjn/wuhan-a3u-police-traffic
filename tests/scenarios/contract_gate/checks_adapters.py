@@ -44,103 +44,58 @@ def _make_fake_hardware_orch(root: Path, db_path: Path, rpc_handler: Any) -> Any
         approved_actions=actions,
         motion_port=A3UMotionAdapter(endpoints=site_cfg.aimdk, rpc_client=client),
         audio_port=A3UAudioAdapter(
-            endpoints=site_cfg.aimdk, polling_guard=site_cfg.polling_guard, rpc_client=client
+            endpoints=site_cfg.aimdk,
+            polling_guard=site_cfg.polling_guard,
+            rpc_client=client,
+            monotonic_fn=lambda: rpc_handler.now,
         ),
         nav_port=A3UNavAdapter(
-            endpoints=site_cfg.aimdk, polling_guard=site_cfg.polling_guard, rpc_client=client
+            endpoints=site_cfg.aimdk,
+            polling_guard=site_cfg.polling_guard,
+            rpc_client=client,
+            monotonic_fn=lambda: rpc_handler.now,
         ),
         safety_port=A3USafetyAdapter(
             endpoints=site_cfg.aimdk,
             polling_guard=site_cfg.polling_guard,
             rpc_client=client,
-            monotonic_fn=lambda: 100.0,
+            monotonic_fn=lambda: rpc_handler.now,
         ),
         signal_port=MockSignalSourceAdapter(initial_phase=LampPhase.RED, now_ms_fn=lambda: 2000),
         audit_port=store,
     )
 
 
-def _recovery_reason(orch: Any) -> str:
-    rows = orch._audit.query_recent(limit=1, category="recovery_blocked")
-    return rows[0].get("summary", "拒绝记录缺少摘要") if rows else "无拒绝记录"
+class _GateRPC:
+    """只回放场景涉及的端点。时间由场景推进，RPC 本身不刷新缓存。"""
 
+    def __init__(self) -> None:
+        self.now = 10.0
+        self.commands: list[bool] = []
+        self.goals: list[tuple[int, int]] = []
+        self.hds: list[float] = []
+        self.unexpected: list[str] = []
+        self.reject_release = False
 
-def _check_c07_real_safety_software_estop_recovery(root: Path) -> CheckResult:
-    """C07: A3USafetyAdapter 触发软件急停后，通过编排器标准恢复流程能否解锁恢复到 IDLE。"""
-    from adapters import RpcResponse
-    from contracts.models import SceneMode
+    def __call__(self, method: str, url: str, payload: dict, timeout: float) -> Any:
+        from adapters import RpcResponse
 
-    clock = [10.0]
-
-    def rpc(_method: str, url: str, _payload: dict, _timeout: float) -> Any:
-        clock[0] += 6.0
-        route = url.rsplit("/", 1)[-1]
-        table = {
-            "SetEmergencyCommand": {"state": "CommonState_SUCCESS"},
-            "GetAlertList": {"data": {"alerts": []}},
-            "GetAction": {"info": {"current_action": "MotionControlAction_MOTION"}},
-            "ActionGetState": {"state": "PncServiceState_IDLE"},
-            "GetAudioStatus": {"tts_status": "TTSStatusType_Stop"},
-            "StopPlay": {"is_success": True},
-            "SendMotionCommand": {"state": "CommonState_SUCCESS"},
-        }
-        return RpcResponse(True, 200, table.get(route, {"state": "CommonState_SUCCESS"}))
-
-    with tempfile.TemporaryDirectory(prefix="gate_c07_") as tmp_dir:
-        orch = _make_fake_hardware_orch(root, Path(tmp_dir) / "audit.db", rpc)
-        orch._safety._monotonic = lambda: clock[0]
-        orch._safety._hds_gate._monotonic = lambda: clock[0]
-        try:
-            orch.trigger_estop(
-                reason="门禁演练软急停", now_ms=2000, operator_id="staff_01", trigger_software=True
-            )
-            entered_estop = orch.scene == SceneMode.ESTOP
-            evt_id = getattr(orch, "pending_recovery_event_id", None)
-            sig = inspect.signature(orch.confirm_recovery)
-            kwargs = {"event_id": evt_id} if "event_id" in sig.parameters and evt_id else {}
-            recovered = orch.confirm_recovery(
-                operator_id="staff_01", note="现场已确认安全", now_ms=9000, **kwargs
-            )
-            ok = entered_estop and recovered is True and orch.scene == SceneMode.IDLE
-            return CheckResult(
-                check_id="C07",
-                severity="P0",
-                boundary="Orchestrator ↔ A3USafetyAdapter",
-                owners=("吴鑫", "任玉印"),
-                title="A3USafetyAdapter 软件急停触发后的人工恢复解锁协议闭环",
-                passed=ok,
-                detail=(
-                    "软件急停触发后经 confirm_recovery 成功解除锁存并恢复 IDLE"
-                    if ok
-                    else f"进入软急停={entered_estop}，confirm_recovery={recovered}，scene={orch.scene.value}，"
-                    f"软急停锁存={getattr(orch._safety, '_software_estop_latched', '未暴露')}，"
-                    f"恢复审计={_recovery_reason(orch)}"
-                ),
-                files=(
-                    "src/adapters/a3u_safety.py",
-                    "src/contracts/ports.py",
-                    "src/orchestrator/state_machine.py",
-                ),
-            )
-        finally:
-            orch._audit.close()
-
-
-def _check_c08_real_nav_unknown_submission_recovery(root: Path) -> CheckResult:
-    """C08: A3UNavAdapter 单次导航 RPC 超时出现结果未知后，经停机+人工确认恢复能否重新派发新导航。"""
-    from adapters import RpcResponse
-
-    targets = []
-    clock = [10.0]
-
-    def rpc(_method: str, url: str, _payload: dict, _timeout: float) -> Any:
-        clock[0] += 6.0
         route = url.rsplit("/", 1)[-1]
         if route == "PlanningNaviToGoal":
-            targets.append(_payload.get("target_id"))
-            if targets == [201]:
+            self.goals.append((payload.get("map_id"), payload.get("target_id")))
+            if len(self.goals) == 1:
                 return RpcResponse(False, 504, {}, error="timeout")
             return RpcResponse(True, 200, {"state": "CommonState_SUCCESS", "task_id": "9001"})
+        if route == "SetEmergencyCommand":
+            command = payload.get("cmd", {}).get("software_emergency_stop")
+            if type(command) is not bool:
+                self.unexpected.append("急停指令格式错误")
+                return RpcResponse(False, 400, {}, error="bad command")
+            self.commands.append(command)
+            if self.reject_release and not command:
+                return RpcResponse(False, 503, {}, error="release rejected")
+        if route == "GetAlertList":
+            self.hds.append(self.now)
         table = {
             "SetEmergencyCommand": {"state": "CommonState_SUCCESS"},
             "GetAlertList": {"data": {"alerts": []}},
@@ -149,64 +104,332 @@ def _check_c08_real_nav_unknown_submission_recovery(root: Path) -> CheckResult:
             "ActionCancel": {"state": "CommonState_SUCCESS", "task_id": "9001"},
             "GetAudioStatus": {"tts_status": "TTSStatusType_Stop"},
             "StopPlay": {"is_success": True},
+            "StopTTSTraceId": {"is_success": True},
             "SendMotionCommand": {"state": "CommonState_SUCCESS"},
         }
-        return RpcResponse(True, 200, table.get(route, {"state": "CommonState_SUCCESS"}))
+        if route not in table:
+            self.unexpected.append(route)
+            return RpcResponse(False, 404, {}, error="unmodelled RPC")
+        return RpcResponse(True, 200, table[route])
 
-    with tempfile.TemporaryDirectory(prefix="gate_c08_") as tmp_dir:
-        orch = _make_fake_hardware_orch(root, Path(tmp_dir) / "audit.db", rpc)
-        orch._safety._monotonic = lambda: clock[0]
-        orch._safety._hds_gate._monotonic = lambda: clock[0]
+
+def _ros_frame(orch: Any, *, wired: bool = False) -> None:
+    orch._safety.update_ros_emergency_payload(
+        {
+            "data": {
+                "wired_emergency_stop": wired,
+                "wireless_emergency_stop": False,
+                "software_emergency_stop": False,
+                "reason": "Reason_UNDEFINED",
+            }
+        }
+    )
+
+
+def _is_idle(orch: Any) -> bool:
+    return (
+        orch.scene.value == "IDLE"
+        and orch.control_owner.value == "AUTO"
+        and orch.pending_recovery_event_id is None
+    )
+
+
+def _locked(orch: Any, event: str) -> bool:
+    return (
+        isinstance(event, str)
+        and bool(event.strip())
+        and orch.scene.value == "ESTOP"
+        and orch.control_owner.value == "HUMAN"
+        and orch.pending_recovery_event_id == event
+    )
+
+
+def _latest(orch: Any, category: str) -> dict:
+    rows = orch._audit.query_recent(limit=1, category=category)
+    return rows[0] if rows else {}
+
+
+def _staff_record(orch: Any, category: str, result: str, when: int) -> bool:
+    row = _latest(orch, category)
+    return (
+        type(when) is int
+        and when > 0
+        and row.get("result") == result
+        and row.get("timestamp_ms") == when
+        and row.get("site_id") == orch.config.site_id
+        and "staff_01" in row.get("human_annotation", "").split()
+    )
+
+
+def _recovery_reason(orch: Any) -> str:
+    rows = orch._audit.query_recent(limit=1, category="recovery_blocked")
+    return rows[0].get("summary", "拒绝记录缺少摘要") if rows else "无拒绝记录"
+
+
+def _software_recovery(orch: Any, rpc: _GateRPC, *, reject: bool) -> str:
+    """独立演练受理和拒绝。禁止通过改写适配器内部状态构造成功。"""
+    orch.trigger_estop(
+        reason="门禁软急停", now_ms=2000, operator_id="staff_01", trigger_software=True
+    )
+    event = getattr(orch, "pending_recovery_event_id", None)
+    safety = orch._safety
+    if (
+        not _locked(orch, event)
+        or rpc.commands != [True]
+        or safety.get_emergency_state().is_triggered is not True
+    ):
+        return "缺少急停指令、事件凭据或 ESTOP/HUMAN 锁定"
+    if not callable(getattr(safety, "release_software_estop", None)):
+        return "适配器无显式解除接口"
+
+    def denied(event_id: str, authorized: bool = True) -> bool:
+        ok = orch.confirm_recovery(
+            operator_id="staff_01",
+            note="门禁拒绝探测",
+            now_ms=int(rpc.now * 1000),
+            event_id=event_id,
+            authorized=authorized,
+        )
+        return ok is False and _locked(orch, event) and not _latest(orch, "manual_recovery")
+
+    if not denied(event, authorized=False) or rpc.commands != [True]:
+        return "未授权就放行或擅自发出解除指令"
+    rpc.reject_release = reject
+    accepted = safety.release_software_estop()
+    expected = not reject
+    if accepted is not expected or rpc.commands != [True, False]:
+        return "解除指令或受理结果不符"
+    if not reject and safety.release_software_estop() is not False:
+        return "重复受理解除"
+    if safety.get_emergency_state().is_triggered is not True or not denied(
+        event, authorized=not reject
+    ):
+        return "仅凭回执就提前解锁"
+    rpc.now += 5.1
+    _ros_frame(orch)
+    safety.get_active_alerts()
+    if safety.get_emergency_state().is_triggered is not reject or not _locked(orch, event):
+        return "新状态与解除结果不一致或未经人工确认即恢复"
+    if reject:
+        if not denied(event):
+            return "解除失败后仍可恢复"
+    else:
+        if not denied("expired-" + event) or not denied(event, authorized=False):
+            return "错误事件或未授权身份误放行"
+        when = int(rpc.now * 1000)
+        recovered = orch.confirm_recovery(
+            operator_id="staff_01", note="模拟现场确认安全", now_ms=when, event_id=event
+        )
+        if (
+            recovered is not True
+            or not _is_idle(orch)
+            or not _staff_record(orch, "manual_recovery", "RECOVERED", when)
+        ):
+            return f"新状态后人工恢复或审计失败（{_recovery_reason(orch)}）"
+    if rpc.commands != [True, False] or rpc.unexpected:
+        return f"额外指令或未建模 RPC {rpc.commands}/{rpc.unexpected}"
+    if len(rpc.hds) < 2 or any(b - a < 5 for a, b in zip(rpc.hds, rpc.hds[1:])):
+        return f"HDS 未刷新或超频 {rpc.hds}"
+    return ""
+
+
+def _check_c07_real_safety_software_estop_recovery(root: Path) -> CheckResult:
+    # 适配器演练不能替代编排器原有的人工恢复验收。
+    evidence = []
+    passed = True
+    with tempfile.TemporaryDirectory(prefix="gate_c07_") as tmp:
+        for reject in (False, True):
+            rpc = _GateRPC()
+            orch = _make_fake_hardware_orch(root, Path(tmp) / f"{reject}.db", rpc)
+            try:
+                issue = _software_recovery(orch, rpc, reject=reject)
+                passed = passed and not issue
+                label = "解除失败保持锁定" if reject else "显式解除→新状态→人工恢复及审计"
+                evidence.append(f"{label}={issue or '通过'}")
+            finally:
+                orch._audit.close()
+        rpc = _GateRPC()
+        orch = _make_fake_hardware_orch(root, Path(tmp) / "standard.db", rpc)
         try:
-            first = orch.dispatch_patrol_waypoint(
-                map_id=2, target_id=201, operator_id="staff_01", now_ms=2000
+            orch.trigger_estop(
+                reason="门禁软急停", now_ms=2000, operator_id="staff_01", trigger_software=True
             )
-            first_ok = targets == [201] and first == (False, "") and orch.scene.value == "FAULT"
-            orch.stop_current_execution(operator_id="staff_01", now_ms=3000, reason="停止并待核清")
-            # 仅在模拟设备上核销，无权直接清理适配器锁存或伪造恢复成功。
-            ack = getattr(orch, "acknowledge_unknown_nav_cleared", None)
-            ack_ok = None
-            if first_ok and callable(ack):
-                result = ack(operator_id="staff_01", note="模拟核实缺号任务已停止", now_ms=5000)
-                records = orch._audit.query_recent(limit=1, category="unknown_nav_cleared")
-                ack_ok = (
-                    result is not False and bool(records) and records[0].get("result") == "CLEARED"
-                )
-            recovery = None
-            second = None
-            if ack_ok and targets == [201]:
-                event = getattr(orch, "pending_recovery_event_id", None)
-                kwargs = {"event_id": event} if event else {}
-                recovery = orch.confirm_recovery(
-                    operator_id="staff_01", note="模拟核清无在途导航", now_ms=9000, **kwargs
-                )
-                if recovery is True and targets == [201]:
-                    second = orch.dispatch_patrol_waypoint(
-                        map_id=2, target_id=202, operator_id="staff_01", now_ms=10000
+            event = getattr(orch, "pending_recovery_event_id", None)
+            standard = False
+            status = "缺少 ESTOP/HUMAN 事件"
+            if _locked(orch, event):
+                # 只走编排公开路径，首轮只能发起解除，回执本身不能恢复。
+                def confirm() -> bool:
+                    return orch.confirm_recovery(
+                        operator_id="staff_01",
+                        note="模拟现场确认安全",
+                        now_ms=int(rpc.now * 1000),
+                        event_id=event,
                     )
-            passed = (
-                second is not None
-                and second[0] is True
-                and second[1] == "9001"
-                and targets == [201, 202]
+
+                if confirm() is not False or not _locked(orch, event):
+                    status = "新状态到达前提前恢复"
+                elif rpc.commands != [True, False]:
+                    status = f"未观察到编排侧解除指令（{_recovery_reason(orch)}）"
+                else:
+                    rpc.now += 5.1
+                    _ros_frame(orch)
+                    standard = (
+                        confirm() is True
+                        and _is_idle(orch)
+                        and rpc.commands == [True, False]
+                        and not rpc.unexpected
+                        and orch._safety.get_emergency_state().is_triggered is False
+                        and _staff_record(orch, "manual_recovery", "RECOVERED", int(rpc.now * 1000))
+                    )
+                    status = "通过" if standard else "未完成安全复核、恢复或审计"
+            evidence.append("编排人工恢复闭环=" + status)
+        finally:
+            orch._audit.close()
+    return CheckResult(
+        check_id="C07",
+        severity="P0",
+        boundary="Orchestrator ↔ A3USafetyAdapter",
+        owners=("吴鑫", "任玉印"),
+        title="软件急停解除、设备状态复核与人工恢复",
+        passed=standard and passed,
+        detail="；".join(evidence),
+        files=(
+            "src/adapters/a3u_safety.py",
+            "src/contracts/ports.py",
+            "src/orchestrator/state_machine.py",
+        ),
+    )
+
+
+def _nav_guard(orch: Any, rpc: _GateRPC, when: int) -> bool:
+    """同地图以第三个目标探测，拒绝回执也不能掩盖实际 RPC。"""
+    try:
+        result = orch.dispatch_patrol_waypoint(
+            map_id=2, target_id=203, operator_id="staff_01", now_ms=when
+        )
+    except RuntimeError:
+        blocked = True
+    else:
+        blocked = _nav_receipt(result, False, "")
+    return (
+        blocked
+        and rpc.goals == [(2, 201)]
+        and orch.scene.value == "FAULT"
+        and not orch.active_nav_task_id
+    )
+
+
+def _nav_receipt(value: Any, accepted: bool, task_id: str) -> bool:
+    return (
+        isinstance(value, tuple)
+        and len(value) == 2
+        and value[0] is accepted
+        and value[1] == task_id
+    )
+
+
+def _nav_sequence(orch: Any, rpc: _GateRPC, evidence: list[str]) -> bool:
+    first = orch.dispatch_patrol_waypoint(
+        map_id=2, target_id=201, operator_id="staff_01", now_ms=2000
+    )
+    row = _latest(orch, "patrol_nav")
+    if not (
+        _nav_receipt(first, False, "")
+        and rpc.goals == [(2, 201)]
+        and orch.scene.value == "FAULT"
+        and row.get("result") == "UNCONFIRMED"
+        and row.get("metadata", {}).get("task_id") == ""
+        and row.get("timestamp_ms") == 2000
+        and row.get("site_id") == orch.config.site_id
+    ):
+        evidence.append(f"首次超时故障或审计不符 {first}/{orch.scene.value}/{row.get('result')}")
+        return False
+    evidence.append("504→FAULT/UNCONFIRMED")
+    rpc.now += 0.5
+    if not _nav_guard(orch, rpc, 2500):
+        evidence.append("停机前未拦截重派")
+        return False
+    rpc.now += 0.5
+    orch.stop_current_execution(operator_id="staff_01", now_ms=3000, reason="停止并待核清")
+    rpc.now += 1
+    if not _nav_guard(orch, rpc, 4000):
+        evidence.append("停机后未核销即放行")
+        return False
+    ack = getattr(orch, "acknowledge_unknown_nav_cleared", None)
+    if not callable(ack) or _latest(orch, "unknown_nav_cleared"):
+        evidence.append("无核销接口或未核销就存在记录")
+        return False
+    rpc.now += 1
+    result = ack(operator_id="staff_01", note="模拟核实缺号任务已停止", now_ms=5000)
+    if (result is not None and result is not True) or not _staff_record(
+        orch, "unknown_nav_cleared", "CLEARED", 5000
+    ):
+        evidence.append("核销回执或本次人工审计不符")
+        return False
+    evidence.append("人工核销=CLEARED")
+    rpc.now += 1
+    if not _nav_guard(orch, rpc, 6000):
+        evidence.append("已核销但未恢复即放行")
+        return False
+    evidence.append("三阶段重派均被拦截")
+    event = getattr(orch, "pending_recovery_event_id", None)
+    if not isinstance(event, str) or not event.strip():
+        evidence.append("缺少恢复事件")
+        return False
+    rpc.now += 3
+    recovery = orch.confirm_recovery(
+        operator_id="staff_01", note="模拟核清无在途导航", now_ms=9000, event_id=event
+    )
+    if (
+        recovery is not True
+        or not _is_idle(orch)
+        or orch._nav.health_check() is not True
+        or getattr(orch._nav, "_unknown_submission", False) is not False
+        or rpc.goals != [(2, 201)]
+        or not _staff_record(orch, "manual_recovery", "RECOVERED", 9000)
+    ):
+        evidence.append(f"恢复={recovery}，恢复复核={_recovery_reason(orch)}")
+        return False
+    rpc.now += 1
+    second = orch.dispatch_patrol_waypoint(
+        map_id=2, target_id=202, operator_id="staff_01", now_ms=10000
+    )
+    evidence.append(f"二次派发回执={second}")
+    row = _latest(orch, "patrol_nav")
+    return (
+        _nav_receipt(second, True, "9001")
+        and rpc.goals == [(2, 201), (2, 202)]
+        and orch.active_nav_task_id == "9001"
+        and row.get("metadata", {}).get("task_id") == "9001"
+        and _staff_record(orch, "patrol_nav", "RUNNING", 10000)
+    )
+
+
+def _check_c08_real_nav_unknown_submission_recovery(root: Path) -> CheckResult:
+    rpc = _GateRPC()
+    evidence: list[str] = []
+    with tempfile.TemporaryDirectory(prefix="gate_c08_") as tmp:
+        orch = _make_fake_hardware_orch(root, Path(tmp) / "audit.db", rpc)
+        try:
+            passed = _nav_sequence(orch, rpc, evidence)
+            if (2, 202) not in rpc.goals:
+                evidence.append("二次派发=未执行（无目标 202 RPC）")
+            elif not passed:
+                evidence.append("二次派发 RPC、任务归属或审计不符")
+            evidence.append(
+                f"导航 RPC (地图,目标)={rpc.goals}，适配器未知锁={getattr(orch._nav, '_unknown_submission', '未暴露')}"
             )
-            ack_status = "无接口" if not callable(ack) else "未执行"
-            detail = (
-                f"首次超时进入故障={first_ok}，核销及审计={ack_ok if ack_ok is not None else ack_status}，"
-                f"恢复={recovery if recovery is not None else '未执行'}，"
-                f"二次派发={second if second is not None else '未执行'}，导航 RPC 目标={targets}，"
-                f"适配器未知锁={getattr(orch._nav, '_unknown_submission', '未暴露')}"
-            )
-            if recovery is False:
-                detail += f"，恢复审计={_recovery_reason(orch)}"
+            if rpc.unexpected:
+                evidence.append(f"未建模 RPC {rpc.unexpected}")
             return CheckResult(
                 check_id="C08",
                 severity="P0",
                 boundary="Orchestrator ↔ A3UNavAdapter",
                 owners=("吴鑫", "任玉印"),
-                title="A3UNavAdapter 单次提交超时 (_unknown_submission) 后的人工核销恢复协议",
-                passed=passed,
-                detail=detail,
+                title="导航提交超时后的重派隔离、人工核销与恢复",
+                passed=passed and not rpc.unexpected,
+                detail="；".join(evidence),
                 files=(
                     "src/adapters/a3u_nav.py",
                     "src/contracts/ports.py",
@@ -342,8 +565,30 @@ def _check_c10_offline_speech_config_contract(root: Path) -> CheckResult:
     )
 
 
-def _check_c11_sync_executor_signal_poll_and_audio_attr(root: Path) -> CheckResult:
-    """固定同一模拟时刻，区分派发前复核与动作、音频之间的额外拉灯。"""
+def _interruption_ok(
+    stage: str, events: list[str], decision: Any, motion_id: str, resets: list[tuple[str, bool]]
+) -> bool:
+    sequence = [e for e in events if e != "读灯"]
+    receipt = decision.receipt
+    if decision.executed is not False or not receipt or receipt.audio_accepted is not False:
+        return False
+    if stage == "预检后":
+        return sequence == [stage] and receipt.motion_accepted is False and not resets
+    return (
+        stage == "动作后"
+        and sequence == ["动作", stage, "复位"]
+        and bool(motion_id)
+        and receipt.motion_id == motion_id
+        and receipt.motion_accepted is True
+        and receipt.compensation_reset_ok is True
+        and len(resets) == 1
+        and resets[0][0] == motion_id
+        and resets[0][1] is True
+    )
+
+
+def _signal_trial(root: Path, db: Path, stage: str, change: str) -> tuple[list[str], list[str]]:
+    from adapters import AimDKRpcClient
     from adapters.a3u_audio import A3UAudioAdapter
     from adapters.mock_adapters import (
         SimAudioAdapter,
@@ -355,69 +600,124 @@ def _check_c11_sync_executor_signal_poll_and_audio_attr(root: Path) -> CheckResu
     from dashboard.audit_store import SQLiteAuditLogStore
     from orchestrator import MissionOrchestrator, load_approved_actions, load_site_config
 
+    cfg = load_site_config(root / "configs/sites/jiangan_1f_ramp_junction_sim.yaml")
     issues = []
     now_ms = 1_010_000
     events: list[str] = []
+    resets: list[tuple[str, bool]] = []
+    motion_id_sent = ""
 
     class SignalPort:
         def get_latest_lamp_state(self) -> SignalLampState:
             events.append("读灯")
-            return SignalLampState(phase=LampPhase.GREEN, timestamp_ms=now_ms - 100)
+            changed = stage in events
+            phase = LampPhase.GREEN
+            if change == "红转绿":
+                phase = LampPhase.GREEN if changed else LampPhase.RED
+            elif change == "绿转红" and changed:
+                phase = LampPhase.RED
+            age = int(cfg.signal_ttl_sec * 1000) + 1 if changed and change == "过期" else 100
+            return SignalLampState(phase=phase, timestamp_ms=now_ms - age)
 
     class Motion(SimMotionAdapter):
-        def play_motion(self, *args, **kwargs):
+        def play_motion(self, motion_id, *args, **kwargs):
+            nonlocal motion_id_sent
             events.append("动作")
-            return super().play_motion(*args, **kwargs)
+            motion_id_sent = motion_id
+            accepted = super().play_motion(motion_id, *args, **kwargs)
+            if stage == "动作后" and accepted is True:
+                events.append(stage)
+            return accepted
+
+        def reset_motion(self, motion_id=""):
+            events.append("复位")
+            ok = super().reset_motion(motion_id)
+            resets.append((motion_id, ok))
+            return ok
 
     class Audio(SimAudioAdapter):
+        def media_ready(self, file_name):
+            ready = super().media_ready(file_name)
+            if stage == "预检后" and ready is True:
+                events.append(stage)
+            return ready
+
         def play_media_file(self, *args, **kwargs):
             events.append("音频")
             return super().play_media_file(*args, **kwargs)
 
+        def play_tts(self, *args, **kwargs):
+            events.append("在线语音")
+            return super().play_tts(*args, **kwargs)
+
     audio = Audio(tts_online=False)
-    real = A3UAudioAdapter(tts_online=False)
-    if not any(
-        getattr(audio, key, None) is False and getattr(real, key, None) is False
-        for key in ("tts_online", "_tts_online")
-    ):
-        issues.append("两种音频适配器未暴露同名、值为 False 的在线开关")
-    with tempfile.TemporaryDirectory(prefix="gate_c11_") as tmp:
-        store = SQLiteAuditLogStore(Path(tmp) / "audit.db")
-        try:
-            orch = MissionOrchestrator(
-                config=load_site_config(root / "configs/sites/jiangan_1f_ramp_junction_sim.yaml"),
-                approved_actions=load_approved_actions(root / "configs/approved_actions.yaml"),
-                motion_port=Motion(),
-                audio_port=audio,
-                nav_port=SimNavAdapter(),
-                safety_port=SimSafetyAdapter(),
-                signal_port=SignalPort(),
-                audit_port=store,
-            )
-            decision = orch.handle_traffic_publicity_step(now_ms=now_ms)
+    if not stage:
+        real = A3UAudioAdapter(tts_online=False, rpc_client=AimDKRpcClient(transport=_GateRPC()))
+        if not any(
+            getattr(audio, key, None) is False and getattr(real, key, None) is False
+            for key in ("tts_online", "_tts_online")
+        ):
+            issues.append("两种音频适配器未暴露同名、值为 False 的在线开关")
+    store = SQLiteAuditLogStore(db)
+    try:
+        orch = MissionOrchestrator(
+            config=cfg,
+            approved_actions=load_approved_actions(root / "configs/approved_actions.yaml"),
+            motion_port=Motion(),
+            audio_port=audio,
+            nav_port=SimNavAdapter(),
+            safety_port=SimSafetyAdapter(),
+            signal_port=SignalPort(),
+            audit_port=store,
+        )
+        decision = orch.handle_traffic_publicity_step(now_ms=now_ms)
+        if stage:
+            if not _interruption_ok(stage, events, decision, motion_id_sent, resets):
+                issues.append(f"{stage}{change}未按要求拦截或复位（{'→'.join(events)}）")
+        else:
             if not (
-                decision.executed
+                decision.executed is True
                 and decision.receipt
-                and decision.receipt.motion_accepted
-                and decision.receipt.audio_accepted
+                and decision.receipt.motion_accepted is True
+                and decision.receipt.audio_accepted is True
             ):
                 issues.append(f"未完整派发（{decision.reason}）")
-        finally:
-            store.close()
+            issues.extend(_dispatch_order_issues(events))
+        return issues, events
+    finally:
+        store.close()
 
-    issues.extend(_dispatch_order_issues(events))
+
+def _check_c11_sync_executor_signal_poll_and_audio_attr(root: Path) -> CheckResult:
+    """稳定灯态按原读灯预算验收，另在两个外部调用返回时注入灯态变化。"""
+    with tempfile.TemporaryDirectory(prefix="gate_c11_") as tmp:
+        issues, events = _signal_trial(root, Path(tmp) / "stable.db", "", "")
+        successes = []
+        for stage in ("预检后", "动作后"):
+            for change in ("红转绿", "绿转红", "过期"):
+                failures, _ = _signal_trial(root, Path(tmp) / f"{stage}{change}.db", stage, change)
+                if not failures:
+                    successes.append(stage + change)
+                issues.extend(failures)
     return CheckResult(
         check_id="C11",
         severity="P1",
         boundary="SyncExecutor ↔ AudioPort/SignalSourcePort",
         owners=("任玉印", "吴鑫"),
-        title="动作语音同步窗口、单步读灯次数与在线开关",
+        title="同步窗口、读灯次数、灯态失效拦截及离线语音",
         passed=not issues,
-        detail="；".join([*issues, "实测顺序 " + "→".join(events)]),
+        detail="；".join(
+            [
+                *issues,
+                "稳定灯态 " + "→".join(events),
+                "安全拦截通过 " + ("、".join(successes) or "无"),
+            ]
+        ),
         files=(
             "src/orchestrator/sync_executor.py",
             "src/orchestrator/state_machine.py",
             "src/adapters/mock_adapters.py",
+            "src/adapters/a3u_audio.py",
         ),
     )
 

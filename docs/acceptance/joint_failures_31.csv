@@ -1,0 +1,32 @@
+编号,范围,pytest节点,配套结果,问题,建议配合,复验条件
+S01,场景,tests/scenarios/test_navigation_readiness.py::test_no_dispatch_without_verified_site_localization_and_motion[1f-foreign_map],FAIL,派发前准入,#43 任玉印、#44 吴鑫,核验同站重定位、同图、允许航点和运控。缺证明必须零规划、无在途任务、无巡逻与运行审计。
+S02,场景,tests/scenarios/test_navigation_readiness.py::test_no_dispatch_without_verified_site_localization_and_motion[1f-foreign_target],FAIL,派发前准入,#43 任玉印、#44 吴鑫,核验同站重定位、同图、允许航点和运控。缺证明必须零规划、无在途任务、无巡逻与运行审计。
+S03,场景,tests/scenarios/test_navigation_readiness.py::test_no_dispatch_without_verified_site_localization_and_motion[1f-mc_changed],FAIL,派发前准入,#43 任玉印、#44 吴鑫,核验同站重定位、同图、允许航点和运控。缺证明必须零规划、无在途任务、无巡逻与运行审计。
+S04,场景,tests/scenarios/test_navigation_readiness.py::test_no_dispatch_without_verified_site_localization_and_motion[1f-no_localization],FAIL,派发前准入,#43 任玉印、#44 吴鑫,核验同站重定位、同图、允许航点和运控。缺证明必须零规划、无在途任务、无巡逻与运行审计。
+S05,场景,tests/scenarios/test_navigation_readiness.py::test_no_dispatch_without_verified_site_localization_and_motion[8f-foreign_map],FAIL,派发前准入,#43 任玉印、#44 吴鑫,核验同站重定位、同图、允许航点和运控。缺证明必须零规划、无在途任务、无巡逻与运行审计。
+S06,场景,tests/scenarios/test_navigation_readiness.py::test_no_dispatch_without_verified_site_localization_and_motion[8f-foreign_target],FAIL,派发前准入,#43 任玉印、#44 吴鑫,核验同站重定位、同图、允许航点和运控。缺证明必须零规划、无在途任务、无巡逻与运行审计。
+S07,场景,tests/scenarios/test_navigation_readiness.py::test_no_dispatch_without_verified_site_localization_and_motion[8f-mc_changed],FAIL,派发前准入,#43 任玉印、#44 吴鑫,核验同站重定位、同图、允许航点和运控。缺证明必须零规划、无在途任务、无巡逻与运行审计。
+S08,场景,tests/scenarios/test_navigation_readiness.py::test_no_dispatch_without_verified_site_localization_and_motion[8f-no_localization],FAIL,派发前准入,#43 任玉印、#44 吴鑫,核验同站重定位、同图、允许航点和运控。缺证明必须零规划、无在途任务、无巡逻与运行审计。
+S09,场景,tests/scenarios/test_navigation_readiness.py::test_unknown_pnc_state_not_usable_as_health[1f-PncServiceState_INVALID],FAIL,未知 PNC 探活,#44 吴鑫、#43 确认准入边界,未知状态不得报健康，限频内继续拒绝，新鲜 IDLE 可恢复，再次未知必须失败。
+S10,场景,tests/scenarios/test_navigation_readiness.py::test_unknown_pnc_state_not_usable_as_health[1f-PncServiceState_UNDEFINED],FAIL,未知 PNC 探活,#44 吴鑫、#43 确认准入边界,未知状态不得报健康，限频内继续拒绝，新鲜 IDLE 可恢复，再次未知必须失败。
+S11,场景,tests/scenarios/test_navigation_readiness.py::test_unknown_pnc_state_not_usable_as_health[8f-PncServiceState_INVALID],FAIL,未知 PNC 探活,#44 吴鑫、#43 确认准入边界,未知状态不得报健康，限频内继续拒绝，新鲜 IDLE 可恢复，再次未知必须失败。
+S12,场景,tests/scenarios/test_navigation_readiness.py::test_unknown_pnc_state_not_usable_as_health[8f-PncServiceState_UNDEFINED],FAIL,未知 PNC 探活,#44 吴鑫、#43 确认准入边界,未知状态不得报健康，限频内继续拒绝，新鲜 IDLE 可恢复，再次未知必须失败。
+S13,场景,tests/scenarios/test_navigation_readiness.py::test_task_poll_cannot_turn_invalid_state_into_cached_health[1f],FAIL,任务状态和探活缓存,#44 吴鑫,同号任务未知时保留未决号，不得污染共享探活缓存或提前重查。
+S14,场景,tests/scenarios/test_navigation_readiness.py::test_task_poll_cannot_turn_invalid_state_into_cached_health[8f],FAIL,任务状态和探活缓存,#44 吴鑫,同号任务未知时保留未决号，不得污染共享探活缓存或提前重查。
+S15,场景,tests/scenarios/test_a3u_protocol_compatibility.py::test_documented_motion_failure_is_explicit_rejection,FAIL,明确拒绝,#44 吴鑫、#43 联调,可信 FAILURE 返回 False，保留 FAILED 兼容和未知提交保护。
+S16,场景,tests/scenarios/test_a3u_protocol_compatibility.py::test_ancillary_alarm_channels_remain_observable[limit],FAIL,ROS 告警,#43 任玉印、#44 吴鑫,分别核验契约与解码，严格布尔值、逐位置位清零、急停叠加，保留原通道。
+S17,场景,tests/scenarios/test_a3u_protocol_compatibility.py::test_ancillary_alarm_channels_remain_observable[sensor],FAIL,ROS 告警,#43 任玉印、#44 吴鑫,分别核验契约与解码，严格布尔值、逐位置位清零、急停叠加，保留原通道。
+S18,场景,tests/scenarios/test_a3u_protocol_compatibility.py::test_ancillary_alarm_channels_remain_observable[tof],FAIL,ROS 告警,#43 任玉印、#44 吴鑫,分别核验契约与解码，严格布尔值、逐位置位清零、急停叠加，保留原通道。
+U01,单元,tests/unit/test_hall_dashboard_integration.py::test_dashboard_monitor_uses_orchestrator_and_local_frame,FAIL,配时采集站点缺失,#40 尹文卓、#43 任玉印、#42 汪佩琦,SNAPSHOT_SOURCE_MISSING。正例提供独立采集站点及有效时间，缺失、异站和过期仍应拒绝。
+U02,单元,tests/unit/test_hall_dashboard_integration.py::test_demo_runs_offline_and_uses_isolated_simulation,FAIL,默认身份恢复被拒,#42 汪佩琦、#43 任玉印,空请求使用默认身份被拒。改用认证身份绑定当前事件，保留默认身份与旧事件拒绝，复验票据重试。
+U03,单元,tests/unit/test_hall_dashboard_integration.py::test_m1_takeover_keeps_ticket_for_retry_after_recovery[1f],FAIL,默认身份恢复被拒,#42 汪佩琦、#43 任玉印,空请求使用默认身份被拒。改用认证身份绑定当前事件，保留默认身份与旧事件拒绝，复验票据重试。
+U04,单元,tests/unit/test_hall_dashboard_integration.py::test_m1_takeover_keeps_ticket_for_retry_after_recovery[8f],FAIL,默认身份恢复被拒,#42 汪佩琦、#43 任玉印,空请求使用默认身份被拒。改用认证身份绑定当前事件，保留默认身份与旧事件拒绝，复验票据重试。
+U05,单元,tests/unit/test_orchestrator_flows.py::test_offline_traffic_timing_recommendation_wh_p1,FAIL,配时采集站点缺失,#40 尹文卓、#43 任玉印,SNAPSHOT_SOURCE_MISSING。正例提供独立采集站点及有效时间，缺失、异站和过期仍应拒绝。
+U06,单元,tests/unit/test_runtime_and_metrics.py::test_cli_validate_config_pass_and_reject_bad_config,FAIL,正式知识库前置,#43 任玉印、#42 汪佩琦，简浩复验,仅替换签批文字，CLI 仍缺 configs/hall_kb_approved.yaml。隔离正例需有效测试库，正式库和真实审批另验。
+U07,单元,tests/unit/test_runtime_and_metrics.py::test_orchestrator_supervisor_enforces_self_check_and_fail_closed_monitoring,FAIL,致命告警或监控离线,#43 任玉印、#44 吴鑫,期望 FAULT，实测 ESTOP。核实锁停、人工控制和复检，不得退回较弱保护。
+F01,故障注入,tests/fault_injection/test_orchestrator_faults.py::test_a02_h1_fatal_alert_blocks_self_check_and_recovery[site_yaml0],FAIL,致命告警或监控离线,#43 任玉印、#44 吴鑫,期望 FAULT，实测 ESTOP。核实锁停、人工控制和复检，不得退回较弱保护。
+F02,故障注入,tests/fault_injection/test_orchestrator_faults.py::test_a02_h1_fatal_alert_blocks_self_check_and_recovery[site_yaml1],FAIL,致命告警或监控离线,#43 任玉印、#44 吴鑫,期望 FAULT，实测 ESTOP。核实锁停、人工控制和复检，不得退回较弱保护。
+F03,故障注入,tests/fault_injection/test_orchestrator_faults.py::test_issue33_offline_preflight_blocks_motion_and_unifies_hall_answer_source,FAIL,大厅音频错配,#43 任玉印、#42 汪佩琦,未误播。source_unverified_blocked 转 FALLBACK_HUMAN，旧期望 AUDIO_FAIL。确认审计分类并保留零误播。
+F04,故障注入,tests/fault_injection/test_orchestrator_faults.py::test_p0_3_unhealthy_safety_monitor_with_empty_alerts_fails_closed,FAIL,致命告警或监控离线,#43 任玉印、#44 吴鑫,期望 FAULT，实测 ESTOP。核实锁停、人工控制和复检，不得退回较弱保护。
+F05,故障注入,tests/fault_injection/test_orchestrator_faults.py::test_s01_unwritable_audit_blocks_business_but_not_estop,FAIL,审计不可写,#43 任玉印,旧用例期望恢复，audit_log 仍不健康。保留拒绝，补修复后重新确认及急停可用的独立路径。
+F06,故障注入,tests/fault_injection/test_orchestrator_faults.py::test_stale_recovery_cannot_override_new_takeover_and_fast_recovery_blocks_old_requests,FAIL,在途导航归属未定,#43 任玉印、#44 吴鑫,导航提交未结算，快速恢复被拒。先验证恢复阻断，再结算、核销并重测旧请求不可复活。
