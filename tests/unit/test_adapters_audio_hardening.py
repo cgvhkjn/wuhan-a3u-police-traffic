@@ -216,16 +216,9 @@ def test_action_preflight_and_damage(tmp_path, defect):
     assets = _reviewed(tmp_path, cfg)
     if defect == "mismatch":
         assets = OfflineSpeechAdapter(tmp_path, simulation_only=True)
-    client = _rpc(calls)
     resets = []
-    send = client.post_json
-
-    def record(url, payload):
-        if url.endswith("/SendMotionCommand"):
-            resets.append(payload["cmd_reset"])
-        return send(url, payload)
-
-    client.post_json = record
+    # 播放走 post_guarded，复位走 post_json，在两者共用的传输层计数。
+    client = _rpc(calls, motion_resets=resets)
     bundle = build_adapters_from_site_config(
         cfg, rpc_client=client, offline_speech_port=assets,
     )

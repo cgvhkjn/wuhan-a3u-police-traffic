@@ -19,6 +19,9 @@ import time
 import urllib.error
 import urllib.request
 import weakref
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import partial
 from operator import methodcaller
@@ -142,6 +145,47 @@ _deliver = methodcaller("receive")
 _invoke = methodcaller("send")
 
 
+class CancelScopeMixin:
+    """同步动作和播报共用的任务撤销检查。"""
+
+    def __init__(self) -> None:
+        self._cancel_fn: ContextVar[Callable[[], bool] | None] = ContextVar(
+            "command_cancel_fn", default=None
+        )
+        self._submission_ns: ContextVar[int | None] = ContextVar("submission_ns", default=None)
+
+    @property
+    def last_submission_ns(self) -> int | None:
+        """当前调用上下文的单调时钟交付时间。无真实传输时为空，不代表设备起播。"""
+        return self._submission_ns.get()
+
+    @contextmanager
+    def cancel_scope(self, is_cancelled: Callable[[], bool]) -> Iterator[None]:
+        """绑定编排代次检查。内层不得屏蔽外层取消，退出时恢复原上下文。"""
+        outer = self._cancel_fn.get()
+        invalid = False
+
+        def check() -> bool:
+            nonlocal invalid
+            if not invalid:
+                try:
+                    invalid = (outer is not None and outer()) or is_cancelled() is not False
+                except Exception:
+                    # 无法确认控制权时拒绝新请求，不能回退重播。
+                    invalid = True
+            return invalid
+
+        token = self._cancel_fn.set(check)
+        try:
+            yield
+        finally:
+            self._cancel_fn.reset(token)
+
+    def _cancelled(self) -> bool:
+        check = self._cancel_fn.get()
+        return check is not None and check()
+
+
 class RpcHandoff:
     """每次播放独占一个可撤销入口，停止只替换入口，不等待网络回执。"""
 
@@ -150,13 +194,18 @@ class RpcHandoff:
     ) -> None:
         self._authorize = authorize
         self._cancelled = cancelled
+        self.submitted_ns: int | None = None
         self.send: Callable[[], Any] = _cancelled
 
     def receive(self) -> Any:
         # 一次性素材授权与任务许可分开，后者在交接时仍可撤销。
         if self._cancelled is not None and self._cancelled():
             return _CANCELLED
-        return _invoke(self)
+        self.submitted_ns = time.monotonic_ns()
+        reply = _invoke(self)
+        if reply is _CANCELLED:
+            self.submitted_ns = None
+        return reply
 
     def __call__(self) -> bool:
         return self._authorize()
@@ -286,6 +335,12 @@ class AimDKRpcClient:
                     or not isinstance(reply.data, dict)
                 ):
                     return RpcResponse(False, 0, error="无有效传输回执")
+                # 注入传输也必须满足 HTTP 成功条件，不能把矛盾回执当成明确拒绝后重发。
+                if reply.ok and (
+                    type(reply.status_code) is not int or not 200 <= reply.status_code < 300
+                    or reply.error
+                ):
+                    return RpcResponse(False, 0, error="传输成功标志与状态码或错误信息冲突")
                 return reply
             except Exception as exc:  # noqa: BLE001
                 logger.warning("自定义 RPC 传输层异常 (%s %s): %s", method, url, exc)

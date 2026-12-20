@@ -158,6 +158,9 @@ class A3UNavAdapter:
     def health_check(self) -> bool:
         """通过 ActionGetState(task_id=0) 探测 ADU PNC 服务在线状态（遵守 < 1 Hz 门控）。"""
         with self._lock:
+            # 编排人工核销不能替代本端核清。#43 恢复前会复检全部端口。
+            if self._unknown_submission or self._pending_cancels:
+                return False
             if not self._state_gate.try_acquire():
                 return self._state_gate.owns_latest() and self._last_health_ok is True
             token = self._latest_probe = object()
@@ -167,7 +170,10 @@ class A3UNavAdapter:
         with self._lock:
             if self._latest_probe is token:
                 self._last_health_ok = raw_state.startswith("PncServiceState_")
-            return self._last_health_ok is True
+            return (
+                not self._unknown_submission and not self._pending_cancels
+                and self._last_health_ok is True
+            )
 
     def _submit_navigation(
         self,

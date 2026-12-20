@@ -7,7 +7,7 @@ import pytest
 
 from adapters import (
     A3UAudioAdapter, A3UMotionAdapter, A3UNavAdapter, A3USafetyAdapter, AimDKRpcClient,
-    RpcResponse, rpc_client,
+    MotionUnconfirmedError, RpcResponse, rpc_client,
 )
 from contracts.models import EmergencyState, SceneMode
 from tests.scenarios.helpers import build_scenario_orchestrator
@@ -230,7 +230,12 @@ def test_strict_motion_and_voice(reply):
     client = AimDKRpcClient(transport=send)
     motion = A3UMotionAdapter(rpc_client=client)
     audio = A3UAudioAdapter(rpc_client=client)
-    assert motion.play_motion("sample", 1000) is False
+    if reply is not None and reply.data.get("state") == "CommonState_FAILED":
+        assert motion.play_motion("sample", 1000) is False
+    else:
+        with pytest.raises(MotionUnconfirmedError, match="动作.*未确认"):
+            motion.play_motion("sample", 1000)
+        assert motion.pending_motion_id == "sample"
     assert not motion.last_motion_id
     result = audio.play_tts("测试", "req")
     print(calls, result)

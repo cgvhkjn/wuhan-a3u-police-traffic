@@ -53,10 +53,12 @@ class HduSpeechClient:
         self._base = f"http://{self._host}:{port}"
         self._client = client or AimDKRpcClient(timeout_sec=1.0)
 
-    def for_site(self, cfg: SiteConfig) -> HduSpeechClient:
+    def for_site(
+        self, cfg: SiteConfig, *, action_audio: Mapping[str, str] | None = None,
+    ) -> HduSpeechClient:
         """独立绑定本站音频索引，允许同一主控重新装配不同站点。"""
         bound = copy(self)
-        bound.hall = HallAudioManifest.from_site(cfg, self.hall.actions)
+        bound.hall = HallAudioManifest.from_site(cfg, self.hall.bind_actions(action_audio))
         return bound
 
     @property

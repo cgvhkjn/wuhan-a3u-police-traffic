@@ -10,10 +10,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from contracts.models import LampPhase, SiteConfig
+from contracts.models import ApprovedActionUnit, LampPhase, SiteConfig
 from contracts.ports import (
     OfflineSpeechAssetPort,
     RobotAudioPort,
@@ -23,11 +24,13 @@ from contracts.ports import (
     SignalSourcePort,
 )
 from .a3u_audio import A3UAudioAdapter
-from .a3u_motion import A3UMotionAdapter
+from .a3u_motion import A3UMotionAdapter, MotionUnconfirmedError
 from .a3u_nav import A3UNavAdapter
 from .a3u_safety import A3USafetyAdapter, Ros2EmergencySubscriber
 from .hdu_speech import HduSpeechClient, create_hdu_server
-from .offline_speech import HallAudioManifest, OfflineSpeechAdapter, check_hall_inventory
+from .offline_speech import (
+    HallAudioManifest, OfflineSpeechAdapter, approved_action_maps, check_hall_inventory,
+)
 from .mock_adapters import (
     SimAudioAdapter,
     SimMotionAdapter,
@@ -72,6 +75,7 @@ def build_adapters_from_site_config(
     initial_mock_phase: LampPhase = LampPhase.RED,
     require_motion_mode_for_health: bool = True,
     offline_speech_port: OfflineSpeechAdapter | HduSpeechClient | None = None,
+    approved_actions: Mapping[str, ApprovedActionUnit] | None = None,
 ) -> AdapterBundle:
     """按 SiteConfig 一键装配真机（hardware）或本地仿真（simulation）适配层。
 
@@ -82,6 +86,7 @@ def build_adapters_from_site_config(
         initial_mock_phase: 本地 Mock 信号源的初始相位。
         offline_speech_port: 跨机注入 HduSpeechClient，同机或仿真可传 OfflineSpeechAdapter。
             离线或首选离线的硬件缺少核验能力时自检失败。纯仿真可不注入。
+        approved_actions: 与编排层共用的审核表。显式提供时全量替换模板，禁止空表回退。
         require_motion_mode_for_health: 硬件装配默认要求自检确认 MOTION 模式。
     """
     signal_port: SignalSourcePort
@@ -94,11 +99,16 @@ def build_adapters_from_site_config(
         signal_port = MockSignalSourceAdapter(initial_phase=initial_mock_phase)
 
     # 主控与 HDU 分别按本站清单核验，不修改外部传入的可复用端口。
+    motions = audio = None
+    if approved_actions is not None:
+        motions, audio = approved_action_maps(approved_actions)
     if isinstance(offline_speech_port, (OfflineSpeechAdapter, HduSpeechClient)):
-        offline_speech_port = offline_speech_port.for_site(site_config)
+        offline_speech_port = offline_speech_port.for_site(site_config, action_audio=audio)
         hall = offline_speech_port.hall
     else:
-        hall = HallAudioManifest.from_site(site_config)
+        hall = HallAudioManifest.from_site(site_config, audio)
+    if motions is not None:
+        hall.bind_motions(motions)
     check = getattr(offline_speech_port, "media_ready", None)
 
     def guard(motion: str) -> bool:
@@ -122,7 +132,7 @@ def build_adapters_from_site_config(
                 endpoints=site_config.aimdk,
                 rpc_client=client,
                 require_motion_mode_for_health=require_motion_mode_for_health,
-                media_guard=guard,
+                media_guard=guard, hall=hall,
             ),
             offline_speech_port=offline_speech_port,
             audio_port=A3UAudioAdapter(
@@ -150,7 +160,7 @@ def build_adapters_from_site_config(
     if site_config.mode == "simulation":
         tts_online = site_config.network_mode == "online_lan"
         return AdapterBundle(
-            motion_port=SimMotionAdapter(media_guard=guard),
+            motion_port=SimMotionAdapter(media_guard=guard, hall=hall),
             offline_speech_port=offline_speech_port,
             audio_port=SimAudioAdapter(tts_online=tts_online, media_ready=check, hall=hall),
             nav_port=SimNavAdapter(),
@@ -174,6 +184,7 @@ __all__ = [
     "check_hall_inventory",
     "create_hdu_server",
     "MinIntervalGate",
+    "MotionUnconfirmedError",
     "MockSignalSourceAdapter",
     "Ros2EmergencySubscriber",
     "RpcResponse",

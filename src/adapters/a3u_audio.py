@@ -16,12 +16,11 @@ import threading
 from collections import OrderedDict
 from collections.abc import Iterator
 from contextlib import contextmanager
-from contextvars import ContextVar
 from typing import Any, Callable
 
 from contracts.models import AimDKEndpointsConfig, PollingGuardConfig, TTSStatus
 from .offline_speech import HallAudioManifest, valid_media_name
-from .rpc_client import AimDKRpcClient, MinIntervalGate, RpcHandoff, RpcResponse
+from .rpc_client import AimDKRpcClient, CancelScopeMixin, MinIntervalGate, RpcHandoff, RpcResponse
 
 logger = logging.getLogger(__name__)
 
@@ -38,41 +37,19 @@ def _as_clean_str(value: Any) -> str:
     return str(value).strip()
 
 
-class PlaybackScopeMixin:
+class PlaybackScopeMixin(CancelScopeMixin):
     """供同步编排在首次取消检查前固定播放代次，仿真与设备共用。"""
 
     _lock: threading.Lock
     _preflight: threading.local
     _play_epoch: int
     _stopping: int = 0
+    _tts_online: bool
 
-    _cancel_fn: ContextVar[Callable[[], bool] | None]
-
-    @contextmanager
-    def cancel_scope(self, is_cancelled: Callable[[], bool]) -> Iterator[None]:
-        """绑定编排代次检查。内层不得屏蔽外层取消，退出时恢复原上下文。"""
-        outer = self._cancel_fn.get()
-        invalid = False
-
-        def check() -> bool:
-            nonlocal invalid
-            if not invalid:
-                try:
-                    invalid = (outer is not None and outer()) or is_cancelled() is not False
-                except Exception:
-                    # 无法确认控制权时拒绝新请求，不能回退重播。
-                    invalid = True
-            return invalid
-
-        token = self._cancel_fn.set(check)
-        try:
-            yield
-        finally:
-            self._cancel_fn.reset(token)
-
-    def _cancelled(self) -> bool:
-        check = self._cancel_fn.get()
-        return check is not None and check()
+    @property
+    def tts_online(self) -> bool:
+        """是否启用在线 TTS，不代表服务可用或素材已就绪。"""
+        return self._tts_online
 
     def _not_sent(self, legacy: str) -> tuple[bool, str]:
         """旧编排不识别 CANCELLED，未绑定时保留原回执。"""
@@ -121,6 +98,7 @@ class A3UAudioAdapter(PlaybackScopeMixin):
         require_offline_media: bool = False,
         hall: HallAudioManifest | None = None,
     ) -> None:
+        super().__init__()
         self._endpoints = endpoints or AimDKEndpointsConfig()
         self._guard = polling_guard or PollingGuardConfig()
         self._client = rpc_client or AimDKRpcClient(timeout_sec=1.5)
@@ -153,7 +131,6 @@ class A3UAudioAdapter(PlaybackScopeMixin):
         self._play_epoch = 0
         self._handoffs: set[RpcHandoff] = set()
         self._preflight = threading.local()
-        self._cancel_fn = ContextVar("audio_cancel_fn", default=None)
         self._online_epochs: OrderedDict[str, int | None] = OrderedDict()
         self._stopping = 0
         self._statuses: OrderedDict[str, TTSStatus] = OrderedDict()
@@ -167,8 +144,10 @@ class A3UAudioAdapter(PlaybackScopeMixin):
         """在提交边界复查代次。已进入传输的请求仍需按真实回执结算。"""
         def commit() -> bool:
             # 授权只核对业务资格，尚未领取的传输可以继续撤销。
+            if self._cancelled():
+                return False
             with self._lock:
-                if self._stopping or epoch != self._play_epoch or self._cancelled():
+                if self._stopping or epoch != self._play_epoch:
                     return False
                 if self._hall and url == self._play_media_url:
                     return self._hall.authorize_play(payload["file_name"], payload["trace_id"])
@@ -182,6 +161,7 @@ class A3UAudioAdapter(PlaybackScopeMixin):
         try:
             return self._client.post_guarded(url, payload, handoff)
         finally:
+            self._submission_ns.set(handoff.submitted_ns)
             with self._lock:
                 self._handoffs.discard(handoff)
 
@@ -208,6 +188,7 @@ class A3UAudioAdapter(PlaybackScopeMixin):
         domain: str = "wuhan_traffic",
     ) -> tuple[bool, str]:
         """联网 TTS 播报，返回 (is_accepted, actual_trace_id)。"""
+        self._submission_ns.set(None)
         epoch = self._play_ticket()
         if self._cancelled():
             return False, "CANCELLED"
@@ -284,6 +265,7 @@ class A3UAudioAdapter(PlaybackScopeMixin):
         domain: str = "wuhan_traffic",
     ) -> tuple[bool, str]:
         """离线音频文件播报（无 Wi-Fi 首选），返回 (is_accepted, actual_trace_id)。"""
+        self._submission_ns.set(None)
         epoch = self._play_ticket()
         cleaned = file_name.strip()
         if epoch is None or self._cancelled():
@@ -399,6 +381,7 @@ class A3UAudioAdapter(PlaybackScopeMixin):
         pkg_name: str = "",
     ) -> bool:
         """通过 HAL 通道直接播放离线音频（官方字段名为 channles，.pcm 必传声道与采样率）。"""
+        self._submission_ns.set(None)
         epoch = self._play_ticket()
         cleaned_name = file_name.strip()
         if self._hall is not None or self._require_offline_media:
@@ -484,6 +467,9 @@ class A3UAudioAdapter(PlaybackScopeMixin):
         """仅明确拒绝允许自动降级，超时、回执畸形和受理缺号均留待人工核对。"""
         # 优先使用协议拼写，兼容 is_success。文件播放允许原样返回追踪号。
         flag = data.get("is_sucess", data.get("is_success"))
+        if "is_sucess" in data and "is_success" in data and flag is not data["is_success"]:
+            # 同时出现的两种拼写必须一致，不能任选其一决定是否回退。
+            flag = None
         raw_trace = data.get("trace_id")
         server_trace = raw_trace.strip() if isinstance(raw_trace, str) else ""
         accepted = http_ok and flag is True and bool(server_trace)

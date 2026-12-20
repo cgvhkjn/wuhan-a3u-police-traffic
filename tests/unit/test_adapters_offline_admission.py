@@ -44,11 +44,13 @@ def _config(site, hardware=True):
     return cfg
 
 
-def _rpc(calls):
+def _rpc(calls, *, motion_resets=None):
     """固定服务健康回执，音频素材是否就绪由另一条通道独立判断。"""
     def transport(method, url, payload, timeout):
         op = url.rsplit("/", 1)[-1]
         calls.append(op)
+        if op == "SendMotionCommand" and motion_resets is not None:
+            motion_resets.append(payload["cmd_reset"])
         replies = {
             "GetAction": {"info": {"current_action": "MotionControlAction_MOTION"}},
             "GetAudioStatus": {"tts_status": {"tts_status": "TTSStatusType_NOTInQue"}},
