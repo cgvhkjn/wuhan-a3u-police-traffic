@@ -2,6 +2,7 @@
 
 import itertools
 from contextlib import ExitStack
+from inspect import signature
 from unittest.mock import patch
 
 import pytest
@@ -343,18 +344,82 @@ def test_h1_read_requires_immediate_software_command(wall):
     assert orch.scene == SceneMode.ESTOP
 
 
-def test_new_h1_during_hardware_lock_still_requires_software_stop():
+@pytest.fixture
+def hardware_lock():
     source = SafetySource("A2000003")
-    orch, _ = _monitored(source)
+    orch, ports = _monitored(source)
+    supervisor = OrchestratorSupervisor(orch)
     source.elapsed = 5
     source.alarm = True
-    assert OrchestratorSupervisor(orch).poll_once(source.now())
-    assert orch.scene == SceneMode.ESTOP and not source.commands
+    assert supervisor.poll_once(source.now())
+    assert orch.scene == SceneMode.ESTOP and orch.control_owner == ControlOwner.HUMAN
+    assert not source.commands
+    return source, orch, supervisor, ports["safety"]
+
+
+def _recovery_credentials(orch):
+    # #43 之前的接口不接受事件参数。支持事件绑定时必须确实签发当前凭据。
+    snap = orch.get_runtime_snapshot()
+    if "event_id" not in signature(orch.confirm_recovery).parameters:
+        assert "pending_recovery_event_id" not in snap
+        return {}
+    assert snap["recovery_auth_required"] is True
+    assert snap["pending_recovery_event_id"] == orch.pending_recovery_event_id
+    assert orch.pending_recovery_event_id
+    return {"event_id": orch.pending_recovery_event_id}
+
+
+def test_supervisor_handles_new_h1_without_recovery_request(hardware_lock):
+    source, orch, supervisor, _ = hardware_lock
+    source.elapsed = 10
+    source.kind = "H1"
+    # 无人请求恢复时也必须在当前巡检周期补发软件急停，重复巡检不得重发。
+    for _ in range(2):
+        assert supervisor.poll_once(source.now())
+        assert source.commands == [(10, True)]
+        assert orch.scene == SceneMode.ESTOP and orch.control_owner == ControlOwner.HUMAN
+    source.check_rate()
+    assert source.reads[-1] == (10, True)
+
+
+def test_new_h1_during_hardware_lock_still_requires_software_stop(hardware_lock):
+    source, orch, _, _ = hardware_lock
+    credentials = _recovery_credentials(orch)
     source.elapsed = 10
     source.kind = "H1"
     for _ in range(2):
-        assert not orch.confirm_recovery("qa", "确认新致命告警", source.now())
+        assert not orch.confirm_recovery("qa", "确认新致命告警", source.now(), **credentials)
+        assert source.commands == [(10, True)]
+        assert orch.scene == SceneMode.ESTOP and orch.control_owner == ControlOwner.HUMAN
     source.check_rate()
     assert source.reads[-1] == (10, True)
-    assert orch.scene == SceneMode.ESTOP and orch.control_owner == ControlOwner.HUMAN
-    assert source.commands == [(10, True)]
+
+
+def test_hardware_lock_requires_confirmed_recovery_after_clear(hardware_lock):
+    source, orch, _, safety = hardware_lock
+    credentials = _recovery_credentials(orch)
+    assert not orch.confirm_recovery("qa", "硬停仍在", source.now())
+    source.elapsed = 10
+    source.alarm = False
+    if credentials:
+        # 危险已经解除，确保拒绝原因确实是凭据缺失、错配或未授权。
+        for invalid in ({}, {"event_id": "stale"}, {**credentials, "authorized": False}):
+            assert not orch.confirm_recovery("qa", "无效确认", source.now(), **invalid)
+            assert orch.scene == SceneMode.ESTOP and orch.control_owner == ControlOwner.HUMAN
+            assert orch.pending_recovery_event_id == credentials["event_id"]
+            assert source.reads == [(0, False), (5, True)]
+    elif hasattr(safety, "pending_hardware_estop_id"):
+        # 旧编排器不代办硬停 ACK。单独验证未确认时拒绝恢复，模拟处置方按原事件确认。
+        pending = safety.pending_hardware_estop_id
+        assert pending and not safety.acknowledge_hardware_estop("stale")
+        assert not orch.confirm_recovery("qa", "硬停处置未确认", source.now())
+        assert source.reads[-1] == (10, False)
+        assert orch.scene == SceneMode.ESTOP and orch.control_owner == ControlOwner.HUMAN
+        assert safety.acknowledge_hardware_estop(pending)
+        assert orch.scene == SceneMode.ESTOP and orch.control_owner == ControlOwner.HUMAN
+    assert orch.confirm_recovery("qa", "确认硬停解除", source.now(), **credentials)
+    assert getattr(safety, "pending_hardware_estop_id", None) is None
+    assert getattr(orch, "pending_recovery_event_id", None) is None
+    source.check_rate()
+    assert source.reads[-1] == (10, False) and not source.commands
+    assert orch.scene == SceneMode.IDLE and orch.control_owner == ControlOwner.AUTO

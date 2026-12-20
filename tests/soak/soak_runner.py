@@ -56,6 +56,7 @@ from contracts import (
     SceneMode,
     SignalLampState,
     VisionEvent,
+    models,
 )
 from orchestrator import MissionOrchestrator, load_approved_actions
 from orchestrator.sync_executor import SyncActionAudioExecutor, SyncExecutionReceipt
@@ -243,6 +244,7 @@ class SoakSummary:
     wall_last_ms: int | None = None
     monitored_cycles: int = 0
     expected_executions: int = 0
+    startup_safety_reads: int = 0
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
@@ -864,15 +866,41 @@ class _CoverageFailure(RuntimeError):
 
 
 class _ObservedSafety:
-    """只观测真实端口调用；不能把限频时直接返回的 poll 当作巡检。"""
+    """统计安全状态读取与新快照。端口读取次数不等同于 HDS 网络请求数。"""
 
     def __init__(self, port: Any) -> None:
         self.port = port
         self.state_reads = 0
         self.alert_reads = 0
+        self._snapshot_seq = 0
+        # 旧端口必须继续走独立的急停状态和告警读取路径。
+        if callable(getattr(port, "get_safety_snapshot", None)):
+            self.get_safety_snapshot = self._read_snapshot
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self.port, name)
+
+    def _read_snapshot(self) -> Any:
+        # ROS 更新和 ACK 也可能推进版本。先看本轮读取前的缓存，不额外请求设备。
+        peek = getattr(self.port, "peek_safety_snapshot", None)
+        if self._snapshot_seq and callable(peek):
+            cached_seq = getattr(peek(), "snapshot_seq", None)
+            if type(cached_seq) is int:
+                self._snapshot_seq = max(self._snapshot_seq, cached_seq)
+
+        snapshot = self.port.get_safety_snapshot()
+        seq = getattr(snapshot, "snapshot_seq", None)
+        if type(seq) is int and seq > self._snapshot_seq:
+            self._snapshot_seq = seq
+            if (
+                isinstance(snapshot, getattr(models, "SafetySnapshot", object))
+                and getattr(snapshot, "healthy", None) is True
+                and isinstance(getattr(snapshot, "emergency_state", None), EmergencyState)
+            ):
+                self.state_reads += 1
+                self.alert_reads += 1
+        # 原样交给编排器处置，含失联、倒序及重复快照。
+        return snapshot
 
     def get_emergency_state(self) -> EmergencyState:
         state = self.port.get_emergency_state()
@@ -1018,6 +1046,7 @@ def run_soak_test(
         self_check = orch.run_self_check(now_ms=start_ms, operator_id="soak_runner")
         if not self_check.passed:
             raise RuntimeError(f"压测启动自检失败: {self_check.details}")
+        startup_safety_reads = safety.state_reads
 
         step_ms = round(cfg.step_interval_sec * 1000)
         duration_ms = cfg.duration_sec * 1000
@@ -1335,6 +1364,7 @@ def run_soak_test(
                 pending_audit_logs_end=pending_end,
                 offline_sync_recovered_total=offline_sync_recovered_total,
                 safety_polls_executed=safety.state_reads,
+                startup_safety_reads=startup_safety_reads,
                 monitored_cycles=monitored_cycles,
                 expected_executions=expected_executions,
                 realtime=cfg.realtime,
@@ -1905,7 +1935,7 @@ def evaluate_soak_acceptance(summary: SoakSummary) -> list[str]:
         violations.append(f"skipped_catchup_cycles={summary.skipped_catchup_cycles}")
     if summary.monitored_cycles != summary.total_cycles:
         violations.append(f"monitored_cycles={summary.monitored_cycles}/{summary.total_cycles}")
-    if summary.safety_polls_executed < summary.monitored_cycles:
+    if summary.safety_polls_executed - summary.startup_safety_reads < summary.monitored_cycles:
         violations.append(f"safety_polls_executed={summary.safety_polls_executed}")
     if summary.total_executions != summary.expected_executions:
         violations.append(
