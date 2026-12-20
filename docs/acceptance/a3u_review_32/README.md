@@ -5,7 +5,7 @@
 | 材料 | 记录方式 |
 |---|---|
 | [32 项复验台账](matrix_32.csv) | P0 七项、P1 十七项、P2 八项。准备期证据与最终实测分列，关联 PR 供定位，最终按原反例与正常对照复验 |
-| [510 个专项节点](cases_510.csv) | 历史 247 个用例保留短号。按节点精确匹配 JUnit，识别改名、漏收集、失败和跳过。一个节点可关联多个议题 |
+| [历史 510 个专项节点](cases_510.csv) | 历史 247 个用例保留短号。按节点精确匹配 JUnit，识别改名、漏收集、失败和跳过。一个节点可关联多个议题 |
 | [225 种停机交错](stop_225.csv) | 是 510 个节点的子集。逐一确认目标通道已被阻塞，检查释放前、释放后及补停结果 |
 | [80 笔模拟叫号计划](queue_80.csv) | 1F 两窗、8F 三窗，每站每源 20 笔。首轮 10 笔包含在内。模拟票转现场批次时重新编号 |
 | [84 项素材候选](assets_84.csv) | 正式库、站点映射、授权文案和音频未齐，不可据此当作已审批或已实听 |
@@ -24,7 +24,34 @@ python -m pytest -q -ra --tb=short tests/scenarios/check_audit_recovery.py tests
 - [补偿失败后停机](../../../tests/soak/check_compensation_shutdown.py)共 1 项。首次复位明确失败且无音频追踪号，必须保留动作 ID 和 STOP_INCOMPLETE。中断时 HAL 停音异常也必须点名复位和撤航，不得报全部停止。
 - [长稳中断](../../../tests/soak/test_soak_8h.py)中的原 critical2 用例默认收集。按回执契约分别验证旧版末笔动作复位和新版逐笔补偿，两个路径都要求退出复位恰好一次。新版另有上述补偿失败强制对照。
 
-[完整专项命令](../seven_regression_checks.md)显式收集原六文件 474 项、上述 35 项和 critical2，共 510 项。停机矩阵、叫号票数和全仓重叠项不得重复计数。历史短号按 S 停机、H 告警、O 离线、F 来源、G 工时、A 审计分组。旧版清单中的 28 个审计增量已迁至独立联合文件，原 20 项仍在原文件。
+[完整专项命令](../seven_regression_checks.md)历史基线为原六文件 474 项、上述 35 项和 critical2，共 510 项。停机矩阵、叫号票数和全仓重叠项不得重复计数。历史短号按 S 停机、H 告警、O 离线、F 来源、G 工时、A 审计分组。旧版清单中的 28 个审计增量已迁至独立联合文件，原 20 项仍在原文件。
+
+## 当前专项分母与核对方法
+
+以 #29 `30b5dba` 为准，原六文件增至 476 项，另有 35 项显式联合用例和 1 项 critical2，预期 **512 个唯一节点**。保留历史 CSV 原样，新增两项均在 `tests/soak/test_alarm_clock.py`，独立核对新 H1 和硬件锁清除后的人工恢复。
+
+- `test_supervisor_handles_new_h1_without_recovery_request`
+- `test_hardware_lock_requires_confirmed_recovery_after_clear`
+
+在本次检出或隔离副本根目录运行[台账检查器](../../../tests/scenarios/check_acceptance_inventory.py)。先核对收集，再对同批专项 JUnit。用全新证据目录，记录代码和检查器 SHA、未提交差异、依赖、时间、原始命令及文件哈希。不要复用上次 XML。
+
+```powershell
+$evidence = Join-Path ([IO.Path]::GetTempPath()) ("a3u-inventory-" + [guid]::NewGuid())
+New-Item -ItemType Directory -Path $evidence | Out-Null
+$checker = 'tests/scenarios/check_acceptance_inventory.py'
+python $checker | Out-File "$evidence/collection.json" -Encoding utf8
+if ($LASTEXITCODE -ne 0) { throw '收集或台账异常，核实差异' }
+$cases = (Get-Content "$evidence/collection.json" -Raw -Encoding utf8 | ConvertFrom-Json).targets
+python -m pytest -q -rfs --tb=short --junitxml "$evidence/special.xml" @cases
+$specialExit = $LASTEXITCODE
+python $checker --junit "$evidence/special.xml" --pytest-exit $specialExit | Out-File "$evidence/inventory.json" -Encoding utf8
+$inventoryExit = $LASTEXITCODE
+python -m pytest -q -rfs --tb=short --junitxml "$evidence/full.xml"
+$fullExit = $LASTEXITCODE
+if ($specialExit -or $inventoryExit -or $fullExit) { throw '有未通过项，请核对三份结果' }
+```
+
+仅收集时 `execution=NOT_RUN`，退出 0 只表示清单一致。核对专项时须检查退出码、原始 JUnit 和每项结果。漏收、改名、额外节点、重复、失败、错误、跳过及非零退出均阻断。改名按缺失和新增成对核实，禁止模糊匹配或自动更新基线。短号可对应多个参数，以完整节点为准。停机 225 项只计一次，另验通道与回执。32 项风险、80 笔票据、84 项素材仅核清单结构，各自实测另签。全仓与专项不可相加，跳过须另查原因。
 
 ## 2026-12-18 定向验证
 

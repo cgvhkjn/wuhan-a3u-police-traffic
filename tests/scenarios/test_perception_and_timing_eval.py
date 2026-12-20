@@ -487,6 +487,7 @@ def test_offline_traffic_timing_advisor_three_operating_regimes():
         assert rec.rationale.strip() != ""
         entry = ports["audit"].order[-1]
         assert entry.result == "SIMULATION_ONLY"
+        assert "snapshot_source_site_id" in entry.metadata, "配时审计缺少独立的采集站点"
         assert entry.metadata["snapshot_source_site_id"] == orch.config.site_id
 
 
@@ -512,6 +513,8 @@ def test_timing_rejects_untrusted_snapshot_source(source, calibration, reason):
     assert rec.estimated_queue_reduction_pct == 0 and rec.simulation_only
     entry = ports["audit"].order[-1]
     assert entry.result == reason and entry.human_review_required
+    required = {"snapshot_source_site_id", "calibration_site_id", "expected_site_id"}
+    assert not (required - entry.metadata.keys()), ("配时拒绝审计缺字段", required - entry.metadata.keys())
     assert entry.metadata["snapshot_source_site_id"] == source
     assert entry.metadata["calibration_site_id"] == calibration
     assert entry.metadata["expected_site_id"] == orch.config.site_id

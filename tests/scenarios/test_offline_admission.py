@@ -7,6 +7,7 @@ from inspect import signature
 from io import BytesIO
 from threading import Event
 from unittest.mock import patch
+from uuid import uuid4
 
 import pytest
 
@@ -77,6 +78,9 @@ def start_hardware(request):
         report = supervisor.start()
         assert report.passed, report.details
         assert supervisor.is_running
+        assert callable(getattr(orch, "get_business_readiness", None)), (
+            "监督器已启动，但编排缺少 get_business_readiness，无法验证业务准入"
+        )
         assert orch.get_business_readiness() == (True, {})
 
     return start
@@ -250,6 +254,8 @@ class MemoryAssets(OfflineSpeechAdapter):
         if "simulation_only" in signature(OfflineSpeechAdapter).parameters:
             kwargs["simulation_only"] = True
         super().__init__(*args, **kwargs)
+        # 只声明物理素材存在。授权仍由真实 HDU 处理器检查，不能依赖其内部 hall 属性。
+        self.available = frozenset({PUBLICITY, FALLBACK, "legacy.pcm", *kwargs["doc_audio"].values()})
         self.unavailable = set()
         self.published = set()
 
@@ -258,11 +264,13 @@ class MemoryAssets(OfflineSpeechAdapter):
 
     def media_ready(self, name):
         return name not in self.unavailable and (
-            name in self.published
-            or name in {PUBLICITY, FALLBACK, "legacy.pcm", *self.hall.docs.values()}
+            name in self.published or name in self.available
         )
 
-    def _publish(self, pcm, request_id):
+    def _publish(self, pcm, request_id=None):
+        # 旧版单参调用由发布端独立命名，不代填调用方或测试预期的请求号。
+        if request_id is None:
+            request_id = uuid4().hex
         name = f"queue/call_{request_id}.wav"
         self.published.add(name)
         return name
@@ -275,6 +283,7 @@ class SiteRPC(OfflineRPC):
         super().__init__()
         self.calls = []
         self.synthesized = []
+        self.replay_errors = []
         assets = MemoryAssets(".", doc_audio=server.hall_doc_audio_map, synthesize=self.synthesize)
         if hasattr(assets, "for_site"):
             assets = assets.for_site(server)
@@ -306,7 +315,12 @@ class SiteRPC(OfflineRPC):
         route = url.rsplit("/", 1)[-1]
         self.calls.append((route, dict(payload)))
         if route in {"health", "ready", "queue", "hall"}:
-            return self.post(route, payload)
+            try:
+                return self.post(route, payload)
+            except Exception as exc:
+                # RPC 客户端会把传输异常转成失败回执，负例须区分异常与真实拒绝。
+                self.replay_errors.append((route, type(exc).__name__))
+                raise
         if route in {"StopTTSTraceId", "StopPlay", "SetEmergencyCommand"}:
             return RpcResponse(True, 200, {"is_success": True, "state": "CommonState_SUCCESS"})
         return super().__call__(method, url, payload, timeout)
@@ -676,10 +690,14 @@ def test_client_validates_hdu_identity_in_both_directions(route, echo):
     server = SiteRPC(cfg)
 
     def transport(method, url, payload, timeout):
-        requests.append((url.rsplit("/", 1)[-1], payload))
+        requests.append((url.rsplit("/", 1)[-1], dict(payload)))
         reply = server.post(requests[-1][0], payload).data
         # 在 RPC 外核对篡改前的正例，避免传输层捕获异常导致反例误通过。
         original_replies.append(dict(reply))
+        # 畸形正例原样交回，避免篡改工具自己抛错并被 RPC 层吞掉。
+        required = {"site_id", "request_id", "purpose"}
+        if not required.issubset(payload) or not required.issubset(reply):
+            return RpcResponse(True, 200, reply)
         if echo == "missing":
             reply.pop("site_id")
         elif echo == "wrong":
@@ -714,10 +732,16 @@ def test_client_validates_hdu_identity_in_both_directions(route, echo):
         result = client.resolve_hall_answer_audio(
             HallQueryResult(answer_text="测试答复", confidence=0.9, matched_doc_ids=["DOC_A"])
         )
+    assert len(requests) == 1, (route, "请求次数", len(requests))
     (called,) = requests
+    assert not server.replay_errors, server.replay_errors
+    assert len(original_replies) == 1, (route, "回执次数", len(original_replies))
     (reply,) = original_replies
+    for side, data in (("请求", called[1]), ("原始回执", reply)):
+        missing = {"site_id", "request_id", "purpose"} - data.keys()
+        assert not missing, (route, side, "缺少身份字段", sorted(missing))
     request_id = called[1]["request_id"]
-    assert re.fullmatch(r"[0-9a-f]{32}", request_id)
+    assert isinstance(request_id, str) and re.fullmatch(r"[0-9a-f]{32}", request_id)
     assert reply["site_id"] == cfg.site_id and reply["request_id"] == request_id
     assert reply["purpose"] == called[1]["purpose"]
     expected = {
@@ -751,8 +775,10 @@ def test_unregistered_legacy_file_rejected_at_both_checks():
     assets = HduSpeechClient(cfg.aimdk.hdu_ip, 9001, client=client)
     bundle = build_adapters_from_site_config(cfg, rpc_client=client, offline_speech_port=assets)
     audio = bundle.audio_port
+    assert rpc.assets.media_ready("legacy.pcm") is True
     check = getattr(audio, "media_ready", bundle.offline_speech_port.media_ready)
     ready = check("legacy.pcm")
     played, _ = audio.play_media_file("legacy.pcm", "hall_qa_probe")
     assert not rpc.unexpected
+    assert not rpc.replay_errors, rpc.replay_errors
     assert ready is False and not played and not rpc.media, (ready, played, rpc.media)
