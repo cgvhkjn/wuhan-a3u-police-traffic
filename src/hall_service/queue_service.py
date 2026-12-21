@@ -64,6 +64,12 @@ class QueueAttempt:
     round_id: str = field(default_factory=lambda: uuid4().hex)
     receipt: AuditLogEntry | None = None
     site_id: str = ""
+    finish_reported: bool = False
+    proposed_retry_reason: RetryReason | None = None
+    proposed_audit_event_id: str | None = None
+    receipt_invalid: bool = False
+    settlement_conflict: bool = False
+    settled_audit_event_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -99,8 +105,8 @@ class QueueRecoveryStore(Protocol):
 
     def settle_queue_round(
         self, site_id: str, ticket_no: str, round_id: str, pending: PendingQueueRetry | None,
-        *, called_at_ms: int | None = None,
-    ) -> None: ...
+        *, called_at_ms: int | None = None, audit_event_id: str | None = None,
+    ) -> PendingQueueRetry | None: ...
 
     def release_queue_round(self, round_id: str, *, completed: bool = False) -> None: ...
 
@@ -303,14 +309,16 @@ class DualSourceQueueService:
             )
             with receipts:
                 yield attempt
+        except BaseException:
+            if attempt.proposed_retry_reason != "INTERRUPTED":
+                attempt.settlement_conflict = True
+            raise
         finally:
             self._attempt.reset(token)
             with self._lock:
                 try:
-                    self._settle_attempt(
-                        attempt, retry_reason=attempt.settled_retry_reason or "UNCONFIRMED",
-                        audit_event_id=attempt.receipt.event_id if attempt.receipt is not None else None,
-                    )
+                    reason, event_id = self._settlement_outcome(attempt)
+                    self._settle_attempt(attempt, retry_reason=reason, audit_event_id=event_id)
                 finally:
                     if self._recovery_store is not None and attempt.record is not None:
                         self._recovery_store.release_queue_round(attempt.round_id)
@@ -341,36 +349,41 @@ class DualSourceQueueService:
             return self._claim(record, attempt)
 
     def finish_attempt(
-        self,
-        attempt: QueueAttempt,
-        retry_reason: RetryReason | None = None,
-        *,
-        receipt_confirmed: bool = False,
-        audit_event_id: str | None = None,
+        self, attempt: QueueAttempt, retry_reason: RetryReason | None = None,
+        *, receipt_confirmed: bool = False, audit_event_id: str | None = None,
     ) -> None:
-        """按本次已落库回执结算一次，保留已认领票给上层读取。"""
+        """交接本次派发结果；最外层认领退出时统一核验并结算。"""
         with self._lock:
             record = attempt.record
             if record is None or self._in_flight.get(record.ticket_no) is not attempt:
                 return
-            # 看板在同步调用返回后用同次 SQLite 回执核对播报结果。
-            if attempt.require_receipt and not receipt_confirmed:
-                if retry_reason in ("INTERRUPTED", "UNCONFIRMED"):
-                    attempt.settled_retry_reason = retry_reason
-                return
-            if self._recovery_store is not None:
-                receipt = attempt.receipt
-                expected = retry_reason or "CALLED"
-                if (
-                    receipt is None or receipt.result != expected
-                    or (audit_event_id is not None and audit_event_id != receipt.event_id)
+            if attempt.finish_reported:
+                if attempt.proposed_retry_reason != retry_reason or (
+                    audit_event_id is not None and attempt.proposed_audit_event_id not in (None, audit_event_id)
                 ):
-                    # 编排器提供的编号和受理标志仍需本轮 SQLite 捕获证据。
-                    # 证据不足时等待最外层作用域退出，再保留待核对票。
-                    attempt.settled_retry_reason = "INTERRUPTED" if retry_reason == "INTERRUPTED" else "UNCONFIRMED"
-                    return
-                audit_event_id = receipt.event_id
-            self._settle_attempt(attempt, retry_reason=retry_reason, audit_event_id=audit_event_id)
+                    attempt.settlement_conflict = True
+                elif audit_event_id is not None:
+                    attempt.proposed_audit_event_id = audit_event_id
+                return
+            attempt.finish_reported = True
+            attempt.proposed_retry_reason = retry_reason
+            attempt.proposed_audit_event_id = audit_event_id
+            if self._recovery_store is None and retry_reason in ("INTERRUPTED", "UNCONFIRMED"):
+                # 保留无存储替身读取已报告失败原因的接口；实际票据仍由最外层结算。
+                attempt.settled_retry_reason = retry_reason
+
+    def _settlement_outcome(self, attempt: QueueAttempt) -> tuple[RetryReason | None, str | None]:
+        if attempt.receipt_invalid or attempt.settlement_conflict:
+            return "UNCONFIRMED", None
+        reason = attempt.proposed_retry_reason if attempt.finish_reported else "UNCONFIRMED"
+        if self._recovery_store is None and not attempt.require_receipt:
+            return reason, None
+        receipt = attempt.receipt
+        if receipt is not None and receipt.result == (reason or "CALLED") and (
+            attempt.proposed_audit_event_id is None or attempt.proposed_audit_event_id == receipt.event_id
+        ):
+            return reason, receipt.event_id
+        return ("INTERRUPTED" if reason == "INTERRUPTED" and receipt is None else "UNCONFIRMED"), None
 
     def _settle_attempt(
         self, attempt: QueueAttempt, *, retry_reason: RetryReason | None, audit_event_id: str | None,
@@ -384,10 +397,13 @@ class DualSourceQueueService:
         )
         if self._recovery_store is not None:
             try:
-                self._recovery_store.settle_queue_round(
+                pending = self._recovery_store.settle_queue_round(
                     self._site_id, record.ticket_no, attempt.round_id, pending,
                     called_at_ms=self._clock() if pending is None else None,
+                    audit_event_id=audit_event_id,
                 )
+                if pending is not None:
+                    retry_reason, audit_event_id = pending.status, pending.audit_event_id
             except (sqlite3.Error, QueueValidationError):
                 # 认领时已落盘为 UNCONFIRMED。写入失败时继续保留票并提示人工核对。
                 self._retry[record.ticket_no] = PendingQueueRetry(
@@ -402,6 +418,7 @@ class DualSourceQueueService:
         else:
             self._retry[record.ticket_no] = pending
         attempt.settled_retry_reason = retry_reason
+        attempt.settled_audit_event_id = audit_event_id
 
     def resolve_retry(
         self, ticket_no: str, persist_resolution: Callable[[QueueCallRecord], None]
@@ -448,7 +465,7 @@ class DualSourceQueueService:
 
     def _retry_for_round(self, ticket_no: str, round_id: str | None) -> PendingQueueRetry | None:
         pending = self._retry.get(ticket_no)
-        if pending is not None and round_id is not None and round_id != pending.round_id:
+        if pending is not None and (round_id is not None or self._recovery_store is not None) and round_id != pending.round_id:
             raise QueueValidationError("待核对票据的轮次已变化，请刷新后重新核对")
         return pending
 
@@ -563,20 +580,15 @@ class DualSourceQueueService:
     ) -> QueueCallRecord:
         ticket = record.ticket_no
         if self._recovery_store is not None:
-            reservation = attempt if attempt is not None else QueueAttempt()
+            if attempt is None:
+                raise QueueValidationError("持久化叫号必须在可核验轮次中认领")
+            reservation = attempt
             reservation.site_id = self._site_id
             self._recovery_store.reserve_queue_round(
                 self._site_id, PendingQueueRetry(record, "UNCONFIRMED", reservation.round_id, None),
                 previous_round, now_ms=self._clock(), dedup_window_ms=self._dedup_window_ms,
                 require_manual=require_manual,
             )
-            if attempt is None:
-                try:
-                    self._recovery_store.settle_queue_round(
-                        self._site_id, ticket, reservation.round_id, None, called_at_ms=self._clock(),
-                    )
-                finally:
-                    self._recovery_store.release_queue_round(reservation.round_id)
         if previous_round is not None:
             del self._retry[ticket]
         # 授权接口、人工队列和直传共用一次认领，认领后即移除同票的人工副本。

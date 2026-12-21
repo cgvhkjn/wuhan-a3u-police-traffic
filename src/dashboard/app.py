@@ -17,6 +17,7 @@ import time
 from collections.abc import Callable, Mapping
 from contextlib import asynccontextmanager, nullcontext
 from functools import partial
+from hashlib import sha256
 from pathlib import Path
 from threading import Lock
 from typing import Annotated, Any
@@ -24,8 +25,11 @@ from uuid import uuid4
 
 from anyio import CapacityLimiter, to_thread
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi.exception_handlers import http_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from contracts.models import (
     AuditLogEntry,
@@ -45,7 +49,7 @@ from hall_service.queue_service import (
 )
 
 from .access import OperatorAccess
-from .audit_store import AuditConflictError, SQLiteAuditLogStore, _redact_text
+from .audit_store import AuditConflictError, SQLiteAuditLogStore, _redact_text, redact_payload
 
 _TEMPLATE_DIR = Path(__file__).parent / "templates"
 _LOGGER = logging.getLogger(__name__)
@@ -55,6 +59,10 @@ _UNTRUSTED_RECOVERY_OPERATORS = frozenset(
         "default",
         "default_operator",
         "anonymous",
+        "operator",
+        "guest",
+        "dashboard",
+        "web",
         "unknown",
         "unknown_operator",
         "system",
@@ -97,10 +105,13 @@ class RecoveryBody(BaseModel):
     note: str = Field(default="人工确认现场安全", max_length=200)
     event_id: str | None = Field(default=None, max_length=128)
     auth_token: str | None = Field(default=None, max_length=256)
+    confirmed: bool | None = Field(default=None, strict=True)
 
 
 class DemoResetBody(BaseModel):
     operator_id: str | None = Field(default=None, pattern=r"^[A-Za-z][A-Za-z0-9_-]{0,31}$")
+    event_id: str | None = Field(default=None, max_length=128)
+    confirmed: bool | None = Field(default=None, strict=True)
 
 
 class TimingBody(BaseModel):
@@ -136,6 +147,10 @@ def create_app(
     ):
         raise ValueError("看板审计站点 ID 无效")
 
+    recovery_grants: dict[str, tuple[str, str | None, str]] = {}
+    recovery_grants_lock = Lock()
+    recovery_bridge = False
+
     if orchestrator_options is not None:
         from orchestrator import MissionOrchestrator
 
@@ -155,6 +170,24 @@ def create_app(
             if port_name in options and options[port_name] is not shared:
                 raise ValueError(f"{port_name} 必须与看板使用同一实例")
             options[port_name] = shared
+        if (
+            options["config"].mode == "hardware"
+            and operator_credentials is not None
+            and options.get("recovery_authenticator") is None
+            and "recovery_authenticator" in inspect.signature(MissionOrchestrator).parameters
+        ):
+            # 由已认证的 HTTP 请求生成一次性服务端凭据，供编排器独立校验。
+            def authenticate_recovery(
+                *, operator_id: str, event_id: str | None, auth_token: str | None, note: str,
+            ) -> bool:
+                if auth_token is None:
+                    return False
+                with recovery_grants_lock:
+                    grant = recovery_grants.pop(auth_token, None)
+                return grant == (operator_id, event_id, note)
+
+            options["recovery_authenticator"] = authenticate_recovery
+            recovery_bridge = True
         orchestrator = MissionOrchestrator(**options)
 
     if orchestrator is not None:
@@ -191,8 +224,8 @@ def create_app(
             while not stop.is_set():
                 try:
                     await asyncio.to_thread(audit_store.sync_pending)
-                except Exception:
-                    _LOGGER.exception("后台审计补传失败，将在下一轮重试")
+                except Exception as exc:
+                    _LOGGER.warning("后台审计补传失败，将在下一轮重试（%s）", type(exc).__name__)
                 try:
                     await asyncio.wait_for(stop.wait(), timeout=sync_interval_s)
                 except asyncio.TimeoutError:
@@ -242,13 +275,65 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=_redact_text(str(exc))) from exc
 
-    @app.exception_handler(Exception)
-    async def _unhandled_exception_handler(_request: Request, exc: Exception) -> JSONResponse:
-        _LOGGER.exception("看板请求处理出现未捕获异常：%s", _redact_text(str(exc)))
+    @app.exception_handler(RequestValidationError)
+    async def _invalid_request(_request: Request, exc: RequestValidationError) -> JSONResponse:
+        # 错误输入可能包含证件号码或认证凭据，响应仅保留可定位字段的校验信息。
         return JSONResponse(
-            status_code=500,
-            content={"detail": f"内部处理异常（{type(exc).__name__}）"},
+            status_code=422,
+            content={"detail": [
+                {"type": error["type"], "loc": redact_payload(list(error["loc"])), "msg": _redact_text(error["msg"])}
+                for error in exc.errors()
+            ]},
         )
+
+    @app.exception_handler(StarletteHTTPException)
+    async def _redacted_http_error(request: Request, exc: StarletteHTTPException):
+        exc.detail = redact_payload(exc.detail)
+        return await http_exception_handler(request, exc)
+
+    def _audit_recovery_rejection(request: Request, status: int) -> None:
+        store = app.state.audit_store
+        orch = app.state.orchestrator
+        if store is None or orch is None or not audit_site_id:
+            return
+        try:
+            supplied = getattr(request.state, "recovery_event_id", None)
+            current = getattr(orch, "pending_recovery_event_id", None)
+            operator = getattr(request.state, "operator_id", None)
+            entry = AuditLogEntry(
+                event_id=f"evt_{uuid4().hex[:12]}", timestamp_ms=_now_ms(),
+                site_id=audit_site_id, scene=orch.scene,
+                category="dashboard_recovery_rejected", summary="看板恢复或演示复位请求被拒绝",
+                result="REJECTED",
+                human_annotation=f"已认证操作员 {operator}" if operator else "身份未验证",
+                metadata={
+                    "operation": request.url.path, "http_status": status,
+                    "pending_recovery_event_id": current,
+                    "submitted_event_sha256": sha256(supplied.encode()).hexdigest() if supplied else None,
+                    "matched_current_event": bool(supplied and supplied == current),
+                },
+            )
+            store.append_event(entry)
+        except Exception as exc:
+            _LOGGER.warning("看板恢复拒绝审计写入失败（%s）", type(exc).__name__)
+
+    @app.middleware("http")
+    async def _safe_http_boundary(request: Request, call_next):
+        try:
+            response = await call_next(request)
+        except Exception as exc:
+            # 不将异常对象或原始堆栈传播到 HTTP 与服务器日志。
+            _LOGGER.error("看板请求处理出现未捕获异常（%s）", type(exc).__name__)
+            response = JSONResponse(
+                status_code=500, content={"detail": f"内部处理异常（{type(exc).__name__}）"},
+            )
+        if (
+            request.method == "POST"
+            and request.url.path in ("/api/recovery", "/api/demo/reset-estop")
+            and (response.status_code >= 400 or getattr(request.state, "recovery_rejected", False))
+        ):
+            await to_thread.run_sync(_audit_recovery_rejection, request, response.status_code)
+        return response
 
     def _require_orchestrator() -> Any:
         if app.state.orchestrator is None:
@@ -311,7 +396,7 @@ def create_app(
                 phases = []
             elif remaining:
                 phases.append({"label": "全红", "seconds": remaining})
-        result = {"recommendation": rec.model_dump(mode="json"), "phases": phases}
+        result = {"recommendation": redact_payload(rec.model_dump(mode="json")), "phases": phases}
         app.state.timing = result
         return result
 
@@ -450,22 +535,26 @@ def create_app(
             except Exception:  # noqa: BLE001 - 无法读取运行快照时保持业务未就绪。
                 runtime_available = False
                 base["scene"] = "UNKNOWN"
+        audit_writable = store is not None and store.health_check()
         if store:
-            audit_stats = store.stats(site_id=audit_site_id)
-            base["pending_audit_logs"] = audit_stats["pending"]
-            base["audit_stats"] = audit_stats
-            base["metrics"] = {
-                **base["metrics"],
-                "human_review_pending_count": audit_stats["human_review"],
-            }
-            base["review_items"] = store.query_recent(limit=8, only_review=True, site_id=audit_site_id)
+            try:
+                audit_stats = store.stats(site_id=audit_site_id)
+                base["pending_audit_logs"] = audit_stats["pending"]
+                base["audit_stats"] = audit_stats
+                base["metrics"] = {
+                    **base["metrics"],
+                    "human_review_pending_count": audit_stats["human_review"],
+                }
+                base["review_items"] = store.query_recent(limit=8, only_review=True, site_id=audit_site_id)
+            except sqlite3.Error:
+                audit_writable = False
         base["timing"] = app.state.timing
         base["mode_label"] = mode_label
         base["mode"] = orch.config.mode if orch is not None else ""
         base["orchestrator_bound"] = orch is not None
         base["service_alive"] = True
         business_ready, readiness_issues = _business_ready(
-            store is not None and store.health_check(), _knowledge_count(),
+            audit_writable, _knowledge_count(),
             runtime_snapshot=runtime_snapshot, runtime_available=runtime_available,
         )
         base["business_ready"] = business_ready
@@ -492,29 +581,54 @@ def create_app(
         receipt = receipts[0] if len(receipts) == 1 else None
         if receipt is not None and (receipt.site_id != orch.config.site_id or receipt.timestamp_ms != req.timestamp_ms):
             receipt = None
-        audio_mode = "muted_display_only" if orch.config.hall_audio_muted else (
-            receipt.metadata.get("audio_mode") if receipt is not None else None
+        audio_mode = receipt.metadata.get("audio_mode") if receipt is not None else None
+        muted = orch.config.hall_audio_muted
+        if audio_mode is None and muted:
+            audio_mode = "muted_display_only"
+        source_site = getattr(result, "site_id", "")
+        source_verified = receipt.metadata.get("source_verified") if receipt is not None else None
+        block_reason = (
+            receipt.metadata.get("block_reason") if receipt is not None else getattr(result, "block_reason", "")
         )
+        source_blocked = source_verified is False or bool(source_site and source_site != orch.config.site_id)
+        verify_doc = getattr(app.state.knowledge_base, "has_approved_doc_for_site", None)
+        if callable(verify_doc):
+            source_ids = set(result.matched_doc_ids)
+            if result.selected_doc_id:
+                source_ids.add(result.selected_doc_id)
+            try:
+                source_blocked = source_blocked or any(
+                    verify_doc(orch.config.site_id, doc_id) is not True for doc_id in source_ids
+                )
+            except Exception:
+                source_blocked = True
+        if source_blocked:
+            source_verified = False
+            block_reason = "source_unverified_blocked"
         audio_accepted = None
-        if receipt is not None and not orch.config.hall_audio_muted:
+        if receipt is not None and not muted:
             reported = receipt.metadata.get("audio_accepted")
             if isinstance(reported, bool):
                 audio_accepted = reported
-            elif receipt.result == "ANSWERED":
+            elif "audio_accepted" not in receipt.metadata and receipt.result == "ANSWERED":
                 audio_accepted = True
-            elif receipt.result in ("AUDIO_FAIL", "AUDIO_TOO_LONG"):
+            elif "audio_accepted" not in receipt.metadata and receipt.result in ("AUDIO_FAIL", "AUDIO_TOO_LONG"):
                 audio_accepted = False
         return {
-            "answer_text": result.answer_text,
-            "confidence": result.confidence,
-            "matched_doc_ids": result.matched_doc_ids,
-            "selected_doc_id": result.selected_doc_id,
-            "checklist_items": result.checklist_items,
-            "needs_human_review": result.needs_human_review,
-            "fallback_reason": result.fallback_reason,
+            "answer_text": "该事项需要工作人员核实后办理，请稍候。" if source_blocked else result.answer_text,
+            "confidence": 0.0 if source_blocked else result.confidence,
+            "matched_doc_ids": [] if source_blocked else result.matched_doc_ids,
+            "selected_doc_id": "" if source_blocked else result.selected_doc_id,
+            "checklist_items": [] if source_blocked else result.checklist_items,
+            "site_id": "" if source_blocked else source_site,
+            "source_verified": source_verified if type(source_verified) is bool else None,
+            "needs_human_review": source_blocked or result.needs_human_review,
+            "fallback_reason": "审核知识库来源无法核验" if source_blocked else result.fallback_reason,
             "audio_mode": audio_mode,
+            "block_reason": block_reason or "",
+            "display_mode": "muted_display_only" if muted else None,
             "audio_accepted": audio_accepted,
-            "human_review_required": result.needs_human_review or bool(receipt and receipt.human_review_required),
+            "human_review_required": source_blocked or result.needs_human_review or bool(receipt and receipt.human_review_required),
             "audit_result": receipt.result if receipt is not None else None,
             "audit_event_id": receipt.event_id if receipt is not None else None,
         }
@@ -579,7 +693,7 @@ def create_app(
         except QueueValidationError as exc:
             raise HTTPException(status_code=409, detail=_redact_text(str(exc))) from exc
         except sqlite3.Error as exc:
-            _LOGGER.exception("人工叫号结案审计写入失败")
+            _LOGGER.warning("人工叫号结案审计写入失败（%s）", type(exc).__name__)
             raise HTTPException(status_code=503, detail="结案审计写入失败，票据仍待核对") from exc
         if record is None:
             raise HTTPException(status_code=404, detail="该票当前不在待核对列表，请刷新")
@@ -593,7 +707,7 @@ def create_app(
         except QueueValidationError as exc:
             raise HTTPException(status_code=409, detail=_redact_text(str(exc))) from exc
         except sqlite3.Error as exc:
-            _LOGGER.exception("叫号核对轮次写入失败")
+            _LOGGER.warning("叫号核对轮次写入失败（%s）", type(exc).__name__)
             raise HTTPException(status_code=503, detail="叫号存储暂不可用，请刷新并核对票据") from exc
 
     def _dispatch_tracked_queue_call(
@@ -606,48 +720,42 @@ def create_app(
         if not isinstance(queue, DualSourceQueueService) or not isinstance(store, SQLiteAuditLogStore):
             raise HTTPException(status_code=503, detail="叫号队列或本地审计未装配")
         when = _now_ms()
-        with (
-            queue.track_attempt(
-                retry_ticket, require_receipt=True, retry_round_id=retry_round_id,
-            ) as attempt,
-            store.capture_queue_receipts(attempt) as receipts,
-        ):
+        interruption = None
+        with queue.track_attempt(retry_ticket, require_receipt=True, retry_round_id=retry_round_id) as attempt:
             try:
                 record = _invoke(orch.handle_queue_call, when)
             except HTTPException as exc:
                 record = attempt.record
                 if exc.status_code != 409 or record is None:
                     raise
-                if attempt.settled_retry_reason == "UNCONFIRMED":
-                    event_id = _log_interrupted_call(orch, store, record, when, result="UNCONFIRMED")
-                    queue.finish_attempt(
-                        attempt, retry_reason="UNCONFIRMED", receipt_confirmed=True,
-                        audit_event_id=event_id,
-                    )
-                    return _unconfirmed_queue_call(record, retryable=True, audit_event_id=event_id)
-                event_id = _log_interrupted_call(orch, store, record, when)
-                queue.finish_attempt(
-                    attempt, retry_reason="INTERRUPTED", receipt_confirmed=True,
-                    audit_event_id=event_id,
-                )
-                return JSONResponse(
-                    _queue_outcome(
-                        "INTERRUPTED", record,
-                        detail=f"{exc.detail}；票号已保留，请核对后重试",
-                        retryable=True, audit_event_id=event_id,
-                    ),
-                    status_code=409,
-                )
+                interruption = str(exc.detail)
+                reason = "INTERRUPTED" if attempt.proposed_retry_reason == "INTERRUPTED" else "UNCONFIRMED"
+                if attempt.receipt is None and not attempt.receipt_invalid:
+                    _log_interrupted_call(orch, store, record, when, result=reason, round_id=attempt.round_id)
+                if not attempt.finish_reported:
+                    queue.finish_attempt(attempt, retry_reason=reason)
+                elif attempt.proposed_retry_reason != reason:
+                    attempt.settlement_conflict = True
             except sqlite3.Error as exc:
-                _LOGGER.exception("叫号审计写入失败")
+                _LOGGER.warning("叫号审计写入失败（%s）", type(exc).__name__)
                 record = attempt.record
                 if record is None:
                     raise HTTPException(status_code=503, detail="本地审计暂不可用") from exc
-                queue.finish_attempt(attempt, retry_reason="UNCONFIRMED")
-                return _unconfirmed_queue_call(record, retryable=True)
+                attempt.settlement_conflict = True
+            if record != attempt.record:
+                attempt.settlement_conflict = True
+            elif record is not None and not attempt.finish_reported and not attempt.settlement_conflict:
+                # V2.1 由 HTTP 外层交接唯一回执的结果。队列在认领退出时再次核验 SQLite。
+                receipt = attempt.receipt
+                result = receipt.result if receipt is not None and not attempt.receipt_invalid else "UNCONFIRMED"
+                reason = None if result == "CALLED" else result if result in ("AUDIO_FAIL", "INTERRUPTED") else "UNCONFIRMED"
+                queue.finish_attempt(
+                    attempt, retry_reason=reason, receipt_confirmed=receipt is not None and not attempt.receipt_invalid,
+                    audit_event_id=receipt.event_id if receipt is not None and not attempt.receipt_invalid else None,
+                )
 
-            if record is not None:
-                return _complete_queue_call(queue, attempt, record, receipts)
+        if attempt.record is not None:
+            return _complete_queue_call(attempt, attempt.record, interruption=interruption)
 
         if retry_ticket is not None:
             raise HTTPException(status_code=404, detail="该票当前不在待重试列表，请刷新")
@@ -711,7 +819,7 @@ def create_app(
         except AuditConflictError as exc:
             raise HTTPException(status_code=409, detail=_redact_text(str(exc))) from exc
         except sqlite3.Error as exc:
-            _LOGGER.exception("复核确认审计写入失败")
+            _LOGGER.warning("复核确认审计写入失败（%s）", type(exc).__name__)
             raise HTTPException(status_code=503, detail="复核确认写入失败，请稍后重试") from exc
         if status == "not_found":
             raise HTTPException(status_code=404, detail="没有找到需要人工复核的记录")
@@ -745,8 +853,8 @@ def create_app(
             ) if store is not None else []
             if events and events[0]["timestamp_ms"] == when:
                 accepted = events[0]["metadata"].get("software_estop_ok")
-        except sqlite3.Error:
-            _LOGGER.exception("无法通过本地审计确认软件急停回执")
+        except sqlite3.Error as exc:
+            _LOGGER.warning("无法通过本地审计确认软件急停回执（%s）", type(exc).__name__)
         return {
             "scene": orch.scene.value, "control_owner": orch.control_owner.value,
             "software_estop_accepted": accepted,
@@ -757,7 +865,9 @@ def create_app(
         authed = getattr(request.state, "operator_id", None)
         cleaned_body = (body_operator or "").strip()
         if authed:
-            if cleaned_body and cleaned_body != authed:
+            if authed.lower() in _UNTRUSTED_RECOVERY_OPERATORS or (
+                cleaned_body and cleaned_body != authed
+            ):
                 raise HTTPException(
                     status_code=403,
                     detail="请求体操作员身份与已认证工作人员账号不一致，已拒绝",
@@ -776,9 +886,21 @@ def create_app(
         if reset_simulated_estop is None:
             raise HTTPException(status_code=404, detail="当前未启用离线模拟急停复位能力")
         orch = _require_orchestrator()
+        if orch.config.mode != "simulation":
+            raise HTTPException(status_code=404, detail="当前未启用离线模拟急停复位能力")
         _check_command_admission()
+        request.state.recovery_event_id = body.event_id
         operator_id = _resolve_recovery_operator(request, body.operator_id)
-        reset_simulated_estop()
+        with emergency_lock:
+            pending = getattr(orch, "pending_recovery_event_id", None)
+            if (
+                emergency_pending
+                or orch.scene != SceneMode.ESTOP
+                or body.confirmed is False
+                or body.event_id != pending
+            ):
+                raise HTTPException(status_code=409, detail="当前模拟急停事件已变化，请重新核对")
+            reset_simulated_estop()
         return {
             "reset": True,
             "operator_id": operator_id,
@@ -790,21 +912,17 @@ def create_app(
     def recovery(body: RecoveryBody, request: Request) -> JSONResponse:
         orch = _require_orchestrator()
         _check_command_admission()
+        request.state.recovery_event_id = body.event_id
         operator_id = _resolve_recovery_operator(request, body.operator_id)
         pending_event = getattr(orch, "pending_recovery_event_id", None)
-        if (
-            body.event_id is not None
-            and orch.scene == SceneMode.IDLE
-            and orch.control_owner == ControlOwner.AUTO
-            and pending_event is None
-        ):
+        if body.confirmed is False or body.event_id != pending_event:
             return JSONResponse(
                 {
                     "recovered": False,
                     "scene": orch.scene.value,
                     "control_owner": orch.control_owner.value,
-                    "pending_recovery_event_id": None,
-                    "detail": "当前已处于待机自动状态，拒绝重复消费已结束的恢复事件",
+                    "pending_recovery_event_id": pending_event,
+                    "detail": "恢复事件凭据缺失或已变化，请重新核对",
                 },
                 status_code=409,
             )
@@ -819,15 +937,31 @@ def create_app(
         supports_event_id = "event_id" in confirm_params or has_var_kw
         supports_auth_token = "auth_token" in confirm_params or has_var_kw
 
-        if supports_event_id:
-            if supports_auth_token and body.auth_token is not None:
+        auth_token = body.auth_token
+        grant_token = None
+        if recovery_bridge:
+            if getattr(request.state, "operator_id", None) != operator_id:
+                raise HTTPException(status_code=403, detail="恢复必须由已认证的工作人员执行")
+            grant_token = auth_token = uuid4().hex
+            with recovery_grants_lock:
+                recovery_grants[grant_token] = (operator_id, body.event_id, body.note)
+        try:
+            if supports_event_id and supports_auth_token and auth_token is not None:
                 ok = _invoke(
                     orch.confirm_recovery,
                     operator_id=operator_id,
                     note=body.note,
                     now_ms=_now_ms(),
                     event_id=body.event_id,
-                    auth_token=body.auth_token,
+                    auth_token=auth_token,
+                )
+            elif supports_event_id:
+                ok = _invoke(
+                    orch.confirm_recovery,
+                    operator_id=operator_id,
+                    note=body.note,
+                    now_ms=_now_ms(),
+                    event_id=body.event_id,
                 )
             else:
                 ok = _invoke(
@@ -835,15 +969,12 @@ def create_app(
                     operator_id=operator_id,
                     note=body.note,
                     now_ms=_now_ms(),
-                    event_id=body.event_id,
                 )
-        else:
-            ok = _invoke(
-                orch.confirm_recovery,
-                operator_id=operator_id,
-                note=body.note,
-                now_ms=_now_ms(),
-            )
+        finally:
+            if grant_token is not None:
+                with recovery_grants_lock:
+                    recovery_grants.pop(grant_token, None)
+        request.state.recovery_rejected = not ok
         return JSONResponse(
             {
                 "recovered": bool(ok),
@@ -861,14 +992,20 @@ def create_app(
             payload = snapshot()
             queue = app.state.queue_service
             store = app.state.audit_store
-            status = queue_status() if queue is not None else None
+            try:
+                status = queue_status() if queue is not None else None
+            except sqlite3.Error:
+                status = None
             payload["queue_pending"] = status["pending_manual"] if status is not None else 0
             if status is not None:
                 payload["queue_status"] = status
             if store:
-                payload["recent"] = store.query_recent(
-                    limit=8, include_review_status=True, site_id=audit_site_id,
-                )
+                try:
+                    payload["recent"] = store.query_recent(
+                        limit=8, include_review_status=True, site_id=audit_site_id,
+                    )
+                except sqlite3.Error:
+                    payload["recent"] = []
             return payload
 
         await ws.accept()
@@ -890,31 +1027,26 @@ def create_app(
 
 
 def _complete_queue_call(
-    queue: DualSourceQueueService, attempt: QueueAttempt, record: QueueCallRecord,
-    receipts: list[AuditLogEntry],
+    attempt: QueueAttempt, record: QueueCallRecord, *, interruption: str | None = None,
 ) -> JSONResponse:
-    retained = attempt.record == record
-    receipt = attempt.receipt if len(receipts) == 1 and retained else None
-    event_id = receipt.event_id if receipt is not None else None
-    if receipt is not None and receipt.result == "CALLED":
-        queue.finish_attempt(attempt, retry_reason=None, receipt_confirmed=True)
+    reason = attempt.settled_retry_reason
+    receipt = attempt.receipt
+    event_id = attempt.settled_audit_event_id
+    if reason is None and event_id is not None and receipt is not None:
         return JSONResponse(_queue_outcome(
             "CALLED", record, audit_event_id=event_id, audio_mode=receipt.metadata.get("audio_mode"),
         ))
-    if receipt is not None and receipt.result == "AUDIO_FAIL":
-        queue.finish_attempt(
-            attempt, retry_reason="AUDIO_FAIL", receipt_confirmed=True, audit_event_id=event_id,
-        )
+    if reason == "AUDIO_FAIL":
         return JSONResponse(_queue_outcome(
             "AUDIO_FAIL", record, detail="播报未受理，票号已保留，请核对后重试",
             retryable=True, audit_event_id=event_id,
         ))
-    if receipt is not None and receipt.result == "UNCONFIRMED":
-        queue.finish_attempt(
-            attempt, retry_reason="UNCONFIRMED", receipt_confirmed=True, audit_event_id=event_id,
-        )
-        return _unconfirmed_queue_call(record, retryable=True, audit_event_id=event_id)
-    return _unconfirmed_queue_call(record, retryable=retained)
+    if reason == "INTERRUPTED":
+        return JSONResponse(_queue_outcome(
+            "INTERRUPTED", record, detail=f"{interruption or '叫号中断'}；票号已保留，请核对后重试",
+            retryable=True, audit_event_id=event_id,
+        ), status_code=409)
+    return _unconfirmed_queue_call(record, retryable=True, audit_event_id=event_id)
 
 
 def _unconfirmed_queue_call(
@@ -928,7 +1060,7 @@ def _unconfirmed_queue_call(
 
 def _log_interrupted_call(
     orch: Any, store: SQLiteAuditLogStore, record: QueueCallRecord, when: int,
-    *, result: str = "INTERRUPTED",
+    *, result: str = "INTERRUPTED", round_id: str,
 ) -> str | None:
     event_id = f"evt_{uuid4().hex[:12]}"
     entry = AuditLogEntry(
@@ -938,12 +1070,13 @@ def _log_interrupted_call(
         metadata={
             "ticket_no": record.ticket_no, "window_id": record.window_id,
             "source": record.source.value,
+            "round_id": round_id,
         },
     )
     try:
         return event_id if store.append_event(entry) else None
-    except sqlite3.Error:
-        _LOGGER.exception("叫号中断已保留，写入中断审计失败")
+    except sqlite3.Error as exc:
+        _LOGGER.warning("叫号中断已保留，写入中断审计失败（%s）", type(exc).__name__)
         return None
 
 

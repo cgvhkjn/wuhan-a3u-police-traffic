@@ -15,6 +15,7 @@ from pathlib import Path
 from subprocess import run
 from sys import executable
 from threading import Barrier, Event
+from time import time
 
 import pytest
 
@@ -158,15 +159,19 @@ def test_dashboard_drives_orchestrator_and_locks_on_estop(runtime, dashboard_api
         assert blocked.status_code == 409, "急停锁定期间自动任务必须被拒绝"
 
         # 底层软件急停未解除时不得恢复自动作业
+        current_event = client.get("/api/snapshot").json().get("pending_recovery_event_id")
+        if current_event:
+            assert client.post("/api/recovery", json={"operator_id": "staff_09"}).status_code == 409
+        credentials = {"operator_id": "staff_09", "event_id": current_event}
         blocked_recovery = client.post(
-            "/api/recovery", json={"operator_id": "staff_09", "note": "急停仍在"}
+            "/api/recovery", json={**credentials, "note": "急停仍在"}
         )
         assert blocked_recovery.json()["recovered"] is False
 
         safety.emergency.software_emergency_stop = False
         safety.emergency.reason = "Reason_UNDEFINED"
         recovered = client.post(
-            "/api/recovery", json={"operator_id": "staff_09", "note": "现场已确认"}
+            "/api/recovery", json={**credentials, "note": "现场已确认"}
         )
         assert recovered.json()["recovered"] is True
         assert recovered.json()["scene"] == SceneMode.IDLE.value
@@ -579,6 +584,31 @@ def test_queue_does_not_report_success_without_correlated_receipt(
         assert client.post("/api/queue/next").json()["status"] == "EMPTY"
 
 
+@pytest.mark.parametrize("invalid_metadata", [{"round_id": "a" * 32}, {"ticket_no": None}])
+def test_queue_rejects_mismatching_structured_receipt(
+    runtime, dashboard_api, monkeypatch, invalid_metadata,
+) -> None:
+    create_app, TestClient = dashboard_api
+    orch, store, queue, _safety = runtime
+    queue.submit_manual_call("A123", "W01", "staff_01", 1000)
+    original_append = store.append_event
+
+    def append_wrong_receipt(entry):
+        if entry.category == "queue_call":
+            entry = entry.model_copy(update={"metadata": {**entry.metadata, **invalid_metadata}})
+        return original_append(entry)
+
+    monkeypatch.setattr(store, "append_event", append_wrong_receipt)
+    app = create_app(orchestrator=orch, audit_store=store, queue_service=queue)
+    with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50000)) as client:
+        response = client.post("/api/queue/next").json()
+        assert response["status"] == "UNCONFIRMED" and not response["called"]
+        pending, = client.get("/api/queue/status").json()["pending_retries"]
+        assert pending["ticket_no"] == "A123" and pending["audit_event_id"] is None
+        assert queue.recent_calls() == {}
+        assert client.post("/api/queue/next").json()["status"] == "EMPTY"
+
+
 def test_operator_resolves_unconfirmed_ticket_without_replaying_audio(
     m1_queue_runtime, dashboard_api, monkeypatch,
 ) -> None:
@@ -980,17 +1010,29 @@ def test_dashboard_monitor_uses_orchestrator_and_local_frame(
         orchestrator=orch, audit_store=store, frame_path=frame, timing_plans=plans
     )
     with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50000)) as client:
-        # 负例对照：感知快照缺少采集 source_site_id 时，编排（若启用来源校验）必须降级拒推
+        # V2.3 编排要求即使标定站点兼容也必须携带可信采集源。
         if hasattr(orch._perception.snapshot, "source_site_id"):
+            orch._perception.snapshot = orch._perception.snapshot.model_copy(
+                update={"source_site_id": "", "timestamp_ms": int(time() * 1000)}
+            )
             missing_src = client.post("/api/monitor/timing", json={
                 "intersection_id": "jiangan_sim_t_junction_01", "period_label": "09:30-16:30"
             })
             assert missing_src.status_code == 200
-            if orch._perception.snapshot.source_site_id == "":
-                # 在未绑定采集来源时允许降级 NO_VALID_DATA；正例须由采集端显式绑定本站来源
-                pass
+            if hasattr(orch, "get_business_readiness"):
+                assert missing_src.json()["recommendation"]["recommended_plan_id"] == "NO_VALID_DATA"
+                assert missing_src.json()["phases"] == []
+                assert store.query_recent(limit=1)[0]["result"] == "SNAPSHOT_SOURCE_MISSING"
             orch._perception.snapshot = orch._perception.snapshot.model_copy(
-                update={"source_site_id": orch.config.site_id}
+                update={"source_site_id": "other_site", "timestamp_ms": int(time() * 1000)}
+            )
+            wrong_src = client.post("/api/monitor/timing", json={
+                "intersection_id": "jiangan_sim_t_junction_01", "period_label": "09:30-16:30"
+            })
+            assert wrong_src.json()["recommendation"]["recommended_plan_id"] == "NO_VALID_DATA"
+            assert wrong_src.json()["phases"] == []
+            orch._perception.snapshot = orch._perception.snapshot.model_copy(
+                update={"source_site_id": orch.config.site_id, "timestamp_ms": int(time() * 1000)}
             )
             orch._perception.bound_site_id = orch.config.site_id
         result = client.post("/api/monitor/timing", json={
@@ -1043,13 +1085,22 @@ def test_demo_runs_offline_and_uses_isolated_simulation(tmp_path, monkeypatch, d
         assert client.post("/api/queue/next").status_code == 409
         # 未先复位模拟设备时，即便具名操作员确认也应保持锁定（或在显式复位后再恢复）
         assert client.post("/api/demo/reset-estop", json={}).status_code == 403
-        assert client.post("/api/demo/reset-estop", json={"operator_id": "staff_01"}).status_code == 200
         demo_event_id = client.get("/api/snapshot").json().get("pending_recovery_event_id")
+        reset_body = {"operator_id": "staff_01", "event_id": demo_event_id}
+        stale = {"operator_id": "staff_01", "event_id": "previous-recovery-event"}
+        assert client.post("/api/demo/reset-estop", json=stale).status_code == 409
+        assert client.post("/api/recovery", json=stale).status_code == 409
+        assert client.get("/api/snapshot").json()["scene"] == SceneMode.ESTOP.value
+        assert client.post("/api/demo/reset-estop", json=reset_body).status_code == 200
         recovery_body = {"operator_id": "staff_01", "note": "离线演示确认安全"}
         if demo_event_id:
             recovery_body["event_id"] = demo_event_id
         recovered = client.post("/api/recovery", json=recovery_body)
         assert recovered.status_code == 200 and recovered.json()["recovered"] is True
+        assert client.post("/api/demo/reset-estop", json=reset_body).status_code == 409
+        if demo_event_id:
+            assert client.post("/api/recovery", json=recovery_body).status_code == 409
+        assert app.state.audit_store.query_recent(category="dashboard_recovery_rejected")
     assert not app.state.audit_store.health_check(), "工厂拥有的数据库在应用退出后必须关闭"
 
 
@@ -1076,7 +1127,7 @@ def test_synthetic_traffic_contract_and_empty_plans():
         source.recommend_plan(source.get_flow_snapshot("sim", "test"), [])
 
 
-def test_dashboard_http_errors_redact_sensitive_payload(runtime, dashboard_api, monkeypatch) -> None:
+def test_dashboard_http_errors_redact_sensitive_payload(runtime, dashboard_api, monkeypatch, caplog) -> None:
     """P2-R04：HTTP 409/400 错误详情在返回客户端前必须统一脱敏。"""
     create_app, TestClient = dashboard_api
     orch, store, queue, _safety = runtime
@@ -1087,6 +1138,9 @@ def test_dashboard_http_errors_redact_sensitive_payload(runtime, dashboard_api, 
 
     def raise_value(*_args, **_kwargs):
         raise ValueError(secret_msg)
+
+    def raise_other(*_args, **_kwargs):
+        raise TypeError(secret_msg)
 
     app = create_app(orchestrator=orch, audit_store=store, queue_service=queue)
     with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50000)) as client:
@@ -1101,6 +1155,13 @@ def test_dashboard_http_errors_redact_sensitive_payload(runtime, dashboard_api, 
         assert r400.status_code == 400
         for raw in ("13812345678", "420102199001011234", "鄂A88888"):
             assert raw not in r400.text
+        monkeypatch.setattr(orch, "handle_hall_query", raise_other)
+        r500 = client.post("/api/hall/query", json={"query_text": "换证"})
+        assert r500.status_code == 500
+        invalid = client.post("/api/hall/query", json={"query_text": secret_msg * 20})
+        assert invalid.status_code == 422
+        for raw in ("13812345678", "420102199001011234", "鄂A88888"):
+            assert raw not in r500.text and raw not in invalid.text and raw not in caplog.text
 
 
 def test_dashboard_recovery_forbids_forged_operator_and_splits_demo_reset(
@@ -1131,12 +1192,19 @@ def test_dashboard_recovery_forbids_forged_operator_and_splits_demo_reset(
         assert reset_calls == []
         # /api/recovery 绝不能隐式调用 reset_simulated_estop
         orch.trigger_estop("测试急停", 1000)
-        client.post("/api/recovery", json={"operator_id": "staff_01", "note": "仅恢复不复位"})
+        event_id = client.get("/api/snapshot").json().get("pending_recovery_event_id")
+        body = {"operator_id": "staff_01", "event_id": event_id}
+        client.post("/api/recovery", json={**body, "note": "仅恢复不复位"})
         assert reset_calls == []
         # 必须走独立演示复位接口
-        reset_resp = client.post("/api/demo/reset-estop", json={"operator_id": "staff_01"})
+        assert client.post("/api/demo/reset-estop", json={**body, "event_id": "stale"}).status_code == 409
+        assert reset_calls == []
+        reset_resp = client.post("/api/demo/reset-estop", json=body)
         assert reset_resp.status_code == 200 and reset_resp.json()["reset"] is True
         assert reset_calls == ["reset"]
+        rejected = store.query_recent(category="dashboard_recovery_rejected")
+        assert {401, 403, 409} <= {row["metadata"]["http_status"] for row in rejected}
+        assert "secret-pass" not in str(rejected)
 
 
 def test_knowledge_base_site_health_and_result_site_id() -> None:
@@ -1149,6 +1217,8 @@ def test_knowledge_base_site_health_and_result_site_id() -> None:
                 question="8F 专窗在哪",
                 answer="请到 8 楼三号窗口。",
                 status="approved",
+                approved_by="TEST_ONLY_VALID_AUDITOR",
+                approved_at="2026-01-01",
                 site_ids=["wuhan_jiangan_8f_hall_sim"],
             ),
             KnowledgeDoc(
@@ -1157,7 +1227,19 @@ def test_knowledge_base_site_health_and_result_site_id() -> None:
                 question="1F 坡道出口在哪",
                 answer="请从 1 楼北侧离开。",
                 status="approved",
+                approved_by="TEST_ONLY_VALID_AUDITOR",
+                approved_at="2026-01-01",
                 site_ids=["wuhan_jiangan_1f_ramp_junction_sim"],
+            ),
+            KnowledgeDoc(
+                doc_id="KB_UNREVIEWED",
+                title="未复核演示条目",
+                question="未复核演示问题",
+                answer="模拟材料。",
+                status="approved",
+                approved_by="待确认",
+                approved_at="2026-01-01",
+                site_ids=["wuhan_jiangan_8f_hall_sim"],
             ),
         ]
     )

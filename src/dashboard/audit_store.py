@@ -197,35 +197,44 @@ class SQLiteAuditLogStore:
         """按 `event_id` 幂等写入，返回是否为新写入记录。"""
         captured = self._queue_receipts.get() if entry.category == "queue_call" else None
         verified = False
+        attempt = captured[1] if captured is not None else None
         with self._lock, self._conn:
-            inserted = self._insert_event(entry)
-            if inserted and captured is not None:
-                receipts, attempt = captured
-                if attempt is not None and attempt.record is not None and entry.site_id == attempt.site_id:
-                    matches = _SYSTEM_EVENT_ID.fullmatch(entry.event_id) and self._is_queue_receipt(entry, attempt.record)
-                    # 保留旧回执的恢复记录，只有匹配的系统回执可以建立可信关联。
-                    linked_id = entry.event_id if not receipts and (matches or not _SYSTEM_EVENT_ID.fullmatch(entry.event_id)) else None
-                    linked = self._conn.execute(
-                        "UPDATE queue_recovery SET audit_event_id = ? "
-                        "WHERE site_id = ? AND ticket_no = ? AND round_id = ?",
-                        (
-                            linked_id, entry.site_id,
-                            attempt.record.ticket_no, attempt.round_id,
-                        ),
+            matches = False
+            if attempt is not None and attempt.record is not None:
+                active = self._conn.execute(
+                    "SELECT 1 FROM queue_active AS a JOIN queue_recovery AS r "
+                    "ON a.site_id = r.site_id AND a.ticket_no = r.ticket_no AND a.round_id = r.round_id "
+                    "WHERE a.site_id = ? AND a.ticket_no = ? AND a.round_id = ?",
+                    (attempt.site_id, attempt.record.ticket_no, attempt.round_id),
+                ).fetchone()
+                matches = bool(
+                    active and attempt.round_id in self._round_locks
+                    and not captured[0] and not attempt.receipt_invalid
+                    and entry.site_id == attempt.site_id
+                    and _SYSTEM_EVENT_ID.fullmatch(entry.event_id)
+                    and _QUEUE_ROUND_ID.fullmatch(attempt.round_id)
+                    and self._is_queue_receipt(entry, attempt.record, attempt.round_id)
+                )
+            references = {"round_id": attempt.round_id, "ticket_no": _redact_text(attempt.record.ticket_no)} if matches else None
+            inserted = self._insert_event(entry, verified=references)
+            if attempt is not None and attempt.record is not None:
+                verified = inserted and matches
+                self._conn.execute(
+                    "UPDATE queue_recovery SET audit_event_id = ? "
+                    "WHERE site_id = ? AND ticket_no = ? AND round_id = ?",
+                    (entry.event_id if verified else None, attempt.site_id, attempt.record.ticket_no, attempt.round_id),
+                )
+                if verified:
+                    self._conn.execute(
+                        "INSERT INTO audit_reference (event_id, round_id, ticket_no) VALUES (?, ?, ?)",
+                        (entry.event_id, attempt.round_id, attempt.record.ticket_no),
                     )
-                    if (
-                        linked.rowcount and not receipts and matches
-                        and _QUEUE_ROUND_ID.fullmatch(attempt.round_id)
-                    ):
-                        self._conn.execute(
-                            "INSERT INTO audit_reference (event_id, round_id, ticket_no) VALUES (?, ?, ?)",
-                            (entry.event_id, attempt.round_id, attempt.record.ticket_no),
-                        )
-                        verified = True
-        if inserted and captured is not None:
-            captured[0].append(entry)
-            if captured[1] is not None:
-                captured[1].receipt = entry if verified else None
+        if captured is not None:
+            if inserted:
+                captured[0].append(entry)
+            if attempt is not None:
+                attempt.receipt_invalid = attempt.receipt_invalid or not verified
+                attempt.receipt = entry if verified else None
         if inserted and entry.category == "hall_query":
             hall_receipts = self._hall_receipts.get()
             if hall_receipts is not None:
@@ -257,13 +266,15 @@ class SQLiteAuditLogStore:
             self._queue_receipts.reset(token)
 
     @staticmethod
-    def _is_queue_receipt(entry: AuditLogEntry, record: QueueCallRecord) -> bool:
+    def _is_queue_receipt(entry: AuditLogEntry, record: QueueCallRecord, round_id: str) -> bool:
         ticket = entry.metadata.get("ticket_no")
-        if ticket is None:
+        if "ticket_no" not in entry.metadata:
+            # 旧编排器未提供票号；仅在已持有的持久化轮次中兼容其固定摘要格式。
             match = re.match(r"叫号 ([A-Za-z0-9_-]{1,16}) -> ", entry.summary)
             ticket = match[1] if match else None
         return (
             ticket == record.ticket_no
+            and ("round_id" not in entry.metadata or entry.metadata["round_id"] == round_id)
             and entry.metadata.get("window_id") == record.window_id
             and entry.metadata.get("source") == record.source.value
             and entry.result in ("CALLED", "AUDIO_FAIL", "INTERRUPTED", "UNCONFIRMED")
@@ -547,19 +558,30 @@ class SQLiteAuditLogStore:
 
     def settle_queue_round(
         self, site_id: str, ticket_no: str, round_id: str, pending: PendingQueueRetry | None,
-        *, called_at_ms: int | None = None,
-    ) -> None:
+        *, called_at_ms: int | None = None, audit_event_id: str | None = None,
+    ) -> PendingQueueRetry | None:
         with self._lock, self._conn:
             self._conn.execute("BEGIN IMMEDIATE")
             self._assert_round_owner(site_id, ticket_no, round_id)
+            row = self._conn.execute(
+                "SELECT record, audit_event_id FROM queue_recovery WHERE site_id = ? AND ticket_no = ? AND round_id = ?",
+                (site_id, ticket_no, round_id),
+            ).fetchone()
+            if row is None:
+                raise QueueValidationError("待核对票据的轮次已变化，请刷新后重新核对")
+            record = QueueCallRecord.model_validate_json(row["record"])
+            expected = pending.status if pending is not None else "CALLED"
+            event_id = pending.audit_event_id if pending is not None else audit_event_id
+            needs_receipt = called_at_ms is not None or expected == "AUDIO_FAIL" or event_id is not None
+            if needs_receipt and not self._round_receipt_exists(
+                site_id, record, round_id, expected, event_id, row["audit_event_id"],
+            ):
+                pending = PendingQueueRetry(record, "UNCONFIRMED", round_id, None)
+                called_at_ms = None
             if pending is None:
-                row = self._conn.execute(
-                    "SELECT record FROM queue_recovery WHERE site_id = ? AND ticket_no = ? AND round_id = ?",
-                    (site_id, ticket_no, round_id),
-                ).fetchone()
                 self._delete_queue_round(site_id, ticket_no, round_id)
-                if called_at_ms is not None and row is not None:
-                    self._record_completed(site_id, QueueCallRecord.model_validate_json(row["record"]), called_at_ms)
+                if called_at_ms is not None:
+                    self._record_completed(site_id, record, called_at_ms)
             else:
                 changed = self._conn.execute(
                     "UPDATE queue_recovery SET status = ?, audit_event_id = ? "
@@ -570,6 +592,25 @@ class SQLiteAuditLogStore:
                     raise QueueValidationError("待核对票据的轮次已变化，请刷新后重新核对")
             self._conn.execute("DELETE FROM queue_active WHERE round_id = ?", (round_id,))
         self.release_queue_round(round_id, completed=True)
+        return pending
+
+    def _round_receipt_exists(
+        self, site_id: str, record: QueueCallRecord, round_id: str, expected: str,
+        event_id: str | None, linked_id: str | None,
+    ) -> bool:
+        if not event_id or event_id != linked_id or not _SYSTEM_EVENT_ID.fullmatch(event_id):
+            return False
+        row = self._conn.execute(
+            "SELECT a.metadata FROM audit_log AS a JOIN audit_reference AS r ON a.event_id = r.event_id "
+            "WHERE a.event_id = ? AND a.site_id = ? AND a.category = 'queue_call' AND a.result = ? "
+            "AND r.round_id = ? AND r.ticket_no = ?",
+            (event_id, site_id, expected, round_id, record.ticket_no),
+        ).fetchone()
+        metadata = _decode_metadata(row["metadata"]) if row is not None else None
+        return isinstance(metadata, dict) and all(metadata.get(key) == value for key, value in {
+            "round_id": round_id, "ticket_no": _redact_text(record.ticket_no),
+            "source": record.source.value, "window_id": _redact_text(record.window_id),
+        }.items())
 
     def _assert_round_owner(self, site_id: str, ticket_no: str, round_id: str) -> None:
         active = self._conn.execute(
@@ -829,6 +870,8 @@ class SQLiteAuditLogStore:
         if not isinstance(raw_metadata, dict):
             return redacted
         target = redacted["metadata"]
+        if data["category"] == "queue_call":
+            _preserve_reference(target, raw_metadata, "round_id", fields.get("verified_round"), _QUEUE_ROUND_ID)
         if data["category"] == "queue_resolution" and data["result"] == "RESOLVED":
             _preserve_reference(target, raw_metadata, "round_id", fields.get("verified_round"), _QUEUE_ROUND_ID)
             _preserve_reference(
@@ -890,15 +933,16 @@ def _redact_event(data: dict[str, Any]) -> dict[str, Any]:
         data["summary"] = "大厅咨询（已省略原文）"
     for field in ("summary", "result", "trace_id", "snapshot_ref", "human_annotation"):
         data[field] = _redact_text(data[field])
-    data["metadata"] = _redact_metadata(data["metadata"])
+    data["metadata"] = redact_payload(data["metadata"])
     return data
 
 
-def _redact_metadata(value: Any) -> Any:
+def redact_payload(value: Any) -> Any:
+    """审计与看板推送共用的递归身份信息脱敏。"""
     if isinstance(value, dict):
-        return {_redact_text(key): _redact_metadata(item) for key, item in value.items()}
+        return {_redact_text(key): redact_payload(item) for key, item in value.items()}
     if isinstance(value, list):
-        return [_redact_metadata(item) for item in value]
+        return [redact_payload(item) for item in value]
     if isinstance(value, str):
         return _redact_text(value)
     if type(value) is int and _IDENTITY_PATTERN.fullmatch(str(value)):
