@@ -6,10 +6,12 @@ import hashlib
 import inspect
 import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 from .models import CheckResult
+from .recovery_probes import check_estop_replay, check_nav_clearance
 
 
 def run_adapter_checks(root: Path) -> list[CheckResult]:
@@ -76,6 +78,7 @@ class _GateRPC:
         self.hds: list[float] = []
         self.unexpected: list[str] = []
         self.reject_release = False
+        self.nav_timeouts = 1
 
     def __call__(self, method: str, url: str, payload: dict, timeout: float) -> Any:
         from adapters import RpcResponse
@@ -83,7 +86,7 @@ class _GateRPC:
         route = url.rsplit("/", 1)[-1]
         if route == "PlanningNaviToGoal":
             self.goals.append((payload.get("map_id"), payload.get("target_id")))
-            if len(self.goals) == 1:
+            if len(self.goals) <= self.nav_timeouts:
                 return RpcResponse(False, 504, {}, error="timeout")
             return RpcResponse(True, 200, {"state": "CommonState_SUCCESS", "task_id": "9001"})
         if route == "SetEmergencyCommand":
@@ -111,6 +114,17 @@ class _GateRPC:
             self.unexpected.append(route)
             return RpcResponse(False, 404, {}, error="unmodelled RPC")
         return RpcResponse(True, 200, table[route])
+
+
+@contextmanager
+def _recovery_case(root: Path):
+    """每个反例独享适配器、时钟、RPC 记录和临时审计库。"""
+    rpc = _GateRPC()
+    orch = _make_fake_hardware_orch(root, Path(":memory:"), rpc)
+    try:
+        yield orch, rpc
+    finally:
+        orch._audit.close()
 
 
 def _ros_frame(orch: Any, *, wired: bool = False) -> None:
@@ -286,13 +300,15 @@ def _check_c07_real_safety_software_estop_recovery(root: Path) -> CheckResult:
             evidence.append("编排人工恢复闭环=" + status)
         finally:
             orch._audit.close()
+    replay_safe, replay_evidence = check_estop_replay(lambda: _recovery_case(root))
+    evidence.extend(replay_evidence)
     return CheckResult(
         check_id="C07",
         severity="P0",
         boundary="Orchestrator ↔ A3USafetyAdapter",
         owners=("吴鑫", "任玉印"),
         title="软件急停解除、设备状态复核与人工恢复",
-        passed=standard and passed,
+        passed=standard and passed and replay_safe,
         detail="；".join(evidence),
         files=(
             "src/adapters/a3u_safety.py",
@@ -422,13 +438,15 @@ def _check_c08_real_nav_unknown_submission_recovery(root: Path) -> CheckResult:
             )
             if rpc.unexpected:
                 evidence.append(f"未建模 RPC {rpc.unexpected}")
+            clearance_safe, clearance_evidence = check_nav_clearance(lambda: _recovery_case(root))
+            evidence.extend(clearance_evidence)
             return CheckResult(
                 check_id="C08",
                 severity="P0",
                 boundary="Orchestrator ↔ A3UNavAdapter",
                 owners=("吴鑫", "任玉印"),
                 title="导航提交超时后的重派隔离、人工核销与恢复",
-                passed=passed and not rpc.unexpected,
+                passed=passed and not rpc.unexpected and clearance_safe,
                 detail="；".join(evidence),
                 files=(
                     "src/adapters/a3u_nav.py",

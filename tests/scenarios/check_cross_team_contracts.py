@@ -58,12 +58,12 @@ CHECKS = {
     "C07": (
         "adapters",
         "_check_c07_real_safety_software_estop_recovery",
-        "软件急停解除受理、新状态复核及人工恢复闭环",
+        "软件急停受理后须复检，新风险撤销旧授权，旧事件不得重复解除或恢复",
     ),
     "C08": (
         "adapters",
         "_check_c08_real_nav_unknown_submission_recovery",
-        "三阶段拦截重派，核销、审计、恢复后实际二次派发",
+        "核销须绑定原始提交，停止或审计失败时阻断派发，可重试且仅一次有效核销",
     ),
     "C09": ("adapters", "_check_c09_custom_approved_action_dispatch", "自定义审核动作可派发"),
     "C10": ("adapters", "_check_c10_offline_speech_config_contract", "审核素材、版本及校验值匹配"),

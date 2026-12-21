@@ -174,7 +174,7 @@ class GateTests(unittest.TestCase):
         self.assertEqual(self._estop(reject=True), "")
         self.assertTrue(self._estop("lost-lock", reject=True))
 
-    def _navigation(self, *, recovery=True, send=True, audit=True, defect=""):
+    def _navigation(self, *, recovery=True, send=True, audit=True, defect="", clearance=True):
         orch = Mock()
         orch.scene.value = "FAULT"
         orch.pending_recovery_event_id = "event"
@@ -247,6 +247,7 @@ class GateTests(unittest.TestCase):
         with (
             patch.dict(sys.modules, {"adapters": SimpleNamespace(RpcResponse=Mock())}),
             patch.object(adapters, "_make_fake_hardware_orch", build),
+            patch.object(adapters, "check_nav_clearance", return_value=(clearance, ["核销对照"])),
         ):
             report = adapters._check_c08_real_nav_unknown_submission_recovery(Path("."))
         return report, stages
@@ -271,6 +272,11 @@ class GateTests(unittest.TestCase):
         self.assertTrue(report.passed)
         self.assertEqual(stages, [201, "stop", "ack", "recover", 202])
         self.assertEqual(self.probes, [2500, 4000, 6000])
+
+    def test_normal_navigation_cannot_override_clearance_failure(self):
+        report, _ = self._navigation(clearance=False)
+        self.assertFalse(report.passed)
+        self.assertIn("核销对照", report.detail)
 
     def test_no_reissue_if_unconfirmed(self):
         report, stages = self._navigation(recovery=False)
