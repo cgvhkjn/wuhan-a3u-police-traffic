@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
-from .types import bbox_center
+from .types import LineCrossingMemory, bbox_center
 
 Point = tuple[float, float]
 Segment = tuple[Point, Point]
@@ -50,6 +50,12 @@ class LaneConfig:
     is_main: bool = True
 
     def __post_init__(self) -> None:
+        if (
+            isinstance(self.max_vehicles, bool)
+            or not isinstance(self.max_vehicles, int)
+            or self.max_vehicles < 0
+        ):
+            raise ValueError("max_vehicles 必须是 >= 0 的整数")
         if not _is_finite_point(self.allowed_direction):
             raise ValueError("allowed_direction 必须是有限二维向量")
         if math.hypot(*self.allowed_direction) == 0:
@@ -88,41 +94,35 @@ class SceneConfig:
     congestion_person_threshold: int = 8
     dedup_window_sec: float = 10.0
     camera_topic: str = ""
+    source_site_id: str = ""
 
     def __post_init__(self) -> None:
         """拒绝无效阈值字段（V05）；保留 obstruction_min_ms=0 等合法边界。"""
 
-        def invalid(value: Any, low: float, high: float | None = None) -> bool:
-            return value < low or (high is not None and value > high)
-
-        if invalid(self.min_confidence, 0.0, 1.0):
-            raise ValueError("min_confidence 必须在 [0, 1]")
-        if (
-            not isinstance(self.wrong_way_min_points, int)
-            or isinstance(self.wrong_way_min_points, bool)
-            or self.wrong_way_min_points < 2
+        site_id = self.source_site_id.strip() if isinstance(self.source_site_id, str) else ""
+        object.__setattr__(self, "source_site_id", site_id)
+        for name, minimum in (
+            ("wrong_way_min_points", 2),
+            ("obstruction_min_ms", 0),
+            ("stationary_frames_for_obstruction", 2),
+            ("congestion_person_threshold", 1),
         ):
-            raise ValueError("wrong_way_min_points 必须是 >= 2 的整数")
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+                raise ValueError(f"{name} 必须是 >= {minimum} 的整数")
+        for name in ("min_confidence", "wrong_way_min_cos"):
+            value = getattr(self, name)
+            if not _is_finite_number(value) or not 0 <= value <= 1:
+                raise ValueError(f"{name} 必须是 [0, 1] 内的有限数")
+        for name in ("line_press_tolerance_px", "dedup_window_sec"):
+            value = getattr(self, name)
+            if not _is_finite_number(value) or value < 0:
+                raise ValueError(f"{name} 必须是 >= 0 的有限数")
         if (
             not _is_finite_number(self.wrong_way_min_distance_px)
             or self.wrong_way_min_distance_px <= 0
         ):
-            raise ValueError("wrong_way_min_distance_px 必须是有限正数")
-        if (
-            not _is_finite_number(self.wrong_way_min_cos)
-            or not 0 <= self.wrong_way_min_cos <= 1
-        ):
-            raise ValueError("wrong_way_min_cos 必须是 [0, 1] 内的有限数")
-        if invalid(self.line_press_tolerance_px, 0.0):
-            raise ValueError("line_press_tolerance_px 必须 >= 0")
-        if invalid(self.obstruction_min_ms, 0):
-            raise ValueError("obstruction_min_ms 必须 >= 0")
-        if invalid(self.stationary_frames_for_obstruction, 2):
-            raise ValueError("stationary_frames_for_obstruction 必须 >= 2")
-        if invalid(self.congestion_person_threshold, 1):
-            raise ValueError("congestion_person_threshold 必须 >= 1")
-        if invalid(self.dedup_window_sec, 0.0):
-            raise ValueError("dedup_window_sec 必须 >= 0")
+            raise ValueError("wrong_way_min_distance_px 必须是有限正数（> 0）")
 
     def lane(self, roi_id: str) -> LaneConfig | None:
         return next((lane for lane in self.lanes if lane.roi_id == roi_id), None)
@@ -139,19 +139,20 @@ class SceneConfig:
     def from_dict(cls, raw: dict[str, Any]) -> "SceneConfig":
         """兼容 configs/scene_template.yaml 的 site + perception 嵌套格式与扁平格式。"""
 
-        perception = raw.get("perception") or {}
-        site = raw.get("site") or {}
+        if not isinstance(raw, dict):
+            raise ValueError("场景配置必须是映射")
+        perception = raw.get("perception", {})
+        site = raw.get("site", {})
+        if not isinstance(perception, dict):
+            raise ValueError("perception 必须是映射")
+        if not isinstance(site, dict):
+            raise ValueError("site 必须是映射")
 
         # 唯一配置入口 (V05)：所有感知阈值统一按 "顶层 -> perception 嵌套 ->
         # 默认值" 解析，避免部分字段只读顶层导致 perception 下的非默认值被丢弃。
-        def cfg(key: str, default: Any, cast: Any) -> Any:
-            if key in raw:
-                value = raw[key]
-            elif key in perception:
-                value = perception[key]
-            else:
-                value = default
-            return cast(value)
+        # 保留原始类型交由 __post_init__ 统一校验，避免 int 截断或把布尔转成数值。
+        def cfg(key: str, default: Any) -> Any:
+            return raw.get(key, perception.get(key, default))
 
         lanes_raw = raw.get("lanes", perception.get("lanes", []))
         zones_raw = raw.get("zones", perception.get("zones", []))
@@ -168,7 +169,7 @@ class SceneConfig:
                 ),
                 stop_line_kind=item.get("stop_line_kind", LINE_KIND_SIGNAL_STOP),
                 light_group=item.get("light_group", ""),
-                max_vehicles=int(item.get("max_vehicles", 8)),
+                max_vehicles=item.get("max_vehicles", 8),
                 is_main=bool(item.get("is_main", True)),
             )
             for item in lanes_raw
@@ -208,30 +209,23 @@ class SceneConfig:
                     for i, poly in enumerate(polygons)
                 )
 
-        dedup = cfg("dedup_window_sec", 10.0, float)
-        wrong_way_min_points_raw = cfg("wrong_way_min_points", 3, lambda value: value)
-        if isinstance(wrong_way_min_points_raw, bool) or (
-            isinstance(wrong_way_min_points_raw, float)
-            and not wrong_way_min_points_raw.is_integer()
-        ):
-            raise ValueError("wrong_way_min_points 必须是整数")
-        wrong_way_min_points = int(wrong_way_min_points_raw)
+        nested_site_id = site.get("site_id", "")
+        default_scene_id = nested_site_id.strip() if isinstance(nested_site_id, str) else ""
         return cls(
-            scene_id=raw.get("scene_id", site.get("site_id", "unnamed_scene")),
+            scene_id=raw.get("scene_id", default_scene_id or "unnamed_scene"),
+            source_site_id=site.get("site_id", raw.get("site_id", "")),
             lanes=lanes,
             zones=zones,
-            min_confidence=cfg("min_confidence", 0.5, float),
-            wrong_way_min_points=wrong_way_min_points,
-            wrong_way_min_distance_px=cfg("wrong_way_min_distance_px", 15.0, float),
-            wrong_way_min_cos=cfg("wrong_way_min_cos", 0.7, float),
-            line_press_tolerance_px=cfg("line_press_tolerance_px", 12.0, float),
-            stationary_frames_for_obstruction=cfg(
-                "stationary_frames_for_obstruction", 12, int
-            ),
-            obstruction_min_ms=cfg("obstruction_min_ms", 1500, int),
-            congestion_person_threshold=cfg("congestion_person_threshold", 8, int),
-            dedup_window_sec=dedup,
-            camera_topic=cfg("camera_topic", "", str),
+            min_confidence=cfg("min_confidence", 0.5),
+            wrong_way_min_points=cfg("wrong_way_min_points", 3),
+            wrong_way_min_distance_px=cfg("wrong_way_min_distance_px", 15.0),
+            wrong_way_min_cos=cfg("wrong_way_min_cos", 0.7),
+            line_press_tolerance_px=cfg("line_press_tolerance_px", 12.0),
+            stationary_frames_for_obstruction=cfg("stationary_frames_for_obstruction", 12),
+            obstruction_min_ms=cfg("obstruction_min_ms", 1500),
+            congestion_person_threshold=cfg("congestion_person_threshold", 8),
+            dedup_window_sec=cfg("dedup_window_sec", 10.0),
+            camera_topic=str(cfg("camera_topic", "")),
         )
 
 
@@ -248,7 +242,9 @@ def load_scene_config(path: str | Path) -> SceneConfig:
             import yaml
         except ImportError as exc:  # pragma: no cover - CI 环境已安装 pyyaml
             raise RuntimeError("加载 YAML 配置需要 pyyaml") from exc
-        raw = yaml.safe_load(text) or {}
+        raw = yaml.safe_load(text)
+        if raw is None:
+            raw = {}
     return SceneConfig.from_dict(raw)
 
 
@@ -307,6 +303,19 @@ def segments_intersect(s1: Segment, s2: Segment) -> bool:
     return False
 
 
+def segment_intersects_polygon(segment: Segment, polygon: Sequence[Point]) -> bool:
+    """轨迹段与车道区域相交，包含两个端点都在区域外的穿越。"""
+
+    if len(polygon) < 3:
+        return False
+    if point_in_polygon(segment[0], polygon) or point_in_polygon(segment[1], polygon):
+        return True
+    return any(
+        segments_intersect(segment, (polygon[index], polygon[(index + 1) % len(polygon)]))
+        for index in range(len(polygon))
+    )
+
+
 def _line_side(point: Point, line: Segment) -> float:
     return _orient(line[0], line[1], point)
 
@@ -337,7 +346,12 @@ def strictly_crosses_line(segment: Segment, line: Segment) -> bool:
 
 
 def crossed_line(
-    trajectory: Iterable[Point], line: Segment | None, latest_step_only: bool = True
+    trajectory: Iterable[Point],
+    line: Segment | None,
+    latest_step_only: bool = True,
+    *,
+    crossing_memory: LineCrossingMemory | None = None,
+    observation_count: int | None = None,
 ) -> bool:
     """判定轨迹是否跨过有限停止线。
 
@@ -350,31 +364,50 @@ def crossed_line(
     points = list(trajectory)
     if len(points) < 2:
         return False
-    first_step = len(points) - 2 if latest_step_only else 0
-    for index in range(first_step, len(points) - 1):
-        start, end = points[index], points[index + 1]
-        if strictly_crosses_line((start, end), line):
-            return True
+    # 无持久记忆时用同一套规则回放轨迹。历史步只恢复侧别，默认仅末步可触发。
+    memory = LineCrossingMemory()
+    start = 0
+    if crossing_memory is not None and observation_count is not None:
+        memory = crossing_memory
+        dropped = max(0, observation_count - len(points))
+        if not dropped <= memory.processed_observations <= observation_count:
+            # 缺失的轨迹已经滑出窗口，不能把断开的两段拼成一次越线。
+            memory.last_side = 0
+            memory.last_nonzero_point = None
+            memory.touched_finite_segment = False
+        else:
+            start = memory.processed_observations - dropped
 
-        end_side = _line_side(end, line)
-        if abs(end_side) < 1e-9:
-            continue
-        previous = index
-        while previous >= 0 and abs(_line_side(points[previous], line)) < 1e-9:
-            previous -= 1
-        if previous < 0:
+    crossed = False
+    for index in range(start, len(points)):
+        point = points[index]
+        value = _line_side(point, line)
+        if abs(value) < 1e-9:
+            memory.touched_finite_segment = _point_on_segment(point, line)
+            if not memory.touched_finite_segment:
+                # 沿停止线滑出端点后，不能跨过延长线追溯到先前的触线。
+                memory.last_side = 0
+                memory.last_nonzero_point = None
             continue
 
-        previous_side = _line_side(points[previous], line)
-        if previous_side * end_side >= 0:
-            continue
-        crossed_at_finite_touch = any(
-            _point_on_segment(points[point_index], line)
-            for point_index in range(previous + 1, index + 1)
-        )
-        if crossed_at_finite_touch:
-            return True
-    return False
+        side = 1 if value > 0 else -1
+        if (
+            (not latest_step_only or index == len(points) - 1)
+            and memory.last_side == -side
+            and memory.last_nonzero_point is not None
+            and (
+                memory.touched_finite_segment
+                or strictly_crosses_line((memory.last_nonzero_point, point), line)
+            )
+        ):
+            crossed = True
+        memory.last_nonzero_point = point
+        memory.last_side = side
+        memory.touched_finite_segment = False
+
+    if observation_count is not None:
+        memory.processed_observations = observation_count
+    return crossed
 
 
 def distance_point_to_segment(point: Point, line: Segment) -> float:

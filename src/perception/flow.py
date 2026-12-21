@@ -5,6 +5,9 @@
 
 from __future__ import annotations
 
+import threading
+from copy import copy
+
 from contracts.models import LampPhase, TrafficFlowSnapshot, VisionEvent
 
 from .calibration import (
@@ -25,7 +28,9 @@ class FlowAggregator:
     """维护最近一帧的匿名车流统计，供 get_flow_snapshot 读取。"""
 
     def __init__(self, scene: SceneConfig) -> None:
-        self.scene = scene
+        self._scene = scene
+        self._lock = threading.Lock()
+        self._owner: object | None = None
         self.main_queue_len = 0
         self.branch_queue_len = 0
         self.pedestrian_count = 0
@@ -35,6 +40,23 @@ class FlowAggregator:
         # 持续状态与一次性通知分离：占道是持续态势，不随事件去重而清零。
         self._obstruction_active = False
         self._obstruction_clear_frames = 0
+
+    @property
+    def scene(self) -> SceneConfig:
+        """计数与占道记忆只属于创建聚合器时的标定。"""
+        return self._scene
+
+    def _for_service(self, owner: object) -> FlowAggregator:
+        """同标定交接保留当前计数和占道解除进度，后续写入互相独立。"""
+        with self._lock:
+            if self._owner is None or self._owner is owner:
+                self._owner = owner
+                return self
+            # 除锁与归属外仅有不可变标定和标量，在同一临界区取一致副本。
+            local = copy(self)
+            local._lock = threading.Lock()
+            local._owner = owner
+            return local
 
     def update(
         self,
@@ -101,30 +123,36 @@ class FlowAggregator:
             or stationary_vehicle_obstruction
             or any(e.event_type.value == "LANE_OBSTRUCTION" for e in events)
         )
-        if obstruction_now:
-            self._obstruction_active = True
-            self._obstruction_clear_frames = 0
-        elif self._obstruction_active:
-            self._obstruction_clear_frames += 1
-            if self._obstruction_clear_frames >= _OBSTRUCTION_RELEASE_FRAMES:
-                self._obstruction_active = False
+        # 计算可并行，比较与发布必须原子完成，旧帧也不能推进占道解除计数。
+        with self._lock:
+            if now_ms < self.last_update_ms:
+                return
+            if obstruction_now:
+                self._obstruction_active = True
                 self._obstruction_clear_frames = 0
+            elif self._obstruction_active:
+                self._obstruction_clear_frames += 1
+                if self._obstruction_clear_frames >= _OBSTRUCTION_RELEASE_FRAMES:
+                    self._obstruction_active = False
+                    self._obstruction_clear_frames = 0
 
-        self.main_queue_len = main
-        self.branch_queue_len = branch
-        self.pedestrian_count = pedestrians
-        self.obstruction_detected = self._obstruction_active
-        self.line_pressing_count = line_pressing
-        self.last_update_ms = now_ms
+            self.main_queue_len = main
+            self.branch_queue_len = branch
+            self.pedestrian_count = pedestrians
+            self.obstruction_detected = self._obstruction_active
+            self.line_pressing_count = line_pressing
+            self.last_update_ms = now_ms
 
     def snapshot(self, intersection_id: str, period_label: str) -> TrafficFlowSnapshot:
-        return TrafficFlowSnapshot(
-            intersection_id=intersection_id,
-            period_label=period_label,
-            main_queue_len=int(self.main_queue_len),
-            branch_queue_len=int(self.branch_queue_len),
-            pedestrian_count=int(self.pedestrian_count),
-            obstruction_detected=bool(self.obstruction_detected),
-            line_pressing_count=int(self.line_pressing_count),
-            timestamp_ms=int(self.last_update_ms),
-        )
+        with self._lock:
+            return TrafficFlowSnapshot(
+                intersection_id=intersection_id,
+                period_label=period_label,
+                main_queue_len=int(self.main_queue_len),
+                branch_queue_len=int(self.branch_queue_len),
+                pedestrian_count=int(self.pedestrian_count),
+                obstruction_detected=bool(self.obstruction_detected),
+                line_pressing_count=int(self.line_pressing_count),
+                timestamp_ms=int(self.last_update_ms),
+                source_site_id=self.scene.source_site_id,
+            )
