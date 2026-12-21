@@ -526,11 +526,9 @@ def test_foreign_answer_cannot_use_local_clip(local, remote, start_hardware):
     assert audit.order[-1].metadata["source_verified"] is False
 
 
-@pytest.mark.parametrize("score", [0.25, 0.40, 0.94])
-def test_approved_kb_keeps_final_source_separate_from_candidates(score, start_hardware):
-    cfg = _site(SITE_1F_RAMP)
-    rpc = SiteRPC(cfg)
-    kb = ApprovedKnowledgeBase(
+def _reviewed_kb(site_id, *, reviewer="TEST_ONLY", reviewed_on="2026-01-01", scope=None):
+    """合成审核记录仅用于内存回放，禁止作为现场签批或 C14 证据。"""
+    return ApprovedKnowledgeBase(
         [
             KnowledgeDoc(
                 doc_id=k,
@@ -538,13 +536,48 @@ def test_approved_kb_keeps_final_source_separate_from_candidates(score, start_ha
                 question="问题" + k,
                 answer="回答" + k,
                 status="approved",
-                site_ids=[cfg.site_id],
+                approved_by=reviewer,
+                approved_at=reviewed_on,
+                site_ids=[site_id if scope is None else scope],
                 offline_audio_file=name,
             )
             for k, name in DOCS.items()
         ],
-        site_id=cfg.site_id,
+        site_id=site_id,
     )
+
+
+@pytest.mark.parametrize("fault", ["missing-reviewer", "missing-date", "other-site"])
+def test_kb_without_local_review_blocks_hardware(fault):
+    cfg = _site(SITE_1F_RAMP)
+    rpc = SiteRPC(cfg)
+    change = {
+        "missing-reviewer": {"reviewer": ""},
+        "missing-date": {"reviewed_on": ""},
+        "other-site": {"scope": _site(SITE_8F_HALL).site_id},
+    }[fault]
+    kb = _reviewed_kb(cfg.site_id, **change)
+    assert kb.site_doc_count(cfg.site_id) == 0
+    orch, _, _ = _assemble(cfg, rpc, knowledge=kb)
+    supervisor = _hardware_supervisor(orch)
+    try:
+        report = supervisor.start()
+        assert not report.passed and not supervisor.is_running
+        assert {k for k, ok in report.checks.items() if not ok} == {"formal_hall_kb"}, report.details
+        assert orch.scene == SceneMode.FAULT
+        with pytest.raises(RuntimeError):
+            orch.handle_traffic_publicity_step(1000)
+        assert not rpc.motion and not rpc.media and not rpc.unexpected
+    finally:
+        supervisor.stop()
+
+
+@pytest.mark.parametrize("score", [0.25, 0.40, 0.94])
+def test_approved_kb_keeps_final_source_separate_from_candidates(score, start_hardware):
+    cfg = _site(SITE_1F_RAMP)
+    rpc = SiteRPC(cfg)
+    kb = _reviewed_kb(cfg.site_id)
+    assert kb.site_doc_count(cfg.site_id) == len(DOCS)
     req = HallQueryRequest(query_text="期满换证", timestamp_ms=1000)
     orch, audit, _ = _assemble(cfg, rpc, knowledge=kb)
     start_hardware(orch)
