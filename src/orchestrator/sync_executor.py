@@ -137,10 +137,17 @@ class SyncActionAudioExecutor:
         unit: ApprovedActionUnit,
         is_cancelled: Callable[[], bool] | None = None,
     ) -> bool:
-        """C09：若动作端口实现 MotionActionMatchPort，在派发前校验动作与审核音频映射一致，避免先执行后复位。"""
+        """C09：当动作端口绑定了显式审核清单（或独立实现 MotionActionMatchPort）时，在派发前校验动作-音频整单元一致。"""
         match_fn = getattr(self._motion, "matches_action", None)
         if not callable(match_fn):
             return True
+        explicit_flag = getattr(self._motion, "has_explicit_action_manifest", None)
+        if explicit_flag is False:
+            return True
+        if explicit_flag is not True and hasattr(self._motion, "_hall"):
+            hall = getattr(self._motion, "_hall", None)
+            if hall is None or getattr(hall, "_motions", None) is None:
+                return True
         try:
             with self._motion_cancel_scope(is_cancelled):
                 return match_fn(unit) is True
@@ -504,6 +511,12 @@ class SyncActionAudioExecutor:
         mono_delay = max(0.0, mono_done - mono_start)
         dispatch_delay_ms = max(mono_delay, max(0.0, clock_delta))
         skew_ms = abs(clock_delta)
+        # A05：当适配器暴露真实进入传输层的单调纳秒时间戳时，优先按传输提交间隔计算同步偏差，反映端口内部等待
+        if motion_ok and audio_ok:
+            motion_sub_ns = getattr(self._motion, "last_submission_ns", None)
+            audio_sub_ns = getattr(self._audio, "last_submission_ns", None)
+            if type(motion_sub_ns) is int and type(audio_sub_ns) is int:
+                skew_ms = abs(audio_sub_ns - motion_sub_ns) / 1_000_000.0
 
         # P1-05 / P1-R09：动作已受理而音频失败（明确拒绝或未知）且未被抢占时，立即补偿复位动作
         compensation_reset_ok: bool | None = None

@@ -140,6 +140,65 @@ class WindowInfo(BaseModel):
     direction_hint: str
 
 
+class PatrolWaypoint(BaseModel):
+    """本站允许派发的自主巡逻航点白名单条目（S01–S08）。"""
+
+    target_id: int
+    name: str = ""
+    x: float | None = None
+    y: float | None = None
+    angle: float | None = None
+
+    @field_validator("target_id", mode="before")
+    @classmethod
+    def _require_int_target_id(cls, value: Any) -> int:
+        if type(value) is not int or value <= 0:
+            raise ValueError("巡逻航点 target_id 必须为正整数")
+        return value
+
+
+class PatrolConfig(BaseModel):
+    """站点声明式自主巡逻地图与允许航点白名单（S01–S08）。"""
+
+    map_id: int | None = None
+    route_id: str = ""
+    waypoints: list[PatrolWaypoint] = Field(default_factory=list)
+
+    @field_validator("map_id", mode="before")
+    @classmethod
+    def _require_optional_int_map_id(cls, value: Any) -> int | None:
+        if value is None:
+            return None
+        if type(value) is not int or value <= 0:
+            raise ValueError("巡逻配置 map_id 必须为正整数")
+        return value
+
+
+class NavLocalizationProof(BaseModel):
+    """硬件模式自主巡逻导航派发前的可信重定位与同图证明（S01–S08）。"""
+
+    localized: bool
+    map_id: int
+    site_id: str = ""
+    observed_at_ms: int
+    source: str = ""
+    max_age_ms: int = Field(default=10_000, gt=0)
+
+    @field_validator("localized", mode="before")
+    @classmethod
+    def _require_strict_bool_localized(cls, value: Any) -> bool:
+        if type(value) is not bool:
+            raise ValueError("重定位证明 localized 必须为字面 bool")
+        return value
+
+    @field_validator("map_id", "observed_at_ms", mode="before")
+    @classmethod
+    def _require_strict_int_fields(cls, value: Any) -> int:
+        if type(value) is not int:
+            raise ValueError("重定位证明 map_id 与 observed_at_ms 必须为严格整数")
+        return value
+
+
 class SiteConfig(BaseModel):
     """跨点位声明式站点配置（支持 04-12 配置化迁移）。"""
 
@@ -161,6 +220,7 @@ class SiteConfig(BaseModel):
     aimdk: AimDKEndpointsConfig = Field(default_factory=AimDKEndpointsConfig)
     polling_guard: PollingGuardConfig = Field(default_factory=PollingGuardConfig)
     windows: list[WindowInfo] = Field(default_factory=list)
+    patrol: PatrolConfig | None = None
 
 
 class ApprovedActionUnit(BaseModel):
@@ -310,13 +370,68 @@ class TimingRecommendation(BaseModel):
         return self
 
 
+ANCILLARY_EMERGENCY_ALARM_FIELDS: tuple[str, ...] = (
+    # TOF 7 路告警
+    "front_left_tof_alarm",
+    "front_right_tof_alarm",
+    "right_front_tof_alarm",
+    "right_back_tof_alarm",
+    "back_tof_alarm",
+    "left_back_tof_alarm",
+    "left_front_tof_alarm",
+    # 传感器 6 路告警
+    "left_front_sensor_alarm",
+    "right_front_sensor_alarm",
+    "left_sensor_alarm",
+    "right_sensor_alarm",
+    "left_back_sensor_alarm",
+    "right_back_sensor_alarm",
+    # 限位 3 路告警
+    "lift_upper_limit_alarm",
+    "lift_lower_limit_alarm",
+    "tray_limit_alarm",
+)
+
+
 class EmergencyState(BaseModel):
-    """对齐 AimDK /hal_state/emergency 状态通道。"""
+    """对齐 AimDK /hal_state/emergency 状态通道（含 3 路急停 + 16 路附加告警，S16–S18）。"""
 
     reason: str = "Reason_UNDEFINED"
     wired_emergency_stop: bool = False
     wireless_emergency_stop: bool = False
     software_emergency_stop: bool = False
+    # TOF 7 路附加告警（仅追溯保留，不武断推断为急停）
+    front_left_tof_alarm: bool = False
+    front_right_tof_alarm: bool = False
+    right_front_tof_alarm: bool = False
+    right_back_tof_alarm: bool = False
+    back_tof_alarm: bool = False
+    left_back_tof_alarm: bool = False
+    left_front_tof_alarm: bool = False
+    # 传感器 6 路附加告警
+    left_front_sensor_alarm: bool = False
+    right_front_sensor_alarm: bool = False
+    left_sensor_alarm: bool = False
+    right_sensor_alarm: bool = False
+    left_back_sensor_alarm: bool = False
+    right_back_sensor_alarm: bool = False
+    # 限位 3 路附加告警
+    lift_upper_limit_alarm: bool = False
+    lift_lower_limit_alarm: bool = False
+    tray_limit_alarm: bool = False
+
+    @field_validator(
+        "wired_emergency_stop",
+        "wireless_emergency_stop",
+        "software_emergency_stop",
+        *ANCILLARY_EMERGENCY_ALARM_FIELDS,
+        mode="before",
+    )
+    @classmethod
+    def _require_strict_bool_channel(cls, value: Any) -> bool:
+        if type(value) is not bool:
+            raise ValueError(f"EmergencyState 告警通道字段必须为字面 bool，收到 {type(value).__name__}")
+        return value
 
     @property
     def is_triggered(self) -> bool:
@@ -324,6 +439,13 @@ class EmergencyState(BaseModel):
             self.wired_emergency_stop
             or self.wireless_emergency_stop
             or self.software_emergency_stop
+        )
+
+    @property
+    def active_ancillary_alarms(self) -> tuple[str, ...]:
+        """返回当前置位的 16 路附加告警通道名称元组（按协议定义顺序）。"""
+        return tuple(
+            name for name in ANCILLARY_EMERGENCY_ALARM_FIELDS if getattr(self, name) is True
         )
 
 

@@ -19,6 +19,7 @@ from .models import (
     HallQueryRequest,
     HallQueryResult,
     HDSAlert,
+    NavLocalizationProof,
     NavTaskState,
     QueueCallRecord,
     SafetySnapshot,
@@ -64,10 +65,15 @@ class MotionCancelScopePort(Protocol):
 
 @runtime_checkable
 class MotionActionMatchPort(Protocol):
-    """吴鑫（src/adapters/）动作端口可选审核动作-录音匹配校验协议（C09）。"""
+    """吴鑫（src/adapters/）动作端口可选审核动作-录音匹配校验协议（C09）。
+
+    可选只读布尔属性 `has_explicit_action_manifest: bool`：
+    - `True` 表示端口已绑定显式审核动作清单，编排在派发前必须强制校验 `matches_action(unit) is True`；
+    - `False` 表示端口未绑定显式动作清单（如模板默认装配或单元测试替身），不将“未绑定”误判为“内容不匹配”。
+    """
 
     def matches_action(self, unit: ApprovedActionUnit) -> bool:
-        """无副作用核验目标动作与离线音频是否属于同一份已审核映射；非字面 True 或异常一律拒发。"""
+        """无副作用核验目标动作与离线音频是否属于同一份已审核映射；显式绑定时非字面 True 或异常一律拒发。"""
         ...
 
 
@@ -152,6 +158,17 @@ class RobotNavPort(Protocol):
 
 
 @runtime_checkable
+class NavReadinessPort(Protocol):
+    """吴鑫（src/adapters/）导航端口可选重定位与同图准入证明协议（S01–S08）。
+
+    hardware 模式派发巡逻导航前，编排层要求适配器提供可信、同站、同图且新鲜的重定位证明；
+    未实现本协议、返回 None、`localized` 非字面 True、地图/站点不匹配或证明过期时，零规划请求拦截。
+    """
+
+    def get_localization_proof(self) -> NavLocalizationProof | None: ...
+
+
+@runtime_checkable
 class NavUnknownClearancePort(Protocol):
     """吴鑫（src/adapters/）导航端口可选未知提交人工核销协议（C08 · P0）。
 
@@ -188,10 +205,12 @@ class SoftwareEstopReleasePort(Protocol):
     """吴鑫（src/adapters/）安全端口可选软件急停受控解除协议（C07 · P0）。
 
     跨组恢复顺序约定：
-    授权及当前事件凭据校验、本地停机核清、确认无硬急停及阻断告警后，由编排层调用 `release_software_estop()`；
+    授权及当前事件凭据校验、本地停机核清、确认无硬急停及阻断告警后，由编排层在显式绑定当前 `event_id` 时调用 `release_software_estop()`；
     返回 `True` 仅表示解除请求已受理，编排层必须随后获取解除后的新鲜设备安全态确认解除完成，
     并完成全量必需端口复检与提交前本地安全态复核后，方可恢复 `IDLE`。
-    适配器可选暴露只读布尔属性 `software_estop_release_pending: bool` 以区分等待设备确认态。
+    适配器应暴露以下可选只读布尔属性以防止重复发送或被拒后自动重发：
+    - `software_estop_release_pending: bool`（解除已受理、等待设备回读确认）；
+    - `software_estop_release_failed: bool`（本轮锁存期间已尝试解除但被拒绝/冲突，需重新排查后显式触发，禁止普通 `confirm_recovery` 自动重发）。
     """
 
     def release_software_estop(self) -> bool: ...

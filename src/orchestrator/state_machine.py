@@ -347,6 +347,7 @@ class MissionOrchestrator:
         self._active_recovery_event_id: str | None = None
         self._recovery_event_seq: int = 0
         self._require_explicit_recovery_event: bool = False
+        self._sw_release_failed_events: set[str] = set()
         self._max_seen_snapshot_seq: int = 0
         self._last_snapshot_fingerprint: tuple[Any, ...] | None = None
         self._seen_safety_event_ids: list[str] = []
@@ -4252,10 +4253,78 @@ class MissionOrchestrator:
             )
         return accepted
 
+    def _verify_hardware_patrol_readiness(
+        self,
+        *,
+        map_id: int,
+        target_id: int,
+        now_ms: int,
+    ) -> None:
+        """S01–S08：hardware 模式下派发自主巡逻导航前核验实时运控模式、本站地图/航点白名单及可信重定位同图证明。"""
+        if self.config.mode != "hardware":
+            return
+
+        # 1. 派发前实时回读运控动作模式，防止启动自检后离开 MOTION（如切至 PASSIVE）仍发出规划请求
+        get_mc_action = getattr(self._motion, "get_motion_control_action", None)
+        if callable(get_mc_action):
+            try:
+                current_mc = get_mc_action()
+            except Exception as exc:
+                raise RuntimeError(f"派发前读取运控模式失败，禁止巡逻导航（{type(exc).__name__}）") from exc
+            if not isinstance(current_mc, str) or current_mc.strip() != "MotionControlAction_MOTION":
+                raise RuntimeError(
+                    f"当前运控模式非 MotionControlAction_MOTION（实测={current_mc!r}），禁止派发巡逻导航"
+                )
+
+        # 2. 核验本站声明式巡逻地图与允许航点白名单（严禁派发异图或异站航点）
+        patrol_cfg = getattr(self.config, "patrol", None)
+        if patrol_cfg is None or patrol_cfg.map_id is None or not patrol_cfg.waypoints:
+            raise ValueError("hardware 模式缺少本站巡逻地图或允许航点白名单配置，禁止派发导航")
+        if type(map_id) is not int or map_id != patrol_cfg.map_id:
+            raise ValueError(
+                f"请求导航地图 map_id={map_id!r} 与当前站点允许地图 {patrol_cfg.map_id} 不一致，已拒绝派发"
+            )
+        allowed_targets = {w.target_id for w in patrol_cfg.waypoints}
+        if type(target_id) is not int or target_id not in allowed_targets:
+            raise ValueError(
+                f"请求目标航点 target_id={target_id!r} 不在当前站点允许航点白名单内，已拒绝派发"
+            )
+
+        # 3. 核验可信重定位成功与同图同站新鲜证明（未接入定位源、未定位、异图、异站或过期均零派发拦截）
+        get_proof = getattr(self._nav, "get_localization_proof", None)
+        if not callable(get_proof):
+            raise RuntimeError("导航端口未提供可信重定位证明接口，禁止在 hardware 模式派发巡逻导航")
+        try:
+            proof = get_proof()
+        except Exception as exc:
+            raise RuntimeError(f"读取重定位证明异常，禁止派发巡逻导航（{type(exc).__name__}）") from exc
+        if proof is None:
+            raise RuntimeError("缺少有效重定位成功证明，禁止派发巡逻导航")
+        localized = getattr(proof, "localized", None)
+        proof_map_id = getattr(proof, "map_id", None)
+        proof_site_id = (getattr(proof, "site_id", "") or "").strip()
+        observed_at_ms = getattr(proof, "observed_at_ms", None)
+        max_age_ms = getattr(proof, "max_age_ms", 10_000)
+        if localized is not True:
+            raise RuntimeError("重定位未确认成功，禁止派发巡逻导航")
+        if type(proof_map_id) is not int or proof_map_id != map_id:
+            raise RuntimeError(
+                f"重定位地图（{proof_map_id!r}）与目标导航地图（{map_id}）不一致，禁止派发巡逻导航"
+            )
+        if proof_site_id and proof_site_id != self.config.site_id:
+            raise RuntimeError(
+                f"重定位站点（{proof_site_id}）与当前站点（{self.config.site_id}）不一致，禁止派发巡逻导航"
+            )
+        if type(observed_at_ms) is not int or type(max_age_ms) is not int or max_age_ms <= 0:
+            raise RuntimeError("重定位证明时间戳或有效期非法，禁止派发巡逻导航")
+        age_ms = int(now_ms) - observed_at_ms
+        if age_ms > max_age_ms or age_ms < -1_000:
+            raise RuntimeError(f"重定位证明已过期或时间戳异常（age_ms={age_ms}），禁止派发巡逻导航")
+
     def dispatch_patrol_waypoint(
         self, map_id: int, target_id: int, operator_id: str, now_ms: int
     ) -> tuple[bool, str]:
-        """下发单段自主巡逻导航目标点（P0-R04：严格三态，超时/异常/(False,'UNCONFIRMED')/缺号一律锁未知阻断二发）。"""
+        """下发单段自主巡逻导航目标点（S01–S08 准入 + P0-R04 严格三态：超时/异常/缺号一律锁未知阻断二发）。"""
         self._assert_hardware_external_ready()
         with self._lock:
             self._assert_auto_ready_locked()
@@ -4263,6 +4332,7 @@ class MissionOrchestrator:
                 raise RuntimeError("已有巡逻导航正在提交，旧任务归属未定前禁止并发派发第二笔导航")
             epoch = self._state_epoch
         self._assert_audit_writable()
+        self._verify_hardware_patrol_readiness(map_id=map_id, target_id=target_id, now_ms=now_ms)
         with self._lock:
             self._assert_not_preempted_locked(epoch)
             if self._nav_dispatches_in_flight:
@@ -5187,10 +5257,27 @@ class MissionOrchestrator:
                     require_fresh_after_mono_s=lock_mono,
                 )
             )
-            # C07：鉴权/事件/停机核清均通过且仅剩软件急停时，受控调用 release_software_estop() 并重读解除后的新鲜设备态
+            # C07：仅当显式绑定当前恢复事件、鉴权/停机核清通过且底层未曾解除失败时，受控调用 release_software_estop()
+            cleaned_evt_for_release = (
+                event_id.strip() if isinstance(event_id, str) and event_id.strip() else None
+            )
+            with self._lock:
+                active_evt_now = self._active_recovery_event_id
+                release_previously_failed = bool(
+                    cleaned_evt_for_release and cleaned_evt_for_release in self._sw_release_failed_events
+                )
+            explicit_event_bound = (
+                cleaned_evt_for_release is not None
+                and active_evt_now is not None
+                and cleaned_evt_for_release == active_evt_now
+            )
+            adapter_release_failed = getattr(self._safety, "software_estop_release_failed", False) is True
             if (
                 not (estop_clear and alerts_clear)
                 and release_software_estop is True
+                and explicit_event_bound
+                and not release_previously_failed
+                and not adapter_release_failed
                 and risk_kind == "software_estop"
                 and sw_evt is None
                 and hw_evt is None
@@ -5210,11 +5297,17 @@ class MissionOrchestrator:
                     )
                     return False
 
-                already_pending = getattr(self._safety, "software_estop_release_pending", False) is True
+                already_pending = (
+                    getattr(self._safety, "software_estop_release_pending", None) is True
+                    or getattr(self._safety, "_release_pending", False) is True
+                )
                 if not already_pending:
                     try:
                         release_ok = self._safety.release_software_estop() is True  # type: ignore[attr-defined]
                     except Exception as exc:
+                        with self._lock:
+                            if cleaned_evt_for_release:
+                                self._sw_release_failed_events.add(cleaned_evt_for_release)
                         self._safe_log(
                             now_ms=now_ms,
                             category="recovery_blocked",
@@ -5227,6 +5320,9 @@ class MissionOrchestrator:
                         )
                         return False
                     if not release_ok:
+                        with self._lock:
+                            if cleaned_evt_for_release:
+                                self._sw_release_failed_events.add(cleaned_evt_for_release)
                         self._safe_log(
                             now_ms=now_ms,
                             category="recovery_blocked",
@@ -5377,6 +5473,7 @@ class MissionOrchestrator:
                     self._latched_hw_event_id = None
                     self._active_recovery_event_id = None
                     self._require_explicit_recovery_event = False
+                    self._sw_release_failed_events.clear()
                     self._last_safety_lock_mono_s = None
                     self._state_epoch += 1
                     blocked = False

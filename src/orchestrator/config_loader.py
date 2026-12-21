@@ -11,6 +11,8 @@ from contracts.models import (
     AimDKEndpointsConfig,
     ApprovedActionUnit,
     ComplianceConfig,
+    PatrolConfig,
+    PatrolWaypoint,
     PollingGuardConfig,
     SiteConfig,
     TimingPlanOption,
@@ -92,6 +94,28 @@ def load_site_config(path: str | Path) -> SiteConfig:
     if not isinstance(windows_raw, list):
         raise ValueError("配置字段 hall_service.windows 必须为列表")
 
+    patrol_cfg: PatrolConfig | None = None
+    if "patrol" in root and root["patrol"] is not None:
+        patrol_raw = _require_mapping(root["patrol"], "patrol")
+        waypoints_raw = patrol_raw.get("waypoints", [])
+        if not isinstance(waypoints_raw, list):
+            raise ValueError("配置字段 patrol.waypoints 必须为列表")
+        parsed_waypoints = [
+            PatrolWaypoint(
+                **{
+                    k: v
+                    for k, v in _require_mapping(wp, "patrol.waypoints[]").items()
+                    if k in ("target_id", "name", "x", "y", "angle")
+                }
+            )
+            for wp in waypoints_raw
+        ]
+        patrol_cfg = PatrolConfig(
+            map_id=patrol_raw.get("map_id"),
+            route_id=str(patrol_raw.get("route_id", "") or "").strip(),
+            waypoints=parsed_waypoints,
+        )
+
     return SiteConfig(
         site_id=site["site_id"],
         site_name=site["site_name"],
@@ -111,6 +135,7 @@ def load_site_config(path: str | Path) -> SiteConfig:
         aimdk=AimDKEndpointsConfig(**aimdk_raw),
         polling_guard=PollingGuardConfig(**poll_raw),
         windows=[WindowInfo(**_require_mapping(w, "hall_service.windows[]")) for w in windows_raw],
+        patrol=patrol_cfg,
     )
 
 

@@ -5,6 +5,7 @@
 """
 
 from .models import (
+    ANCILLARY_EMERGENCY_ALARM_FIELDS,
     AimDKEndpointsConfig,
     AlertLevel,
     ApprovedActionUnit,
@@ -18,7 +19,10 @@ from .models import (
     HallQueryResult,
     HDSAlert,
     LampPhase,
+    NavLocalizationProof,
     NavTaskState,
+    PatrolConfig,
+    PatrolWaypoint,
     PollingGuardConfig,
     QueueCallRecord,
     QueueSource,
@@ -40,6 +44,7 @@ from .ports import (
     HallKnowledgeSitePort,
     MotionActionMatchPort,
     MotionCancelScopePort,
+    NavReadinessPort,
     NavUnknownClearancePort,
     OfflineMediaCheckPort,
     OfflineSpeechAssetPort,
@@ -57,6 +62,7 @@ from .ports import (
 )
 
 __all__ = [
+    "ANCILLARY_EMERGENCY_ALARM_FIELDS",
     "AimDKEndpointsConfig",
     "AlertLevel",
     "ApprovedActionUnit",
@@ -77,10 +83,14 @@ __all__ = [
     "LampPhase",
     "MotionActionMatchPort",
     "MotionCancelScopePort",
+    "NavLocalizationProof",
+    "NavReadinessPort",
     "NavTaskState",
     "NavUnknownClearancePort",
     "OfflineMediaCheckPort",
     "OfflineSpeechAssetPort",
+    "PatrolConfig",
+    "PatrolWaypoint",
     "PerceptionPort",
     "PollingGuardConfig",
     "QueueAttemptSettlementPort",
