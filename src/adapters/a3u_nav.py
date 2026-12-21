@@ -9,11 +9,12 @@
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
 import uuid
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import Any, Callable
 
 from contracts.models import AimDKEndpointsConfig, NavTaskState, PollingGuardConfig
@@ -23,6 +24,19 @@ logger = logging.getLogger(__name__)
 
 COMMON_STATE_SUCCESS = "CommonState_SUCCESS"
 DEFAULT_MAX_CACHED_TASKS = 256
+
+# 与编排层的保留身份一致。具名身份的真实性、授权和设备证据仍须由编排层核查。
+_RESERVED_OPERATORS = frozenset({
+    "default", "operator", "anonymous", "guest", "unknown", "unknown_operator",
+    "dashboard", "dashboard_operator", "web", "auto", "system", "admin",
+})
+
+# 旧端口只有文字依据。只接受完整的肯定结论，不能从备注、问句或否定句提取关键词。
+_CLEARANCE_STATEMENT = re.compile(
+    r"(?P<source>现场|人工|模拟)?(?P<verified>已)?(?:核实|确认)"
+    r"(?:设备|机器人|导航|导航任务|缺号任务|未知导航任务|旧导航|(?:目标)?(?P<target>[0-9]+))"
+    r"(?P<outcome>已停止|已停稳|未受理|停止)。?"
+)
 
 
 def _as_clean_str(value: Any) -> str:
@@ -103,6 +117,51 @@ class A3UNavAdapter:
     def _unknown_submission(self) -> bool:
         # 锁定状态只取决于未核清记录，避免布尔标记与记录各自更新。
         return self._pending_nav is not None
+
+    def get_pending_unknown_nav(self) -> dict[str, Any] | None:
+        """返回独立快照。调用者改写字典不能改动锁内记录，位姿始终为元组。"""
+        with self._lock:
+            pending = self._pending_nav
+        return asdict(pending) if pending is not None else None
+
+    def acknowledge_unknown_submission_cleared(
+        self, *, event_id: str, operator_id: str, evidence: str, now_ms: int,
+    ) -> bool:
+        """编排负责鉴权、核实证据和审计。这里仅核销同一笔无号提交。"""
+        if not all(type(value) is str and value.strip() for value in (
+            event_id, operator_id, evidence,
+        )):
+            return False
+        if type(now_ms) is not int or now_ms < 0:
+            return False
+        if not operator_id.isprintable() or operator_id.strip().casefold() in _RESERVED_OPERATORS:
+            return False
+        if not evidence.isprintable():
+            return False
+        statement = _CLEARANCE_STATEMENT.fullmatch(evidence.strip())
+        if statement is None:
+            return False
+        # “确认设备停止”也可能是要求执行确认，只有完成式“已核实设备停止”可用。
+        if statement["outcome"] == "停止" and not statement["verified"]:
+            return False
+        if statement["source"] == "模拟":
+            if getattr(self._client, "uses_custom_transport", False) is not True:
+                return False
+        with self._lock:
+            pending = self._pending_nav
+            # 每笔本地记录都有唯一事件号，不能用空号代指当前记录。
+            if pending is None or pending.event_id != event_id or self._submitting:
+                return False
+            if self._pending_cancels or self._resume is not None:
+                return False
+            target = statement["target"]
+            if target is not None and target != str(pending.target_id):
+                return False
+            self._pending_nav = None
+            # 不沿用核销前的探活结果或迟到回执，下一次探测仍受原频控约束。
+            self._latest_probe = None
+            self._last_health_ok = None
+            return True
 
     @property
     def last_task_id(self) -> str:
@@ -309,7 +368,7 @@ class A3UNavAdapter:
                         self._remember_task_state_locked(returned_id, NavTaskState.RUNNING)
                     return True, returned_id
 
-            # 请求可能已经送达。核清协议尚未确定，急停、探活和其他任务回执均不能解锁。
+            # 请求可能已经送达。只允许按本次事件核销，急停、探活和其他任务回执均不能解锁。
             with self._lock:
                 self._pending_nav = _UnknownNavigation(
                     event_id, submitted_at, map_id, requested_id, target_id, pose, reason,

@@ -16,7 +16,7 @@ import time
 import uuid
 from typing import Any, Callable
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, create_model
 
 from contracts import models
 from contracts.models import (
@@ -48,6 +48,30 @@ _REQUIRED_ROS_BOOL_FIELDS = (
     "wireless_emergency_stop",
     "software_emergency_stop",
 )
+
+# #43 提供正式字段。旧分支仅在适配器内扩展模型，避免 Pydantic 静默丢弃告警。
+if hasattr(models, "ANCILLARY_EMERGENCY_ALARM_FIELDS"):
+    _ALARM_FIELDS = models.ANCILLARY_EMERGENCY_ALARM_FIELDS
+    _RosEmergencyState = EmergencyState
+else:
+    _ALARM_FIELDS = (
+        "front_left_tof_alarm", "front_right_tof_alarm", "right_front_tof_alarm",
+        "right_back_tof_alarm", "back_tof_alarm", "left_back_tof_alarm",
+        "left_front_tof_alarm", "left_front_sensor_alarm", "right_front_sensor_alarm",
+        "left_sensor_alarm", "right_sensor_alarm", "left_back_sensor_alarm",
+        "right_back_sensor_alarm", "lift_upper_limit_alarm", "lift_lower_limit_alarm",
+        "tray_limit_alarm",
+    )
+
+    class _LegacyRosState(EmergencyState):
+        @property
+        def active_ancillary_alarms(self) -> tuple[str, ...]:
+            return tuple(name for name in _ALARM_FIELDS if getattr(self, name))
+
+    _RosEmergencyState = create_model(
+        "_RosEmergencyState", __base__=_LegacyRosState,
+        **{name: (StrictBool, False) for name in _ALARM_FIELDS},
+    )
 
 
 def _as_clean_str(value: Any) -> str:
@@ -138,6 +162,8 @@ class A3USafetyAdapter:
         self._monitor_pending = False
         self._ros_emergency_state: EmergencyState | None = None
         self._ros_state_updated_at: float | None = None
+        # 非完整帧只可补充明确置位的急停。每路独立计时，不能延长完整帧的有效期。
+        self._ros_stop_only: dict[str, float] = {}
         self._software_estop_latched: bool = False
         self._seq = 1
         # 快照消费与通道处置分开。旧端口只读 get_active_alerts，不积累快照回执。
@@ -150,6 +176,8 @@ class A3USafetyAdapter:
         self._stop_epoch = 0
         # 受理后保留标记，直到新风险使本次解除失效。设备确认仅清除软急停锁存。
         self._release_accepted = False
+        self._release_failed = False
+        self._software_stop_generation = 0
 
     @property
     def hds_available(self) -> bool | None:
@@ -195,7 +223,31 @@ class A3USafetyAdapter:
         """持锁读取。受理后且尚未取得新设备证据时仍须保持锁定。"""
         return self._release_accepted and self._software_estop_latched
 
+    @property
+    def software_estop_release_pending(self) -> bool:
+        """已受理，等待设备新状态。读取不触发 HDS。"""
+        with self._lock:
+            return self._release_pending
+
+    @property
+    def software_estop_release_failed(self) -> bool:
+        """本轮解除曾失败，禁止编排自动重试。显式重试仍须等设备确认。"""
+        with self._lock:
+            return self._release_failed
+
+    def _latch_new_software_stop_locked(self) -> None:
+        self._software_stop_generation += 1
+        self._software_estop_latched = True
+        self._release_failed = False
+
+    def _mark_release_failed_locked(self, generation: int) -> None:
+        # 旧解除与新软件急停交错时，旧回执不能污染新一轮的失败态。
+        if self._software_estop_latched and generation == self._software_stop_generation:
+            self._release_failed = True
+
     def _invalidate_release_locked(self) -> None:
+        if self._release_pending:
+            self._release_failed = True
         self._stop_epoch += 1
         self._release_accepted = False
         if self._release_handoff is not None:
@@ -227,7 +279,7 @@ class A3USafetyAdapter:
             self._invalidate_release_locked()
             self._seq += 1
             self._risk_version += 1
-            self._software_estop_latched = True
+            self._latch_new_software_stop_locked()
         ok = False
         try:
             ok = self._send_estop_command(True) is True
@@ -270,7 +322,14 @@ class A3USafetyAdapter:
             if self._release_handoff is not None:
                 return False
             epoch = self._stop_epoch
-        self.get_active_alerts()
+            generation = self._software_stop_generation
+        try:
+            self.get_active_alerts()
+        except Exception:
+            with self._lock:
+                self._mark_release_failed_locked(generation)
+            logger.exception("解除前 HDS 复检异常，保持锁定")
+            return False
 
         def commit() -> bool:
             with self._lock:
@@ -281,18 +340,27 @@ class A3USafetyAdapter:
             if self._release_accepted or self._release_handoff is not None:
                 return False
             if not self._can_release_locked(epoch):
+                self._mark_release_failed_locked(generation)
                 return False
             self._release_handoff = RpcHandoff(commit)
         try:
-            accepted = self._send_estop_command(False)
+            try:
+                accepted = self._send_estop_command(False)
+            except Exception:
+                # 传输异常也可能已经送达，沿用拒绝回执的冲突检查和补停路径。
+                logger.exception("软件急停解除异常，保持锁定")
+                accepted = False
             with self._lock:
                 if accepted is None:
+                    self._mark_release_failed_locked(generation)
                     return False
                 self._seq += 1
                 self._software_estop_latched = True
                 conflict = not self._can_release_locked(epoch)
                 self._invalidate_release_locked()
                 self._release_accepted = bool(accepted and not conflict)
+                if not self._release_accepted:
+                    self._mark_release_failed_locked(generation)
                 if conflict:
                     self._stop_inflight += 1
             if conflict:
@@ -321,6 +389,32 @@ class A3USafetyAdapter:
         with self._lock:
             return self._stop_epoch, self._monotonic()
 
+    def _record_ros_edges_locked(self, active: tuple[str, ...], now: float) -> None:
+        """完整帧与异常帧共用上升沿处置，持续置位不重复生成事件。"""
+        previous = self._fresh_ros_frame_locked(now)
+        self._seq += 1
+        for field in active:
+            if previous and getattr(previous, field):
+                continue
+            self._invalidate_release_locked()
+            self._risk_version += 1
+            if field == "software_emergency_stop":
+                self._latch_new_software_stop_locked()
+            else:
+                self._hardware_event = uuid.uuid4().hex
+
+    def _retain_ros_stops_locked(self, active: tuple[str, ...], received: float) -> None:
+        """只追加急停，不接收清零位、解除确认、原因或附加告警。"""
+        if not active:
+            return
+        epoch = self._stop_epoch
+        self._record_ros_edges_locked(active, self._monotonic())
+        if self._stop_epoch == epoch:
+            # 不完整帧即使重复置位也不能证明只是持续上报。撤销旧解除，不重复建事件。
+            self._invalidate_release_locked()
+        for field in active:
+            self._ros_stop_only[field] = max(received, self._ros_stop_only.get(field, received))
+
     def update_ros_emergency_state(
         self, state: EmergencyState, *, _receipt: tuple[int, float] | None = None,
     ) -> None:
@@ -332,24 +426,20 @@ class A3USafetyAdapter:
         with self._lock:
             now = self._monotonic()
             epoch, received = _receipt if _receipt is not None else (self._stop_epoch, now)
-            if not state.is_triggered and (
+            active = tuple(k for k in _REQUIRED_ROS_BOOL_FIELDS if getattr(state, k))
+            if (
                 epoch != self._stop_epoch or not 0 <= now - received <= self._ros_state_ttl_sec
                 or (self._ros_state_updated_at is not None and received < self._ros_state_updated_at)
+                or any(received < at for at in self._ros_stop_only.values())
             ):
+                # 解码迟到的旧帧不能覆盖更晚到达的急停或证明解除。
+                self._retain_ros_stops_locked(active, received)
                 return
-            previous = self._fresh_ros_frame_locked(now)
-            self._seq += 1
-            for field in _REQUIRED_ROS_BOOL_FIELDS:
-                if not getattr(state, field) or (previous and getattr(previous, field)):
-                    continue
-                self._invalidate_release_locked()
-                self._risk_version += 1
-                if field == "software_emergency_stop":
-                    self._software_estop_latched = True
-                else:
-                    self._hardware_event = uuid.uuid4().hex
+            self._record_ros_edges_locked(active, now)
+            self._ros_stop_only.clear()
             if self._release_pending and not state.is_triggered and self._hds_clear_locked():
                 self._software_estop_latched = False
+                self._release_failed = False
             self._ros_emergency_state = state.model_copy()
             self._ros_state_updated_at = received
 
@@ -358,32 +448,38 @@ class A3USafetyAdapter:
     ) -> EmergencyState:
         """严格校验并解析来自 ROS 2 EmergencyStateChannel 的字典载荷。
 
-        载荷缺失必需布尔急停字段或类型非法时直接抛出 ValueError，
-        绝不以默认值 False 覆盖现有急停状态或清除急停锁存。
+        缺少必需位或通道类型非法时，先保留字面 True 的急停位，再抛出 ValueError。
+        无效帧不能清除已有急停、刷新完整帧或确认解除。
         """
         receipt = _receipt or self._ros_receipt()
         if not isinstance(payload, dict) or not payload:
             raise ValueError("ROS 2 急停载荷为空或格式非法，已拒绝更新")
 
         data = payload["data"] if isinstance(payload.get("data"), dict) else payload
-        missing = [k for k in _REQUIRED_ROS_BOOL_FIELDS if k not in data]
-        if missing:
-            raise ValueError(f"ROS 2 急停载荷缺少必需字段 {missing}，已拒绝更新")
+        data = data.copy()
+        try:
+            missing = [k for k in _REQUIRED_ROS_BOOL_FIELDS if k not in data]
+            if missing:
+                raise ValueError(f"ROS 2 急停载荷缺少必需字段 {missing}，已拒绝完整帧")
 
-        for field_name in _REQUIRED_ROS_BOOL_FIELDS:
-            if not isinstance(data[field_name], bool):
-                raise ValueError(
-                    f"ROS 2 急停字段 {field_name} 必须为 bool，"
-                    f"实际为 {type(data[field_name]).__name__}"
-                )
+            channels = {}
+            for field_name in (*_REQUIRED_ROS_BOOL_FIELDS, *_ALARM_FIELDS):
+                value = data.get(field_name, False)
+                if type(value) is not bool:
+                    raise ValueError(
+                        f"ROS 2 急停字段 {field_name} 必须为 bool，"
+                        f"实际为 {type(value).__name__}"
+                    )
+                channels[field_name] = value
 
-        reason = _as_clean_str(data.get("reason")) or "Reason_UNDEFINED"
-        state = EmergencyState(
-            reason=reason,
-            wired_emergency_stop=data["wired_emergency_stop"],
-            wireless_emergency_stop=data["wireless_emergency_stop"],
-            software_emergency_stop=data["software_emergency_stop"],
-        )
+            reason = _as_clean_str(data.get("reason")) or "Reason_UNDEFINED"
+            state = _RosEmergencyState(reason=reason, **channels)
+        except Exception:
+            # 即使原因字段转换或模型构造异常，也先处理独立可辨的急停位，再原样抛出。
+            active = tuple(k for k in _REQUIRED_ROS_BOOL_FIELDS if data.get(k) is True)
+            with self._lock:
+                self._retain_ros_stops_locked(active, receipt[1])
+            raise
         self.update_ros_emergency_state(state, _receipt=receipt)
         return state
 
@@ -420,29 +516,32 @@ class A3USafetyAdapter:
         hds_ok = self._monitor_healthy_locked()
         sw_latched = self._software_estop_latched
 
-        if self._fail_closed_on_hds_error and not hds_ok:
-            return EmergencyState(
-                reason=REASON_SAFETY_MONITOR_UNAVAILABLE,
-                wired_emergency_stop=has_estop_alert,
-                wireless_emergency_stop=False,
-                software_emergency_stop=True,
-            )
-
-        if sw_latched or has_estop_alert:
-            return EmergencyState(
-                reason="Reason_ESTOP_ALERT" if has_estop_alert else "Reason_SOFTWARE_ESTOP",
-                wired_emergency_stop=has_estop_alert,
-                wireless_emergency_stop=False,
-                software_emergency_stop=sw_latched,
-            )
+        unavailable = self._fail_closed_on_hds_error and not hds_ok
+        if unavailable or sw_latched or has_estop_alert:
+            reason = "Reason_ESTOP_ALERT" if has_estop_alert else "Reason_SOFTWARE_ESTOP"
+            # 合并锁存时保留新鲜帧中的附加告警，绝不沿用过期帧。
+            state = raw if raw is not None else EmergencyState()
+            return state.model_copy(update={
+                "reason": REASON_SAFETY_MONITOR_UNAVAILABLE if unavailable else reason,
+                "wired_emergency_stop": has_estop_alert,
+                "software_emergency_stop": unavailable or sw_latched,
+            })
         return raw.model_copy() if raw is not None else EmergencyState()
 
     def _fresh_ros_frame_locked(self, now: float) -> EmergencyState | None:
-        """持锁读取有效期内的原始帧，仅供锁内比较或复制。"""
+        """持锁读取新鲜完整帧，合并仍有效的单向急停观测。"""
         updated_at = self._ros_state_updated_at
+        state = self._ros_emergency_state
         if updated_at is None or not 0.0 <= now - updated_at <= self._ros_state_ttl_sec:
-            return None
-        return self._ros_emergency_state
+            state = None
+        stops = {
+            field: True for field, received in self._ros_stop_only.items()
+            if 0 <= now - received <= self._ros_state_ttl_sec
+        }
+        if not stops:
+            return state
+        base = state if state is not None else _RosEmergencyState()
+        return base.model_copy(update={**stops, "reason": "Reason_ESTOP_ALERT"})
 
     def _merge_software_stop_locked(self, state: EmergencyState) -> EmergencyState:
         """只在副本上合并软件急停锁存，保持设备原始帧不变。"""
@@ -602,6 +701,7 @@ class A3USafetyAdapter:
                 and self._hds_clear_locked()
             ):
                 self._software_estop_latched = False
+                self._release_failed = False
 
     def health_check(self) -> bool:
         """与告警读取共用 HDS 门控、校验和缓存，不回退到裸 TCP 探测。"""

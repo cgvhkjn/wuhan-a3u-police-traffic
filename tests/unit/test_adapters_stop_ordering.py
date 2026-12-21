@@ -7,7 +7,7 @@ import pytest
 
 from adapters import (
     A3UAudioAdapter, A3UMotionAdapter, A3UNavAdapter, A3USafetyAdapter, AimDKRpcClient,
-    MotionUnconfirmedError, RpcResponse, rpc_client,
+    MotionUnconfirmedError, Ros2EmergencySubscriber, RpcResponse, rpc_client,
 )
 from contracts.models import EmergencyState, NavTaskState, SceneMode
 from tests.scenarios.helpers import build_scenario_orchestrator
@@ -42,6 +42,654 @@ class Device:
             if not self.resume.wait(5):
                 raise TimeoutError("test barrier")
         return self.reply
+
+
+@pytest.mark.parametrize("confirm", ["ros", "hds"])
+def test_release_flags_follow_device_confirmation(confirm):
+    d = Device()
+    port = d.port
+    for name in ("software_estop_release_pending", "software_estop_release_failed"):
+        assert getattr(port, name) is False
+        with pytest.raises(AttributeError):
+            setattr(port, name, True)
+    assert d.calls == []
+    assert port.trigger_software_estop()
+    d.reply = RpcResponse(False, 503)
+    assert not port.release_software_estop()
+    assert port.software_estop_release_failed is True
+    assert port.software_estop_release_pending is False
+    port.update_ros_emergency_state(EmergencyState())
+    assert port.software_estop_release_failed is True
+
+    d.reply = OK
+    assert port.release_software_estop()
+    assert not port.release_software_estop()
+    assert port.software_estop_release_pending is True
+    assert port.software_estop_release_failed is True
+    if confirm == "ros":
+        port.update_ros_emergency_state(EmergencyState())
+    else:
+        d.now = 6
+        port.get_active_alerts()
+    assert port.software_estop_release_pending is False
+    assert port.software_estop_release_failed is False
+    assert not port.get_emergency_state().is_triggered
+
+
+@pytest.mark.parametrize("source", ["command", "ros"])
+@pytest.mark.parametrize("failure", ["hds", "rpc", "rejected"])
+def test_release_failure_reset_only_on_new_software_stop(monkeypatch, source, failure):
+    d = Device()
+    port = d.port
+    active = EmergencyState(software_emergency_stop=True)
+    port.update_ros_emergency_state(active)
+
+    def fail(*args, **kwargs):
+        raise TimeoutError("offline")
+
+    with monkeypatch.context() as patch:
+        if failure == "rejected":
+            d.reply = RpcResponse(True, 200, {"state": "CommonState_FAILED"})
+        else:
+            method = "post_json" if failure == "hds" else "post_guarded"
+            patch.setattr(d.client, method, fail)
+        assert not port.release_software_estop()
+    port.update_ros_emergency_state(active)
+    assert port.software_estop_release_failed is True
+    assert port.software_estop_release_pending is False
+    if source == "command":
+        d.reply = OK
+        assert port.trigger_software_estop()
+    else:
+        port.update_ros_emergency_state(EmergencyState())
+        port.update_ros_emergency_state(active)
+    assert port.software_estop_release_failed is False
+    assert port.get_emergency_state().software_emergency_stop is True
+
+
+@pytest.mark.parametrize("risk", ["wired", "software"])
+def test_release_flags_late_reply_cannot_overwrite_new_stop(risk):
+    d = Device()
+    port = d.port
+    assert port.trigger_software_estop()
+    d.block = False
+    with ThreadPoolExecutor(1) as pool:
+        release = pool.submit(port.release_software_estop)
+        try:
+            assert d.entered.wait(2)
+            assert not port.release_software_estop()
+            assert port.software_estop_release_failed is False
+            assert port.software_estop_release_pending is False
+            state = EmergencyState(**{risk + "_emergency_stop": True})
+            port.update_ros_emergency_state(state)
+        finally:
+            d.resume.set()
+        assert release.result(2) is False
+    assert port.software_estop_release_failed is (risk == "wired")
+    assert port.software_estop_release_pending is False
+    assert port.get_emergency_state().is_triggered
+    assert [v for _, v in d.calls if type(v) is bool] == [True, False, True]
+
+
+def test_release_pending_invalidated_by_hard_stop():
+    d = Device()
+    assert d.port.trigger_software_estop()
+    assert d.port.release_software_estop()
+    assert not d.port.release_software_estop()
+    assert d.port.software_estop_release_failed is False
+    d.port.update_ros_emergency_state(EmergencyState(wired_emergency_stop=True))
+    assert d.port.software_estop_release_pending is False
+    assert d.port.software_estop_release_failed is True
+    assert d.port.get_emergency_state().wired_emergency_stop
+
+
+def _clearance(event):
+    return dict(event_id=event, operator_id="staff_01", evidence="已核实设备停止", now_ms=9000)
+
+
+@pytest.mark.parametrize("pose", [False, True])
+def test_nav_clearance_snapshot_and_replay(pose):
+    nav = A3UNavAdapter(
+        rpc_client=AimDKRpcClient(transport=lambda *_: LOST), monotonic_fn=lambda: 12.0,
+    )
+    assert nav.get_pending_unknown_nav() is None
+    if pose:
+        assert nav.navigate_to_pose2d(2, 1, -2, 0.5, 31) == (True, "")
+    else:
+        assert nav.navigate_to_goal(2, 201, 31) == (True, "")
+    pending = nav.get_pending_unknown_nav()
+    event = pending["event_id"]
+    assert event and pending == {
+        "event_id": event, "map_id": 2, "requested_task_id": 31, "submitted_at": 12.0,
+        "reason": "rpc_failed", "target_id": None if pose else 201,
+        "pose": (1.0, -2.0, 0.5) if pose else None,
+    }
+    pending.clear()
+    assert nav.get_pending_unknown_nav()["event_id"] == event
+    clear = nav.acknowledge_unknown_submission_cleared
+    assert clear(**_clearance(event)) is True
+    assert nav.get_pending_unknown_nav() is None
+    assert clear(**_clearance(event)) is False
+    assert nav.navigate_to_goal(2, 202) == (True, "")
+    second = nav.get_pending_unknown_nav()
+    assert second["target_id"] == 202 and second["event_id"] != event
+    assert clear(**_clearance(event)) is False
+    assert nav.get_pending_unknown_nav() == second
+
+
+@pytest.mark.parametrize(("key", "bad"), [
+    ("event_id", ""), ("event_id", "stale"), ("event_id", None),
+    ("operator_id", " "), ("operator_id", 1), ("evidence", "\t"), ("evidence", None),
+    ("now_ms", -1), ("now_ms", True),
+    ("evidence", "仅编排侧确认"), ("evidence", "只完成看板确认"),
+    ("evidence", "仅 软件侧 已确认"), ("evidence", "单纯核实审计记录"),
+])
+def test_nav_clearance_invalid_keeps_lock(key, bad):
+    calls = []
+
+    def send(method, url, data, timeout):
+        calls.append(data["target_id"])
+        return LOST
+
+    nav = A3UNavAdapter(rpc_client=AimDKRpcClient(transport=send))
+    assert nav.navigate_to_goal(2, 201) == (True, "")
+    pending = nav.get_pending_unknown_nav()
+    args = _clearance(pending["event_id"])
+    args[key] = bad
+    assert nav.acknowledge_unknown_submission_cleared(**args) is False
+    assert nav.get_pending_unknown_nav() == pending
+    assert not nav.health_check() and not nav.resume_task("31")
+    assert nav.navigate_to_goal(2, 202) == (True, "")
+    assert calls == [201]
+
+
+@pytest.mark.parametrize("evidence", [
+    "本次仅编排侧确认", "尚未确认设备是否停止", "已确认机器人仍在运动", "未核实，请勿核销",
+    "已核实设备停止，但又开始移动", "现场确认导航任务已停止？", "未确认缺号任务已停止",
+    "已核实设备停止\n现场确认机器人仍在运动", "已核实设备停止\x00", "已核实设\u200b备停止",
+    "已核实设备停止指令已发出", "已确认导航任务未停止", "现场确认机器人已停止或未受理",
+    "现场确认目标202已停止", "现场核实目标２０１已停止", "核实中", "已发停止指令",
+    "ok", "超时", "一次空闲状态", "not confirmed stopped", "备注：已核实设备停止",
+    "确认设备停止", "现场核实设备停止", "模拟核实203已停止", "现场确认目标0201已停止",
+])
+def test_nav_clearance_requires_unambiguous_conclusion(evidence):
+    calls = []
+
+    def send(method, url, data, timeout):
+        calls.append(data)
+        return LOST
+
+    nav = A3UNavAdapter(rpc_client=AimDKRpcClient(transport=send))
+    assert nav.navigate_to_goal(2, 201) == (True, "")
+    pending = nav.get_pending_unknown_nav()
+    args = _clearance(pending["event_id"])
+    assert nav.acknowledge_unknown_submission_cleared(**{**args, "evidence": evidence}) is False
+    assert not nav.health_check() and not nav.resume_task("31")
+    assert nav.navigate_to_goal(2, 202) == (True, "")
+    assert nav.navigate_to_pose2d(2, 1.5, -2, 0) == (True, "")
+    assert nav.get_pending_unknown_nav() == pending
+    assert nav.acknowledge_unknown_submission_cleared(**args) is True
+    assert nav.acknowledge_unknown_submission_cleared(**args) is False
+    assert len(calls) == 1 and calls[0]["target_id"] == 201
+
+
+@pytest.mark.parametrize("operator", [
+    " anonymous ", "UNKNOWN_OPERATOR", "Dashboard_Operator", "system", "guest", "auto",
+    "\u200b", "staff_01\nadmin", "staff_01\x00",
+])
+def test_nav_clearance_rejects_placeholder_or_invisible_identity(operator):
+    nav = A3UNavAdapter(rpc_client=AimDKRpcClient(transport=lambda *_: LOST))
+    assert nav.navigate_to_goal(2, 201) == (True, "")
+    pending = nav.get_pending_unknown_nav()
+    args = _clearance(pending["event_id"])
+    args["operator_id"] = operator
+    assert not nav.acknowledge_unknown_submission_cleared(**args)
+    assert nav.get_pending_unknown_nav() == pending
+
+
+@pytest.mark.parametrize("evidence", [
+    "已核实设备停止", " 现场确认旧导航已停稳。 ", "人工核实导航任务未受理",
+    "已确认机器人已停止", "现场核实目标201已停止", "模拟核实缺号任务已停止",
+    "模拟核实201已停止", "现场核实导航已停止",
+])
+def test_nav_clearance_explicit_outcome(evidence):
+    nav = A3UNavAdapter(rpc_client=AimDKRpcClient(transport=lambda *_: LOST))
+    assert nav.navigate_to_goal(2, 201) == (True, "")
+    args = _clearance(nav.get_pending_unknown_nav()["event_id"])
+    args["evidence"] = evidence
+    assert nav.acknowledge_unknown_submission_cleared(**args) is True
+    assert nav.get_pending_unknown_nav() is None
+
+
+def test_nav_clearance_simulation_note_rejected_on_standard_client(monkeypatch):
+    client = AimDKRpcClient()
+    monkeypatch.setattr(client, "post_json", lambda *_: LOST)
+    nav = A3UNavAdapter(rpc_client=client)
+    assert nav.navigate_to_goal(2, 201) == (True, "")
+    args = _clearance(nav.get_pending_unknown_nav()["event_id"])
+    args["evidence"] = "模拟核实缺号任务已停止"
+    assert nav.acknowledge_unknown_submission_cleared(**args) is False
+    args["evidence"] = "现场核实缺号任务已停止"
+    assert nav.acknowledge_unknown_submission_cleared(**args) is True
+
+
+@pytest.mark.parametrize("pose", [False, True])
+def test_nav_clearance_old_target_cannot_clear_replaced_event(pose):
+    nav = A3UNavAdapter(rpc_client=AimDKRpcClient(transport=lambda *_: LOST))
+    assert nav.navigate_to_goal(2, 201) == (True, "")
+    args = _clearance(nav.get_pending_unknown_nav()["event_id"])
+    args["evidence"] = "现场确认目标201已停止"
+    assert nav.acknowledge_unknown_submission_cleared(**args)
+    if pose:
+        assert nav.navigate_to_pose2d(2, 1, -2, 0.5) == (True, "")
+    else:
+        assert nav.navigate_to_goal(2, 203) == (True, "")
+    pending = nav.get_pending_unknown_nav()
+    assert not nav.acknowledge_unknown_submission_cleared(**args)
+    args["event_id"] = pending["event_id"]
+    assert not nav.acknowledge_unknown_submission_cleared(**args)
+    assert nav.get_pending_unknown_nav() == pending
+    args["evidence"] = "现场确认导航任务已停止" if pose else "现场确认目标203已停止"
+    assert nav.acknowledge_unknown_submission_cleared(**args)
+
+
+def test_nav_clearance_same_target_still_requires_current_event():
+    nav = A3UNavAdapter(rpc_client=AimDKRpcClient(transport=lambda *_: LOST))
+    assert nav.navigate_to_goal(2, 201) == (True, "")
+    args = _clearance(nav.get_pending_unknown_nav()["event_id"])
+    args["evidence"] = "现场确认目标201已停止"
+    assert nav.acknowledge_unknown_submission_cleared(**args)
+    assert nav.navigate_to_goal(2, 201) == (True, "")
+    second = nav.get_pending_unknown_nav()
+    assert second["event_id"] != args["event_id"]
+    assert not nav.acknowledge_unknown_submission_cleared(**args)
+    assert nav.get_pending_unknown_nav() == second
+    assert not nav.health_check() and not nav.resume_task("31")
+
+
+def test_nav_clearance_racing_invalid_evidence_cannot_win():
+    nav = A3UNavAdapter(rpc_client=AimDKRpcClient(transport=lambda *_: LOST))
+    assert nav.navigate_to_goal(2, 201) == (True, "")
+    args = _clearance(nav.get_pending_unknown_nav()["event_id"])
+    barrier = threading.Barrier(2)
+
+    def clear(note):
+        barrier.wait(2)
+        return nav.acknowledge_unknown_submission_cleared(**{**args, "evidence": note})
+
+    with ThreadPoolExecutor(2) as pool:
+        invalid = pool.submit(clear, "尚未确认设备是否停止")
+        valid = pool.submit(clear, "已核实设备停止")
+        assert invalid.result(3) is False
+        assert valid.result(3) is True
+    assert nav.get_pending_unknown_nav() is None
+
+
+def test_nav_clearance_atomic_and_requires_new_health():
+    calls = []
+    clock = [0.0]
+
+    def send(method, url, data, timeout):
+        calls.append(data.get("target_id"))
+        if "target_id" not in data:
+            return RpcResponse(True, 200, {"state": "PncServiceState_IDLE"})
+        if data["target_id"] == 201:
+            return LOST
+        return RpcResponse(True, 200, {**OK.data, "task_id": 9001})
+
+    nav = A3UNavAdapter(rpc_client=AimDKRpcClient(transport=send), monotonic_fn=lambda: clock[0])
+    assert nav.health_check()
+    assert nav.navigate_to_goal(2, 201) == (True, "")
+    args = _clearance(nav.get_pending_unknown_nav()["event_id"])
+    barrier = threading.Barrier(2)
+
+    def clear():
+        barrier.wait(2)
+        return nav.acknowledge_unknown_submission_cleared(**args)
+
+    with ThreadPoolExecutor(2) as pool:
+        futures = [pool.submit(clear) for _ in range(2)]
+        assert sorted(f.result(3) for f in futures) == [False, True]
+    assert not nav.health_check()
+    clock[0] = 1.25
+    assert nav.health_check()
+    assert nav.navigate_to_goal(2, 202) == (True, "9001")
+    assert calls == [None, 201, None, 202]
+
+
+def test_nav_clearance_cannot_override_unsettled_cancel():
+    replies = iter([LOST, LOST, RpcResponse(True, 200, {**OK.data, "task_id": 31})])
+    nav = A3UNavAdapter(rpc_client=AimDKRpcClient(transport=lambda *_: next(replies)))
+    assert nav.navigate_to_goal(2, 201) == (True, "")
+    pending = nav.get_pending_unknown_nav()
+    args = _clearance(pending["event_id"])
+    assert not nav.cancel_task("31")
+    assert not nav.acknowledge_unknown_submission_cleared(**args)
+    assert nav.get_pending_unknown_nav() == pending
+    assert nav.cancel_task("31")
+    assert nav.get_pending_unknown_nav() == pending
+    assert nav.acknowledge_unknown_submission_cleared(**args)
+
+
+def test_nav_clearance_ignores_earlier_health_reply():
+    entered, resume = threading.Event(), threading.Event()
+
+    def send(method, url, data, timeout):
+        if "target_id" in data:
+            return LOST
+        entered.set()
+        assert resume.wait(5)
+        return RpcResponse(True, 200, {"state": "PncServiceState_IDLE"})
+
+    nav = A3UNavAdapter(rpc_client=AimDKRpcClient(transport=send), monotonic_fn=lambda: 0)
+    with ThreadPoolExecutor(1) as pool:
+        old = pool.submit(nav.health_check)
+        try:
+            assert entered.wait(2)
+            assert nav.navigate_to_goal(2, 201) == (True, "")
+            args = _clearance(nav.get_pending_unknown_nav()["event_id"])
+            assert nav.acknowledge_unknown_submission_cleared(**args)
+        finally:
+            resume.set()
+        assert old.result(2) is False
+    assert nav.health_check() is False
+
+
+def test_release_failure_requires_an_actual_latch():
+    d = Device()
+    assert not d.port.release_software_estop()
+    assert d.port.software_estop_release_failed is False
+    assert d.port.trigger_software_estop()
+    d.port.update_ros_emergency_state(EmergencyState(wireless_emergency_stop=True))
+    assert not d.port.release_software_estop()
+    assert d.port.software_estop_release_failed is True
+    assert (0, False) not in d.calls
+
+
+def test_invalid_alarm_cannot_confirm_pending_release():
+    d = Device()
+    assert d.port.trigger_software_estop()
+    assert d.port.release_software_estop()
+    with pytest.raises(ValueError, match="tray_limit_alarm"):
+        d.port.update_ros_emergency_payload({**_CLEAR_FRAME, "tray_limit_alarm": 0})
+    assert d.port.software_estop_release_pending is True
+    assert d.port.get_emergency_state().software_emergency_stop
+    d.port.update_ros_emergency_payload(_CLEAR_FRAME)
+    assert d.port.software_estop_release_pending is False
+    assert not d.port.get_emergency_state().is_triggered
+
+
+_ROS_ALARMS = (
+    "front_left_tof_alarm", "front_right_tof_alarm", "right_front_tof_alarm",
+    "right_back_tof_alarm", "back_tof_alarm", "left_back_tof_alarm", "left_front_tof_alarm",
+    "left_front_sensor_alarm", "right_front_sensor_alarm", "left_sensor_alarm",
+    "right_sensor_alarm", "left_back_sensor_alarm", "right_back_sensor_alarm",
+    "lift_upper_limit_alarm", "lift_lower_limit_alarm", "tray_limit_alarm",
+)
+_CLEAR_FRAME = {
+    "wired_emergency_stop": False,
+    "wireless_emergency_stop": False,
+    "software_emergency_stop": False,
+}
+
+
+@pytest.mark.parametrize("stop", tuple(_CLEAR_FRAME))
+@pytest.mark.parametrize("alarm", _ROS_ALARMS)
+@pytest.mark.parametrize("bad", [0, "false", None], ids=["integer", "string", "null"])
+def test_mixed_ros_stop_survives_invalid_alarm(stop, alarm, bad):
+    """3 × 16 × 3，每组独立验证直接解码与订阅回调，不能复用已锁存的实例。"""
+    data = {**_CLEAR_FRAME, stop: True, alarm: bad}
+    for subscribed in (False, True):
+        d = Device()
+        d.port.update_ros_emergency_payload(_CLEAR_FRAME)
+        before = d.port.get_safety_snapshot()
+        assert before.healthy and not before.emergency_state.is_triggered
+        if subscribed:
+            Ros2EmergencySubscriber(d.port, decoder=lambda msg: msg)._on_message({"data": data})
+        else:
+            with pytest.raises(ValueError, match=alarm):
+                d.port.update_ros_emergency_payload(data)
+        after = d.port.peek_safety_snapshot()
+        assert after.risk_version == before.risk_version + 1
+        assert after.snapshot_seq > before.snapshot_seq
+        assert [key for key in _CLEAR_FRAME if getattr(after.emergency_state, key)] == [stop]
+        assert after.emergency_state.is_triggered
+        assert bool(after.hw_event_id) == (stop != "software_emergency_stop")
+        d.port.update_ros_emergency_payload(_CLEAR_FRAME)
+        assert d.port.get_emergency_state().is_triggered
+        assert d.calls == [(0, "HDS")]
+
+
+def _mixed_stop(port, stop):
+    data = {**_CLEAR_FRAME, stop: True, "tray_limit_alarm": 0}
+    Ros2EmergencySubscriber(port, decoder=lambda msg: msg)._on_message(data)
+
+
+@pytest.mark.parametrize("stop", tuple(_CLEAR_FRAME))
+@pytest.mark.parametrize("confirm", ["ros", "hds"])
+def test_mixed_ros_stop_revokes_accepted_release(stop, confirm):
+    d = Device()
+    assert d.port.trigger_software_estop()
+    assert d.port.release_software_estop()
+    assert d.port.software_estop_release_pending
+    _mixed_stop(d.port, stop)
+    assert not d.port.software_estop_release_pending
+    assert d.port.software_estop_release_failed is (stop != "software_emergency_stop")
+    if confirm == "ros":
+        d.port.update_ros_emergency_payload(_CLEAR_FRAME)
+    else:
+        d.now = 6
+        d.port.get_active_alerts()
+    snap = d.port.peek_safety_snapshot()
+    assert snap.emergency_state.software_emergency_stop
+    assert bool(snap.hw_event_id) == (stop != "software_emergency_stop")
+    assert [v for _, v in d.calls if type(v) is bool] == [True, False]
+    if snap.hw_event_id:
+        assert not d.port.release_software_estop()
+        assert d.port.acknowledge_hardware_estop(snap.hw_event_id)
+    assert d.port.release_software_estop()
+    d.port.update_ros_emergency_payload(_CLEAR_FRAME)
+    assert not d.port.get_emergency_state().is_triggered
+
+
+@pytest.mark.parametrize("stop", tuple(_CLEAR_FRAME))
+@pytest.mark.parametrize("sent", [False, True])
+def test_mixed_ros_stop_preempts_release(monkeypatch, stop, sent):
+    d = Device()
+    assert d.port.trigger_software_estop()
+    if sent:
+        d.block = False
+    else:
+        original = d.port._send_estop_command
+
+        def wait_before_send(enabled):
+            if not enabled:
+                d.entered.set()
+                assert d.resume.wait(5)
+            return original(enabled)
+
+        monkeypatch.setattr(d.port, "_send_estop_command", wait_before_send)
+    with ThreadPoolExecutor(2) as pool:
+        release = pool.submit(d.port.release_software_estop)
+        try:
+            assert d.entered.wait(2)
+            pool.submit(_mixed_stop, d.port, stop).result(2)
+            assert getattr(d.port.peek_safety_snapshot().emergency_state, stop)
+        finally:
+            d.resume.set()
+        assert release.result(2) is False
+    assert [v for _, v in d.calls if type(v) is bool] == ([True, False, True] if sent else [True])
+    d.port.update_ros_emergency_payload(_CLEAR_FRAME)
+    assert not d.port.software_estop_release_pending
+    assert d.port.get_emergency_state().software_emergency_stop
+
+
+@pytest.mark.parametrize("phase", ["preflight", "rpc", "accepted"])
+def test_mixed_ros_stop_repeated_high_invalidates_release(monkeypatch, phase):
+    d = Device()
+    active = {**_CLEAR_FRAME, "software_emergency_stop": True}
+    d.port.update_ros_emergency_payload(active)
+    version = d.port.peek_safety_snapshot().risk_version
+    if phase == "accepted":
+        assert d.port.release_software_estop()
+        _mixed_stop(d.port, "software_emergency_stop")
+    else:
+        if phase == "preflight":
+            original = d.port.get_active_alerts
+
+            def during_check():
+                result = original()
+                _mixed_stop(d.port, "software_emergency_stop")
+                return result
+
+            monkeypatch.setattr(d.port, "get_active_alerts", during_check)
+        else:
+            original = d.port._send_estop_command
+
+            def during_send(enabled):
+                result = original(enabled)
+                if not enabled:
+                    _mixed_stop(d.port, "software_emergency_stop")
+                return result
+
+            monkeypatch.setattr(d.port, "_send_estop_command", during_send)
+        assert not d.port.release_software_estop()
+    assert not d.port.software_estop_release_pending
+    assert d.port.software_estop_release_failed
+    assert d.port.peek_safety_snapshot().risk_version == version
+    d.port.update_ros_emergency_payload(_CLEAR_FRAME)
+    assert d.port.peek_safety_snapshot().emergency_state.software_emergency_stop
+    flags = [v for _, v in d.calls if type(v) is bool]
+    assert flags == {"preflight": [], "rpc": [False, True], "accepted": [False]}[phase]
+
+
+@pytest.mark.parametrize("stop", tuple(_CLEAR_FRAME))
+def test_mixed_ros_stop_rejects_pre_stop_clear_frame_after_decode(stop):
+    d = Device()
+    assert d.port.trigger_software_estop() and d.port.release_software_estop()
+    receipt = d.port._ros_receipt()
+    d.now = 1
+    _mixed_stop(d.port, stop)
+    d.port.update_ros_emergency_payload(_CLEAR_FRAME, _receipt=receipt)
+    snap = d.port.peek_safety_snapshot()
+    assert getattr(snap.emergency_state, stop)
+    assert not d.port.software_estop_release_pending
+    assert snap.emergency_state.software_emergency_stop
+
+
+def test_mixed_ros_stop_rejects_non_boolean_stop_bits_without_creating_risk():
+    d = Device()
+    assert d.port.health_check()
+    before = d.port.peek_safety_snapshot()
+    with pytest.raises(ValueError):
+        d.port.update_ros_emergency_payload({
+            "wired_emergency_stop": 1, "wireless_emergency_stop": "true",
+            "software_emergency_stop": [True], "left_sensor_alarm": True,
+        })
+    assert d.port.peek_safety_snapshot() == before
+
+
+def test_mixed_ros_stop_preserves_other_channels_without_refreshing_old_frame():
+    d = Device()
+    d.port.update_ros_emergency_payload({
+        **_CLEAR_FRAME, "wired_emergency_stop": True, "lift_upper_limit_alarm": True,
+    })
+    old_event = d.port.pending_hardware_estop_id
+    d.now = 4
+    _mixed_stop(d.port, "wireless_emergency_stop")
+    snap = d.port.peek_safety_snapshot()
+    assert snap.hw_event_id and snap.hw_event_id != old_event
+    assert snap.emergency_state.wired_emergency_stop
+    assert snap.emergency_state.wireless_emergency_stop
+    assert snap.emergency_state.active_ancillary_alarms == ("lift_upper_limit_alarm",)
+    _mixed_stop(d.port, "wireless_emergency_stop")
+    assert d.port.peek_safety_snapshot().risk_version == snap.risk_version
+    assert not d.port.acknowledge_hardware_estop(old_event)
+    d.now = 6
+    current = d.port.get_emergency_state()
+    assert current.wireless_emergency_stop and not current.wired_emergency_stop
+    assert current.active_ancillary_alarms == ()
+    assert d.port.pending_hardware_estop_id == snap.hw_event_id
+
+
+@pytest.mark.parametrize("other", [None, 1, "true"])
+def test_mixed_ros_stop_preserves_only_literal_positive_bits(other):
+    d = Device()
+    data = {"wired_emergency_stop": True, "software_emergency_stop": True}
+    if other is not None:
+        data["wireless_emergency_stop"] = other
+    with pytest.raises(ValueError):
+        d.port.update_ros_emergency_payload(data)
+    snap = d.port.peek_safety_snapshot()
+    assert snap.hw_event_id and snap.risk_version == 2
+    state = snap.emergency_state
+    assert state.wired_emergency_stop and state.software_emergency_stop
+    assert not state.wireless_emergency_stop
+    assert not d.port.release_software_estop()
+
+
+def test_mixed_ros_stop_late_decode_cannot_clear_newer_risk():
+    d = Device()
+
+    def decode(msg):
+        d.entered.set()
+        assert d.resume.wait(5)
+        return msg
+
+    sub = Ros2EmergencySubscriber(d.port, decoder=decode)
+    delayed = {**_CLEAR_FRAME, "wireless_emergency_stop": True, "tray_limit_alarm": 0}
+    with ThreadPoolExecutor(1) as pool:
+        old = pool.submit(sub._on_message, delayed)
+        try:
+            assert d.entered.wait(2)
+            d.now = 1
+            d.port.update_ros_emergency_payload({
+                **_CLEAR_FRAME, "wired_emergency_stop": True, "left_sensor_alarm": True,
+            })
+        finally:
+            d.resume.set()
+        old.result(2)
+    snap = d.port.peek_safety_snapshot()
+    assert snap.risk_version == 2
+    assert snap.emergency_state.wired_emergency_stop
+    assert snap.emergency_state.wireless_emergency_stop
+    assert snap.emergency_state.active_ancillary_alarms == ("left_sensor_alarm",)
+    d.now = 5.5
+    state = d.port.get_emergency_state()
+    assert state.wired_emergency_stop and not state.wireless_emergency_stop
+
+
+@pytest.mark.parametrize("field", _ROS_ALARMS)
+def test_ros_alarm_isolated_and_strict(field):
+    d = Device()
+    decode = d.port.update_ros_emergency_payload
+    single = decode({"data": {**_CLEAR_FRAME, field: True}})
+    assert single.active_ancillary_alarms == (field,)
+    assert not single.is_triggered
+    assert all(single.model_dump()[key] is (key == field) for key in _ROS_ALARMS)
+    assert decode({**_CLEAR_FRAME, field: False}).active_ancillary_alarms == ()
+    decode({**_CLEAR_FRAME, field: True, "wired_emergency_stop": True})
+    for bad in (0, 1, "false", None, [], {}):
+        with pytest.raises(ValueError, match=field):
+            decode({"data": {**_CLEAR_FRAME, field: bad}})
+        observed = d.port.get_emergency_state()
+        assert observed.wired_emergency_stop is True
+        assert observed.active_ancillary_alarms == (field,)
+    assert d.calls == []
+
+
+def test_ros_alarms_preserved_during_latch_and_cleared_on_legacy_frame():
+    d = Device()
+    assert d.port.trigger_software_estop()
+    frame = {**_CLEAR_FRAME, **dict.fromkeys(_ROS_ALARMS, True)}
+    decoded = d.port.update_ros_emergency_payload(frame)
+    assert not decoded.is_triggered and decoded.active_ancillary_alarms == _ROS_ALARMS
+    decoded.tray_limit_alarm = False
+    observed = d.port.get_emergency_state()
+    assert observed.software_emergency_stop and observed.active_ancillary_alarms == _ROS_ALARMS
+    assert d.port.peek_safety_snapshot().emergency_state.active_ancillary_alarms == _ROS_ALARMS
+    assert d.port.update_ros_emergency_payload(_CLEAR_FRAME).active_ancillary_alarms == ()
+    assert d.port.get_emergency_state().software_emergency_stop
 
 
 @pytest.mark.parametrize("cause", ["supervisor", "expired", "green", "valid"])
@@ -975,8 +1623,6 @@ def test_two_outages_have_distinct_ordered_ids():
 
 @pytest.mark.parametrize("phase", ["before_ack", "expired"])
 def test_delayed_decoder_cannot_prove_release(phase):
-    from adapters import Ros2EmergencySubscriber
-
     d = Device()
     assert d.port.trigger_software_estop()
     assert d.port.health_check()
