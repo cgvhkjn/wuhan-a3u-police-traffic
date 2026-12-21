@@ -30,6 +30,8 @@ class Frame:
     timestamp_ms: int
     image: object | None = None
     source: str = "mock"
+    # 支持检测断流的采集端可随帧标记恢复前后的会话。
+    stream_generation: int | None = None
 
 
 @dataclass(frozen=True)

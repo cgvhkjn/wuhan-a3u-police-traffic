@@ -109,10 +109,13 @@ def _service(scene=SCENE, **kwargs):
 
 @pytest.mark.parametrize("change", [{"source_site_id": "B"}, {"min_confidence": 0.8}])
 def test_wrong_site_or_calibration_rejected_without_touching_either_service(change):
-    source = _service()
+    def clock():
+        return 100_000
+
+    source = _service(clock_ms_fn=clock)
     source.process_frame(Frame(99_967))
     source.process_frame(Frame(100_000))
-    destination = _service(replace(SCENE, **change))
+    destination = _service(replace(SCENE, **change), clock_ms_fn=clock)
     for name in ("flow", "judger"):
         value = getattr(source, name)
         previous = getattr(destination, name)

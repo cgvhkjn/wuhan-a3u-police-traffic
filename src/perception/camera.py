@@ -93,6 +93,7 @@ class ROS2TopicFrameSource:
         self._context_registered = False
         self._latest: Frame | None = None
         self._last_rx_monotonic: float | None = None
+        self._stream_generation = 0
         self._ready_since_monotonic: float | None = None
         self._lock = threading.Lock()
         self._operation_lock = threading.RLock()
@@ -166,8 +167,19 @@ class ROS2TopicFrameSource:
         else:
             ts_ms = int(time.time() * 1000)
         with self._lock:
-            self._latest = Frame(timestamp_ms=ts_ms, image=msg, source=self.topic)
-            self._last_rx_monotonic = time.monotonic()
+            now = time.monotonic()
+            if (
+                self._last_rx_monotonic is not None
+                and now - self._last_rx_monotonic > self.stream_timeout_sec
+            ):
+                self._stream_generation += 1
+            self._latest = Frame(
+                timestamp_ms=ts_ms,
+                image=msg,
+                source=self.topic,
+                stream_generation=self._stream_generation,
+            )
+            self._last_rx_monotonic = now
 
     def next_frame(self) -> Frame | None:
         """驱动一次回调并返回自上次调用以来的新帧；无新帧返回 None。"""
@@ -231,6 +243,8 @@ class ROS2TopicFrameSource:
             self._subscription = None
             self._node = None
             self._latest = None
+            if self._last_rx_monotonic is not None:
+                self._stream_generation += 1
             self._last_rx_monotonic = None
             self._ready_since_monotonic = None
             self._context_registered = False

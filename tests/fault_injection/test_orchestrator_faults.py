@@ -1501,10 +1501,11 @@ def test_p2_contract_validation_and_vision_dedup_pruning():
     assert len(orch._recent_vision_keys) == 200
 
 
-def test_v03_timing_plan_intersection_ownership_rejects_mismatch(monkeypatch):
+def test_v03_timing_plan_intersection_ownership_rejects_mismatch():
     """V03 路口归属：方案库声明 jiangan_sim_t_junction_01 时，传入 outside_qa_99 必须降级转人工；同路口对照正常推荐。"""
     from orchestrator.config_loader import load_offline_timing_plans
     from perception.timing import OfflineTimingAdvisor
+    from tests.fakes.in_memory_ports import FakePerceptionPort
 
     plans = load_offline_timing_plans(REPO_ROOT / "configs" / "traffic_timing_plans_template.yaml")
     assert all(p.intersection_id == "jiangan_sim_t_junction_01" for p in plans)
@@ -1512,11 +1513,7 @@ def test_v03_timing_plan_intersection_ownership_rejects_mismatch(monkeypatch):
     orch, ports = _make_orch()
     orch._timing_advisor = OfflineTimingAdvisor()
     orch._timing_plans = plans
-    monkeypatch.setattr(time, "time", lambda: 60.5)
-    perception = ports["perception"]
-    perception.snapshot = perception.snapshot.model_copy(
-        update={"timestamp_ms": 60_000, "source_site_id": orch.config.site_id}
-    )
+    orch._perception = FakePerceptionPort()
 
     # 1. 错配路口 outside_qa_99 -> 降级 NO_VALID_DATA 转人工，不输出 PLAN_OFF_PEAK
     rec_bad = orch.handle_traffic_timing_step(

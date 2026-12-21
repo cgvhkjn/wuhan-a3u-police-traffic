@@ -29,6 +29,9 @@ from .types import Detection, Frame
 
 # 8 小时压测内存有界化：待取事件队列上限（满时丢弃最旧）。
 MAX_EVENT_QUEUE = 2048
+# 跨组契约 V2.3。视觉事件和车流快照采用不同的时效。
+MAX_VISION_EVENT_AGE_MS = 10_000
+MAX_VISION_EVENT_FUTURE_SKEW_MS = 1_000
 
 
 def _filter_by_confidence(
@@ -58,6 +61,7 @@ class PerceptionService(OfflineTimingAdvisor):
         self._lock = threading.RLock()
         self._component_owner = object()
         self._capture_generation = 0
+        self._stream_generation: int | None = None
         self.source = source or MockFrameSource()
         self.detector = detector or MockDetector()
 
@@ -76,6 +80,7 @@ class PerceptionService(OfflineTimingAdvisor):
         self.auto_step_on_poll = auto_step_on_poll
         self._queue: deque[VisionEvent] = deque(maxlen=MAX_EVENT_QUEUE)
         self._processing_failed = False
+        self._closed = False
 
     @property
     def scene(self) -> SceneConfig:
@@ -132,10 +137,24 @@ class PerceptionService(OfflineTimingAdvisor):
                 bind_external_tracker(value, self.scene)
             self._tracker = value
 
-    def _record_unstamped_failure(self) -> None:
-        """持服务锁调用。没有有效帧时间戳时，让此前在途的检测结果失效。"""
+    def _invalidate_capture(self) -> None:
+        """持服务锁调用。丢弃已排队的事件，使此前在途的检测结果失效。"""
         self._capture_generation += 1
         self._processing_failed = True
+        self._queue.clear()
+
+    def _now_ms(self) -> int:
+        if self._clock_ms_fn is not None:
+            return self._clock_ms_fn()
+        return int(time.time() * 1000)
+
+    @staticmethod
+    def _is_current_event(event: VisionEvent, now_ms: int) -> bool:
+        return (
+            event.timestamp_ms > 0
+            and -MAX_VISION_EVENT_FUTURE_SKEW_MS <= now_ms - event.timestamp_ms
+            <= MAX_VISION_EVENT_AGE_MS
+        )
 
     def _accept_frame(self, generation: int, timestamp_ms: int) -> bool:
         """持服务锁调用。先核对采集代次，再比较帧时间戳。"""
@@ -151,18 +170,27 @@ class PerceptionService(OfflineTimingAdvisor):
     def process_frame(self, frame: Frame | None = None) -> list[VisionEvent]:
         """允许检测并行执行，在更新轨迹、去重、队列及健康状态前统一核对帧时序。"""
         with self._lock:
+            if self._closed:
+                return []
             if frame is None:
                 try:
                     frame = self.source.next_frame()
                 except Exception:
-                    self._record_unstamped_failure()
+                    self._invalidate_capture()
                     raise
                 if frame is None:
-                    self._record_unstamped_failure()
+                    self._invalidate_capture()
                     return []
+            if frame.stream_generation is not None:
+                if self._stream_generation is not None:
+                    if frame.stream_generation < self._stream_generation:
+                        return []
+                    if frame.stream_generation > self._stream_generation:
+                        self._invalidate_capture()
+                self._stream_generation = frame.stream_generation
             timestamp_ms = frame.timestamp_ms
             if isinstance(timestamp_ms, bool) or not isinstance(timestamp_ms, int):
-                self._record_unstamped_failure()
+                self._invalidate_capture()
                 raise TypeError("frame.timestamp_ms 必须是整数")
             generation = self._capture_generation
 
@@ -174,47 +202,56 @@ class PerceptionService(OfflineTimingAdvisor):
         except Exception:
             with self._lock:
                 if self._accept_frame(generation, timestamp_ms):
-                    self._processing_failed = True
+                    self._invalidate_capture()
             raise
 
         with self._lock:
             if not self._accept_frame(generation, timestamp_ms):
                 return []
-            # 整帧提交成功才解除降级，跟踪、判定或聚合抛错时保留失败标志。
-            self._processing_failed = True
-            tracker = self.tracker
-            if isinstance(tracker, SimpleTracker):
-                pairs = tracker.update_for_scene(self.scene, detected, timestamp_ms)
-            else:
-                pairs = tracker.update(detected, timestamp_ms)
+            try:
+                tracker = self.tracker
+                if isinstance(tracker, SimpleTracker):
+                    pairs = tracker.update_for_scene(self.scene, detected, timestamp_ms)
+                else:
+                    pairs = tracker.update(detected, timestamp_ms)
 
-            lamp: LampPhase | None = None
-            if self.lamp_provider is not None:
-                lamp = self.lamp_provider()
-            if lamp in (None, LampPhase.UNKNOWN, LampPhase.ANY):
-                lamp = lamp_phase_from_detections(detected, self.scene.min_confidence)
+                lamp: LampPhase | None = None
+                if self.lamp_provider is not None:
+                    lamp = self.lamp_provider()
+                if lamp in (None, LampPhase.UNKNOWN, LampPhase.ANY):
+                    lamp = lamp_phase_from_detections(detected, self.scene.min_confidence)
 
-            events = self.judger.judge(timestamp_ms, pairs, detected, lamp)
-            self.flow.update(
-                detected,
-                events,
-                timestamp_ms,
-                pairs=pairs,
-                lamp_phase=lamp,
-            )
-            self._queue.extend(events)
+                events = self.judger.judge(timestamp_ms, pairs, detected, lamp)
+                self.flow.update(
+                    detected,
+                    events,
+                    timestamp_ms,
+                    pairs=pairs,
+                    lamp_phase=lamp,
+                )
+                if events:
+                    now_ms = self._now_ms()
+                    self._queue.extend(
+                        event for event in events if self._is_current_event(event, now_ms)
+                    )
+            except Exception:
+                self._invalidate_capture()
+                raise
             self._processing_failed = False
             return events
 
     def poll_events(self) -> list[VisionEvent]:
-        """编排器按轮询取走事件；取走后队列清空。默认同时推进一帧。"""
+        """编排器取走仍有效的事件，默认先推进一帧。"""
 
         if self.auto_step_on_poll:
             self.process_frame()
         with self._lock:
             out = list(self._queue)
             self._queue.clear()
-            return out
+            if not out:
+                return []
+            now_ms = self._now_ms()
+            return [event for event in out if self._is_current_event(event, now_ms)]
 
     def get_flow_snapshot(
         self, intersection_id: str, period_label: str
@@ -229,11 +266,7 @@ class PerceptionService(OfflineTimingAdvisor):
                 )
             # 源降级或无帧时返回"无效快照"（timestamp_ms=0），供下游
             # recommend_plan 识别并拒绝输出正常建议与效果估计。
-            now_ms = (
-                self._clock_ms_fn()
-                if self._clock_ms_fn is not None
-                else int(time.time() * 1000)
-            )
+            now_ms = self._now_ms()
             frame_age_ms = now_ms - snapshot.timestamp_ms
             if (
                 snapshot.timestamp_ms <= 0
@@ -265,9 +298,19 @@ class PerceptionService(OfflineTimingAdvisor):
         )
 
     def health_check(self) -> bool:
-        source_ok = getattr(self.source, "health_check", lambda: True)()
-        detector_ok = getattr(self.detector, "health_check", lambda: True)()
-        return bool(source_ok and detector_ok)
+        with self._lock:
+            if self._closed:
+                return False
+            try:
+                source_ok = getattr(self.source, "health_check", lambda: True)()
+                detector_ok = getattr(self.detector, "health_check", lambda: True)()
+            except Exception:
+                self._invalidate_capture()
+                raise
+            ok = bool(source_ok and detector_ok)
+            if not ok:
+                self._invalidate_capture()
+            return ok
 
     def _safe_health_check(self) -> bool:
         try:
@@ -276,8 +319,13 @@ class PerceptionService(OfflineTimingAdvisor):
             return False
 
     def close(self) -> None:
-        """释放帧源（如 ROS 2 节点）；编排器停机时调用。"""
+        """停用本标定服务并释放帧源。换站时关闭旧实例，再装配新实例。"""
 
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._invalidate_capture()
         close = getattr(self.source, "close", None)
         if callable(close):
             close()

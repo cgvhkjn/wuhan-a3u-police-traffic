@@ -636,6 +636,7 @@ def test_pipeline_end_to_end_emits_real_events():
         detector=MockDetector([Detection("car", (95, 105, 105, 115), 0.9)]),
         tracker=SimpleTracker(),
         lamp_provider=lambda: LampPhase.RED,
+        clock_ms_fn=lambda: 3_000,
     )
     emitted = []
     for _ in range(3):

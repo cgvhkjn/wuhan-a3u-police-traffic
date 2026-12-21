@@ -33,7 +33,17 @@ orchestrator = build_orchestrator_from_files(
 `PerceptionService(auto_step_on_poll=True)`（默认）会在每次 `poll_events()` 时自动
 推进一帧相机采集。若外部已有独立采集循环，显式传 `auto_step_on_poll=False` 并
 自行调用 `process_frame()`，避免重复推进。`_queue`、`flow` 由 `RLock` 保护，
-事件队列用有界 `deque(maxlen=2048)`，停机时调用 `close()` 释放 ROS 2 节点。
+事件队列用有界 `deque(maxlen=2048)`。停机或换站时调用原服务的
+`close()`，释放帧源并清空原站待取事件。新站须使用绑定新标定的服务。
+
+视觉事件与帧使用同源的整数毫秒时间戳。按跨组契约 V2.3，
+进入队列及 `poll_events()` 取出前均校验 `timestamp_ms > 0`、
+滞后 `≤ 10,000 ms`、超前 `≤ 1,000 ms`，编排消费前再次校验并负责审计。
+感知健康检查或取帧、处理失败会清空此前的事件队列并作废在途旧结果，
+成功处理新帧后才能重新积累事件。ROS 2 帧源按实际接收间隔识别断流，
+即使健康检查先收到恢复帧，处理该帧前也会丢弃旧积压。
+`process_frame()` 的返回值仍供离线检测评估，
+业务消费者通过 `poll_events()` 获取已通过时效校验的事件。
 
 ## 标定、组件交接与帧顺序
 
