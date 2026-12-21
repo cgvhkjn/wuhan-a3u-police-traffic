@@ -139,7 +139,12 @@ def test_missing_port_cannot_pass_offline_startup(hardware):
         assert any(word in str(exc).lower() for word in ("离线", "语音", "offline", "hdu"))
     else:
         report = orch.run_self_check(900, "qa")
-        assert not report.passed and report.checks["offline_capability"] is False
+        assert "offline_capability" in report.checks, (
+            f"{hardware.site_id} 缺少离线端口时，自检缺少 offline_capability 检查项，"
+            f"passed={report.passed}，已有检查项={sorted(report.checks)}"
+        )
+        assert report.passed is False, report.details
+        assert report.checks["offline_capability"] is False, report.details
     assert not rpc.unexpected and not rpc.motion and not rpc.media
 
 
@@ -406,8 +411,14 @@ def test_hdu_routes_require_site_even_with_identical_windows(route, identity):
         else:
             expected = f"queue/call_{REQUEST_ID}.wav" if route == "queue" else DOCS["DOC_A"]
             assert reply.get("name") == expected, reply
-        assert reply.get("site_id") == server.site_id, reply
-        assert reply["request_id"] == REQUEST_ID and reply["purpose"] == payload["purpose"]
+        missing = {"site_id", "request_id", "purpose"} - reply.keys()
+        assert not missing, (
+            f"HDU /{route} 站点 {server.site_id} 回执缺少身份字段 {sorted(missing)}，"
+            f"已有字段={sorted(reply)}"
+        )
+        assert reply["site_id"] == server.site_id
+        assert reply["request_id"] == REQUEST_ID
+        assert reply["purpose"] == payload["purpose"]
     else:
         assert not reply.get("name") and not reply.get("ready") and not rpc.synthesized, reply
 
