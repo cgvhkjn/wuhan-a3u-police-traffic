@@ -385,6 +385,10 @@ class ApprovedKnowledgeBase:
     # ---- 只读属性 ---------------------------------------------------------
 
     @property
+    def site_id(self) -> str | None:
+        return self._site_id
+
+    @property
     def doc_count(self) -> int:
         return len(self._site_docs())
 
@@ -396,10 +400,18 @@ class ApprovedKnowledgeBase:
     def health_check(self) -> bool:
         return self.doc_count > 0
 
+    def site_doc_count(self, site_id: str) -> int:
+        """显式按站点统计可用已审核条目数（对齐 HallKnowledgeSiteCountPort，C01）。"""
+        with site_knowledge_scope(site_id):
+            return self.doc_count
+
+    def site_health_check(self, site_id: str) -> bool:
+        """显式按站点校验正式知识库可用性（C01）。"""
+        return self.site_doc_count(site_id) > 0
+
     def supports_site(self, site_id: str) -> bool:
         """供可信装配方检查本站是否存在可用的审核条目。"""
-        with site_knowledge_scope(site_id):
-            return self.health_check()
+        return self.site_health_check(site_id)
 
     def query_approved_kb_for_site(
         self, req: HallQueryRequest, threshold: float | None, *, site_id: str,
@@ -469,18 +481,40 @@ class ApprovedKnowledgeBase:
                 checklist=doc.checklist,
             )
 
-        return HallQueryResult(
-            answer_text=self._compose_answer(doc),
-            confidence=confidence,
-            matched_doc_ids=matched or [doc.doc_id],
-            selected_doc_id=best_id,
-            checklist_items=list(doc.checklist),
-            needs_human_review=False,
-            fallback_reason="",
-            offline_audio_file=doc.offline_audio_file.strip(),
-        )
+        result_kwargs: dict[str, object] = {
+            "answer_text": self._compose_answer(doc),
+            "confidence": confidence,
+            "matched_doc_ids": matched or [doc.doc_id],
+            "selected_doc_id": best_id,
+            "checklist_items": list(doc.checklist),
+            "needs_human_review": False,
+            "fallback_reason": "",
+            "offline_audio_file": doc.offline_audio_file.strip(),
+        }
+        if "site_id" in HallQueryResult.model_fields:
+            result_kwargs["site_id"] = self._resolved_doc_site(doc)
+        return HallQueryResult(**result_kwargs)  # type: ignore[arg-type]
 
     # ---- 内部工具 ---------------------------------------------------------
+
+    def _resolved_doc_site(self, doc: KnowledgeDoc) -> str:
+        """为真实命中的本站条目返回可信来源站点，绝不用请求站点掩盖错站（C06）。"""
+        requested_site = _request_site.get()
+        if requested_site == "":
+            return ""
+        active_site = self._site_id if requested_site is None else requested_site
+        if active_site:
+            if (
+                active_site in doc.site_ids
+                or "*" in doc.site_ids
+                or (not doc.site_ids and self._allow_unscoped)
+            ):
+                return active_site
+            return ""
+        specific_sites = [s.strip() for s in doc.site_ids if s and s.strip() and s.strip() != "*"]
+        if len(specific_sites) == 1:
+            return specific_sites[0]
+        return ""
 
     def _site_docs(self) -> dict[str, KnowledgeDoc]:
         requested_site = _request_site.get()

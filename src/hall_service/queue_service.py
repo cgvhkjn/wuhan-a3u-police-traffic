@@ -160,6 +160,18 @@ class DualSourceQueueService:
         self.last_error: str = ""
         self._api_ok = True
 
+    @property
+    def recovery_site_id(self) -> str:
+        """当前队列已绑定的恢复站点 ID（未绑定为空串）。"""
+        with self._lock:
+            return self._site_id
+
+    @property
+    def recovery_store(self) -> QueueRecoveryStore | None:
+        """当前队列已绑定的持久化恢复存储实例。"""
+        with self._lock:
+            return self._recovery_store
+
     def bind_recovery_store(self, site_id: str, store: QueueRecoveryStore) -> None:
         """在取票前恢复本站待核对轮次。同一队列实例只服务一个站点。"""
         if not site_id:
@@ -329,8 +341,12 @@ class DualSourceQueueService:
             return self._claim(record, attempt)
 
     def finish_attempt(
-        self, attempt: QueueAttempt, *, retry_reason: RetryReason | None,
-        receipt_confirmed: bool = False, audit_event_id: str | None = None,
+        self,
+        attempt: QueueAttempt,
+        retry_reason: RetryReason | None = None,
+        *,
+        receipt_confirmed: bool = False,
+        audit_event_id: str | None = None,
     ) -> None:
         """按本次已落库回执结算一次，保留已认领票给上层读取。"""
         with self._lock:

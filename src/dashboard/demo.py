@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
-from adapters import SimAudioAdapter, SimSafetyAdapter, build_adapters_from_site_config
+from adapters import SimSafetyAdapter, build_adapters_from_site_config
 from contracts.models import (
     TimingPlanOption,
     TimingRecommendation,
@@ -67,9 +67,13 @@ def build_demo_dashboard(
         raise ValueError("看板演示要求 simulation 和 offline_lan 配置")
     plans = load_offline_timing_plans(config_dir / "traffic_timing_plans_template.yaml")
     adapters = build_adapters_from_site_config(config)
-    # 此替身仅记录播报请求，用来验证离线上下游接线，不输出真实音频。
-    audio = SimAudioAdapter(tts_online=True)
-    safety = SimSafetyAdapter()
+    # C05：复用工厂装配出的共享 HallAudioManifest 音频端口，确保动作与离线语音双受理一致。
+    audio = adapters.audio_port
+    safety = (
+        adapters.safety_port
+        if isinstance(adapters.safety_port, SimSafetyAdapter)
+        else SimSafetyAdapter()
+    )
     kb = load_default_knowledge_base(allow_demo=True, model_dir=model_dir)
     queue = DualSourceQueueService(allowed_windows=[window.window_id for window in config.windows])
     traffic = SyntheticTraffic(config.site_id)

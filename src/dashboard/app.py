@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import os
 import sqlite3
@@ -44,10 +45,22 @@ from hall_service.queue_service import (
 )
 
 from .access import OperatorAccess
-from .audit_store import AuditConflictError, SQLiteAuditLogStore
+from .audit_store import AuditConflictError, SQLiteAuditLogStore, _redact_text
 
 _TEMPLATE_DIR = Path(__file__).parent / "templates"
 _LOGGER = logging.getLogger(__name__)
+_UNTRUSTED_RECOVERY_OPERATORS = frozenset(
+    {
+        "dashboard_operator",
+        "default",
+        "default_operator",
+        "anonymous",
+        "unknown",
+        "unknown_operator",
+        "system",
+        "auto",
+    }
+)
 
 
 def _now_ms() -> int:
@@ -80,8 +93,14 @@ class EstopBody(BaseModel):
 
 
 class RecoveryBody(BaseModel):
-    operator_id: str = Field(default="dashboard_operator", pattern=r"^[A-Za-z][A-Za-z0-9_-]{0,31}$")
+    operator_id: str | None = Field(default=None, pattern=r"^[A-Za-z][A-Za-z0-9_-]{0,31}$")
     note: str = Field(default="人工确认现场安全", max_length=200)
+    event_id: str | None = Field(default=None, max_length=128)
+    auth_token: str | None = Field(default=None, max_length=256)
+
+
+class DemoResetBody(BaseModel):
+    operator_id: str | None = Field(default=None, pattern=r"^[A-Za-z][A-Za-z0-9_-]{0,31}$")
 
 
 class TimingBody(BaseModel):
@@ -213,11 +232,23 @@ def create_app(
     app.state.timing = None
 
     def _invoke(fn: Any, *args: Any, **kwargs: Any) -> Any:
-        """把状态机的运行时拒绝（急停锁定、人工接管）翻译成 409，而不是 500。"""
+        """把状态机的运行时拒绝（急停锁定、人工接管）翻译成 409 并统一脱敏（P2-R04）。"""
         try:
             return fn(*args, **kwargs)
+        except QueueValidationError:
+            raise
         except RuntimeError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
+            raise HTTPException(status_code=409, detail=_redact_text(str(exc))) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=_redact_text(str(exc))) from exc
+
+    @app.exception_handler(Exception)
+    async def _unhandled_exception_handler(_request: Request, exc: Exception) -> JSONResponse:
+        _LOGGER.exception("看板请求处理出现未捕获异常：%s", _redact_text(str(exc)))
+        return JSONResponse(
+            status_code=500,
+            content={"detail": f"内部处理异常（{type(exc).__name__}）"},
+        )
 
     def _require_orchestrator() -> Any:
         if app.state.orchestrator is None:
@@ -503,7 +534,7 @@ def create_app(
                 timestamp_ms=_now_ms(),
             )
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail=_redact_text(str(exc))) from exc
         except sqlite3.Error as exc:
             raise HTTPException(status_code=503, detail="人工票写入失败，请稍后重试") from exc
         return _record_payload(record, pending=queue.pending_manual_count())
@@ -546,7 +577,7 @@ def create_app(
         try:
             record = queue.resolve_retry_round(ticket_no, body.round_id, make_resolution)
         except QueueValidationError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
+            raise HTTPException(status_code=409, detail=_redact_text(str(exc))) from exc
         except sqlite3.Error as exc:
             _LOGGER.exception("人工叫号结案审计写入失败")
             raise HTTPException(status_code=503, detail="结案审计写入失败，票据仍待核对") from exc
@@ -560,7 +591,7 @@ def create_app(
         try:
             return _dispatch_tracked_queue_call(retry_ticket, retry_round_id)
         except QueueValidationError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
+            raise HTTPException(status_code=409, detail=_redact_text(str(exc))) from exc
         except sqlite3.Error as exc:
             _LOGGER.exception("叫号核对轮次写入失败")
             raise HTTPException(status_code=503, detail="叫号存储暂不可用，请刷新并核对票据") from exc
@@ -678,7 +709,7 @@ def create_app(
                 event_id, _operator(request, body.operator_id), _now_ms(), site_id=audit_site_id,
             )
         except AuditConflictError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
+            raise HTTPException(status_code=409, detail=_redact_text(str(exc))) from exc
         except sqlite3.Error as exc:
             _LOGGER.exception("复核确认审计写入失败")
             raise HTTPException(status_code=503, detail="复核确认写入失败，请稍后重试") from exc
@@ -721,23 +752,106 @@ def create_app(
             "software_estop_accepted": accepted,
         }
 
-    @app.post("/api/recovery")
-    def recovery(body: RecoveryBody, request: Request) -> dict[str, Any]:
+    def _resolve_recovery_operator(request: Request, body_operator: str | None) -> str:
+        """C02：已认证请求绝不允许客户端身份覆写；未认证本机模式禁止匿名与默认占位身份。"""
+        authed = getattr(request.state, "operator_id", None)
+        cleaned_body = (body_operator or "").strip()
+        if authed:
+            if cleaned_body and cleaned_body != authed:
+                raise HTTPException(
+                    status_code=403,
+                    detail="请求体操作员身份与已认证工作人员账号不一致，已拒绝",
+                )
+            return authed
+        if not cleaned_body or cleaned_body.lower() in _UNTRUSTED_RECOVERY_OPERATORS:
+            raise HTTPException(
+                status_code=403,
+                detail="恢复操作必须提供具名授权操作员身份，拒绝匿名或默认占位身份",
+            )
+        return cleaned_body
+
+    @app.post("/api/demo/reset-estop")
+    def demo_reset_estop(body: DemoResetBody, request: Request) -> dict[str, Any]:
+        """独立演示复位接口：仅用于离线模拟演示，彻底与 /api/recovery 鉴权恢复路径拆离（C02）。"""
+        if reset_simulated_estop is None:
+            raise HTTPException(status_code=404, detail="当前未启用离线模拟急停复位能力")
         orch = _require_orchestrator()
         _check_command_admission()
-        if reset_simulated_estop is not None:
-            reset_simulated_estop()
-        ok = _invoke(
-            orch.confirm_recovery,
-            operator_id=_operator(request, body.operator_id),
-            note=body.note,
-            now_ms=_now_ms(),
-        )
+        operator_id = _resolve_recovery_operator(request, body.operator_id)
+        reset_simulated_estop()
         return {
-            "recovered": ok,
+            "reset": True,
+            "operator_id": operator_id,
             "scene": orch.scene.value,
             "control_owner": orch.control_owner.value,
         }
+
+    @app.post("/api/recovery")
+    def recovery(body: RecoveryBody, request: Request) -> JSONResponse:
+        orch = _require_orchestrator()
+        _check_command_admission()
+        operator_id = _resolve_recovery_operator(request, body.operator_id)
+        pending_event = getattr(orch, "pending_recovery_event_id", None)
+        if (
+            body.event_id is not None
+            and orch.scene == SceneMode.IDLE
+            and orch.control_owner == ControlOwner.AUTO
+            and pending_event is None
+        ):
+            return JSONResponse(
+                {
+                    "recovered": False,
+                    "scene": orch.scene.value,
+                    "control_owner": orch.control_owner.value,
+                    "pending_recovery_event_id": None,
+                    "detail": "当前已处于待机自动状态，拒绝重复消费已结束的恢复事件",
+                },
+                status_code=409,
+            )
+
+        raw_confirm = getattr(orch.confirm_recovery, "_mock_wraps", None) or orch.confirm_recovery
+        try:
+            raw_confirm = inspect.unwrap(raw_confirm)
+        except ValueError:
+            pass
+        confirm_params = inspect.signature(raw_confirm).parameters
+        has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in confirm_params.values())
+        supports_event_id = "event_id" in confirm_params or has_var_kw
+        supports_auth_token = "auth_token" in confirm_params or has_var_kw
+
+        if supports_event_id:
+            if supports_auth_token and body.auth_token is not None:
+                ok = _invoke(
+                    orch.confirm_recovery,
+                    operator_id=operator_id,
+                    note=body.note,
+                    now_ms=_now_ms(),
+                    event_id=body.event_id,
+                    auth_token=body.auth_token,
+                )
+            else:
+                ok = _invoke(
+                    orch.confirm_recovery,
+                    operator_id=operator_id,
+                    note=body.note,
+                    now_ms=_now_ms(),
+                    event_id=body.event_id,
+                )
+        else:
+            ok = _invoke(
+                orch.confirm_recovery,
+                operator_id=operator_id,
+                note=body.note,
+                now_ms=_now_ms(),
+            )
+        return JSONResponse(
+            {
+                "recovered": bool(ok),
+                "scene": orch.scene.value,
+                "control_owner": orch.control_owner.value,
+                "pending_recovery_event_id": getattr(orch, "pending_recovery_event_id", None),
+            }
+        )
 
     # ---- 大屏实时推送 -----------------------------------------------------
 

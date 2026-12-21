@@ -172,6 +172,7 @@
     <h2>安全与人工介入</h2>
     <button class="danger" id="estopBtn" style="width:100%; padding:16px; font-size:16px">发送软件急停请求</button>
     <div class="hint">紧急情况请优先操作设备原生急停。人员在现场确认安全并解除设备急停后方可请求恢复。</div>
+    <button id="demoResetBtn" style="width:100%; margin-top:8px" hidden>复位模拟急停（仅离线演示）</button>
     <button id="recoveryBtn" style="width:100%; margin-top:10px">人工确认现场安全后恢复</button>
     <div class="hint" id="safetyHint">当前状态：-</div>
     <div class="hint" id="safetyFeedback" role="status"></div>
@@ -192,6 +193,8 @@ let hasFrame = false;
 let canOperate = false;
 let canResolve = false;
 let queueRetriesKey = "";
+let pendingRecoveryEventId = null;
+let isSyntheticDemo = false;
 
 function fmtDuration(ms) {
   const s = Math.max(0, Math.round(ms / 1000));
@@ -234,9 +237,13 @@ function renderSnapshot(snap) {
   $("siteInfo").textContent = [snap.mode_label, snap.site_id,
     snap.business_ready ? (snap.mode === "simulation" ? "业务就绪（模拟）" : "业务就绪") : "服务可访问 · 业务未就绪"].filter(Boolean).join("｜");
   setControls(Boolean(snap.orchestrator_bound), snap.business_ready === true);
+  pendingRecoveryEventId = snap.pending_recovery_event_id || null;
+  isSyntheticDemo = snap.synthetic_frame === true;
+  if ($("demoResetBtn")) $("demoResetBtn").hidden = !isSyntheticDemo;
   const readinessReasons = Object.values(snap.readiness_issues || {}).filter(Boolean);
+  const eventHint = pendingRecoveryEventId ? "当前待确认事件：" + pendingRecoveryEventId : "";
   $("safetyHint").textContent = ["当前状态：" + (snap.scene || "-") + " / 控制权 " + (snap.control_owner || "-"),
-    ...readinessReasons].join("｜");
+    eventHint, ...readinessReasons].filter(Boolean).join("｜");
   const metrics = snap.metrics || {};
   $("motionSync").textContent = (snap.active_trace_id ? "活动播报追踪 " + snap.active_trace_id : "无活动播报追踪")
     + "｜语音动作同步时差 P95：" + (metrics.sync_skew_samples ? metrics.sync_skew_p95_ms + " ms" : "暂无样本");
@@ -571,11 +578,28 @@ async function estop() {
   }
 }
 
-async function recovery() {
-  if (!confirm("确认现场安全并请求恢复？")) return;
+async function demoResetEstop() {
+  if (!isSyntheticDemo) return;
+  const operatorId = $("operator").value.trim();
+  if (!operatorId) { $("safetyFeedback").textContent = "复位模拟急停必须填写操作员工号"; return; }
   try {
-    const res = await api("/api/recovery", { method: "POST", body: JSON.stringify({ operator_id: $("operator").value, note: "现场已确认安全" }) });
-    $("safetyFeedback").textContent = res.recovered ? "已恢复，当前场景 " + res.scene : "恢复失败：请先确认现场安全";
+    await api("/api/demo/reset-estop", { method: "POST", body: JSON.stringify({ operator_id: operatorId }) });
+    $("safetyFeedback").textContent = "模拟设备急停已复位，请核对事件号后再点击人工恢复。";
+  } catch (e) {
+    $("safetyFeedback").textContent = "模拟复位失败：" + e.message;
+  }
+}
+
+async function recovery() {
+  const operatorId = $("operator").value.trim();
+  const confirmedEventId = pendingRecoveryEventId;
+  if (!operatorId) { $("safetyFeedback").textContent = "恢复必须填写具名操作员工号"; return; }
+  if (!confirm("确认现场安全并请求恢复？" + (confirmedEventId ? "（事件号：" + confirmedEventId + "）" : ""))) return;
+  try {
+    const payload = { operator_id: operatorId, note: "现场已确认安全" };
+    if (confirmedEventId) payload.event_id = confirmedEventId;
+    const res = await api("/api/recovery", { method: "POST", body: JSON.stringify(payload) });
+    $("safetyFeedback").textContent = res.recovered ? "已恢复，当前场景 " + res.scene : "恢复失败：请先确认现场安全及事件凭据";
   } catch (e) {
     $("safetyFeedback").textContent = "恢复失败：" + e.message;
   }
@@ -602,6 +626,7 @@ $("manualBtn").addEventListener("click", submitManual);
 $("nextBtn").addEventListener("click", callNext);
 $("syncBtn").addEventListener("click", syncNow);
 $("estopBtn").addEventListener("click", estop);
+$("demoResetBtn").addEventListener("click", demoResetEstop);
 $("recoveryBtn").addEventListener("click", recovery);
 $("timingForm").addEventListener("submit", requestTiming);
 $("monitorFrame").addEventListener("load", () => {
