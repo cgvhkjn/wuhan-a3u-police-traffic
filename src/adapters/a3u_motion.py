@@ -176,7 +176,8 @@ class A3UMotionAdapter(MotionApprovalMixin):
         except Exception as exc:
             self._mark_unknown(normalized_id)
             raise MotionUnconfirmedError(normalized_id) from exc
-        if state not in (COMMON_STATE_SUCCESS, "CommonState_FAILED"):
+        # 仅可信回执中的 FAILURE 或兼容拼写 FAILED 表示明确拒绝。
+        if state not in (COMMON_STATE_SUCCESS, "CommonState_FAILURE", "CommonState_FAILED"):
             self._mark_unknown(normalized_id)
             raise MotionUnconfirmedError(normalized_id)
         accepted = state == COMMON_STATE_SUCCESS

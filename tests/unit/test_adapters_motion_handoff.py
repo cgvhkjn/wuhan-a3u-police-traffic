@@ -10,7 +10,7 @@ from adapters import (
     OfflineSpeechAdapter, RpcResponse,
     MotionUnconfirmedError, SimMotionAdapter, build_adapters_from_site_config, rpc_client,
 )
-from contracts.models import SceneMode
+from contracts.models import NavTaskState, SceneMode
 from orchestrator.sync_executor import SyncExecutionReceipt
 from tests.scenarios.helpers import build_scenario_orchestrator
 from tests.unit.test_adapters_offline_admission import RED, SITES, _config
@@ -181,6 +181,62 @@ def test_station_explicit_rejection_is_not_unknown(tmp_path, site):
     assert s.motion.play_motion(decision.receipt.motion_id, 100)
 
 
+@pytest.mark.parametrize("site", SITES)
+def test_station_documented_failure_matches_legacy_rejection(tmp_path, site):
+    outcomes = []
+    for reply in (REJECTED, RpcResponse(True, 200, {"state": "CommonState_FAILURE"})):
+        station = Station(site, tmp_path, reply)
+        result = station.orch.handle_traffic_publicity_step(10000)
+        assert result.receipt.motion_accepted is False
+        assert not getattr(result.receipt, "motion_unknown", False)
+        assert not station.motion.pending_motion_id
+        ops = [op for op, _ in station.calls if op in ("play", "PlayMediaFile", "PlayTTS")]
+        assert ops.count("play") == 1
+        outcomes.append((ops, result.executed, [e.result for e in station.ports["audit"].order]))
+    assert outcomes[0] == outcomes[1]
+
+
+@pytest.mark.parametrize("state", ["CommonState_FAILURE", "CommonState_FAILED"])
+def test_motion_rejection_allows_only_caller_initiated_retry(state):
+    calls = []
+    replies = iter([RpcResponse(True, 200, {"state": state}), OK])
+
+    def send(method, url, payload, timeout):
+        calls.append((payload["motion_id"], payload["cmd_reset"]))
+        return next(replies)
+
+    motion = A3UMotionAdapter(rpc_client=AimDKRpcClient(transport=send))
+    assert motion.play_motion("first", 100) is False
+    assert not motion.pending_motion_id and not motion.last_motion_id
+    assert calls == [("first", False)]
+    assert motion.play_motion("next", 100) is True
+    assert motion.last_motion_id == "next"
+    assert calls == [("first", False), ("next", False)]
+
+
+@pytest.mark.parametrize(
+    "ok, status, error", [(False, 504, ""), (True, 503, ""), (True, 200, "lost")],
+)
+def test_untrusted_motion_failure_keeps_pending_target(ok, status, error):
+    calls = []
+
+    def send(method, url, payload, timeout):
+        calls.append((payload["motion_id"], payload["cmd_reset"]))
+        if payload["cmd_reset"]:
+            return OK
+        return RpcResponse(ok, status, {"state": "CommonState_FAILURE"}, error=error)
+
+    motion = A3UMotionAdapter(rpc_client=AimDKRpcClient(transport=send))
+    with pytest.raises(MotionUnconfirmedError):
+        motion.play_motion("first", 100)
+    assert motion.reset_motion("other")
+    assert motion.pending_motion_id == "first"
+    with pytest.raises(MotionUnconfirmedError):
+        motion.play_motion("next", 100)
+    assert motion.reset_motion("first") and not motion.pending_motion_id
+    assert calls == [("first", False), ("other", True), ("first", True)]
+
+
 def test_failed_cancel_check_prevents_motion():
     calls = []
     port = A3UMotionAdapter(rpc_client=AimDKRpcClient(transport=lambda *args: calls.append(args)))
@@ -191,6 +247,96 @@ def test_failed_cancel_check_prevents_motion():
     with port.cancel_scope(broken):
         assert not port.play_motion("old", 100)
     assert not calls and port.last_submission_ns is None and not port.pending_motion_id
+
+
+@pytest.mark.parametrize("suffix", ["INVALID", "UNDEFINED", "IDLE_EXTRA"])
+@pytest.mark.parametrize("task", [0, 17], ids=["probe", "task"])
+def test_unknown_pnc_state_invalidates_health_without_extra_polls(suffix, task):
+    now = 0.0
+    calls = []
+    invalid = "PncServiceState_" + suffix
+    states = iter([invalid, NavTaskState.IDLE.value, invalid])
+
+    def send(method, url, payload, timeout):
+        if url.endswith("/PlanningNaviToGoal"):
+            return RpcResponse(True, 200, {**OK.data, "task_id": 17})
+        calls.append((now, payload["task_id"]))
+        return RpcResponse(True, 200, {"state": next(states), "task_id": payload["task_id"]})
+
+    nav = A3UNavAdapter(rpc_client=AimDKRpcClient(transport=send), monotonic_fn=lambda: now)
+    if task:
+        assert nav.navigate_to_goal(2, 201) == (True, "17")
+    for now in (0.0, 1.25, 2.5):
+        if now == 1.25:
+            assert nav.health_check() is True
+            continue
+        if task:
+            assert nav.get_task_state("17") is NavTaskState.UNDEFINED
+            assert nav.last_task_id == "17"
+        assert nav.health_check() is False
+        now += 1.249
+        assert nav.health_check() is False
+        if task:
+            assert nav.get_task_state("17") is NavTaskState.UNDEFINED
+    assert calls == [(0.0, task), (1.25, 0), (2.5, task)]
+
+
+@pytest.mark.parametrize("task", [False, True])
+def test_nav_refresh_cannot_reuse_previous_health_while_waiting(task):
+    entered, resume = threading.Event(), threading.Event()
+    now = 0.0
+    calls = []
+
+    def send(method, url, payload, timeout):
+        calls.append(payload["task_id"])
+        if len(calls) == 1:
+            return RpcResponse(True, 200, {"state": NavTaskState.IDLE.value})
+        entered.set()
+        assert resume.wait(5)
+        return RpcResponse(True, 200, {"state": "PncServiceState_INVALID", "task_id": 17})
+
+    nav = A3UNavAdapter(rpc_client=AimDKRpcClient(transport=send), monotonic_fn=lambda: now)
+    assert nav.health_check()
+    now = 1.25
+    with ThreadPoolExecutor(1) as pool:
+        check = pool.submit(nav.get_task_state, "17") if task else pool.submit(nav.health_check)
+        try:
+            assert entered.wait(2)
+            assert nav.health_check() is False
+        finally:
+            resume.set()
+        assert check.result(2) is (NavTaskState.UNDEFINED if task else False)
+    assert nav.health_check() is False
+    assert calls == [0, 17 if task else 0]
+
+
+def test_late_probe_cannot_override_another_adapters_invalid_reading():
+    entered, resume = threading.Event(), threading.Event()
+    now = 0.0
+    calls = []
+
+    def send(method, url, payload, timeout):
+        calls.append(now)
+        if len(calls) == 1:
+            entered.set()
+            assert resume.wait(5)
+            return RpcResponse(True, 200, {"state": NavTaskState.IDLE.value})
+        return RpcResponse(True, 200, {"state": NavTaskState.UNDEFINED.value})
+
+    client = AimDKRpcClient(transport=send)
+    first = A3UNavAdapter(rpc_client=client, monotonic_fn=lambda: now)
+    second = A3UNavAdapter(rpc_client=client, monotonic_fn=lambda: now)
+    with ThreadPoolExecutor(1) as pool:
+        old = pool.submit(first.health_check)
+        try:
+            assert entered.wait(2)
+            now = 1.25
+            assert second.health_check() is False
+        finally:
+            resume.set()
+        assert old.result(2) is False
+    assert not first.health_check() and not second.health_check()
+    assert calls == [0.0, 1.25]
 
 
 def test_nav_unknown_blocks_cached_health():

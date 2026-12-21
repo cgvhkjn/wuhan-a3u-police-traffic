@@ -9,7 +9,7 @@ from adapters import (
     A3UAudioAdapter, A3UMotionAdapter, A3UNavAdapter, A3USafetyAdapter, AimDKRpcClient,
     MotionUnconfirmedError, RpcResponse, rpc_client,
 )
-from contracts.models import EmergencyState, SceneMode
+from contracts.models import EmergencyState, NavTaskState, SceneMode
 from tests.scenarios.helpers import build_scenario_orchestrator
 
 OK = RpcResponse(True, 200, {"state": "CommonState_SUCCESS"})
@@ -102,6 +102,50 @@ def test_release_loses_to_new_stop(monkeypatch, inflight):
     flags = [v for _, v in d.calls if type(v) is bool]
     assert flags == ([True, False, True, True] if inflight else [True, True])
     assert d.port.get_emergency_state().software_emergency_stop
+
+
+@pytest.mark.parametrize("initial", ["cold", "clear", "hardware_only", "monitor_offline"])
+def test_release_without_software_latch_sends_no_command(initial):
+    d = Device()
+    if initial == "hardware_only":
+        d.port.update_ros_emergency_state(EmergencyState(wired_emergency_stop=True))
+        d.port.update_ros_emergency_state(EmergencyState())
+        assert d.port.acknowledge_hardware_estop(d.port.pending_hardware_estop_id)
+    if initial == "monitor_offline":
+        d.hds = LOST
+        assert not d.port.health_check()
+        assert d.port.get_emergency_state().software_emergency_stop
+    elif initial != "cold":
+        assert not d.port.get_emergency_state().is_triggered
+    before = d.port.peek_safety_snapshot()
+    assert d.port.release_software_estop() is False
+    after = d.port.peek_safety_snapshot()
+    if initial == "cold":
+        assert after.healthy and not after.emergency_state.is_triggered
+    else:
+        assert after == before
+    assert d.calls == [(0, "HDS")]
+
+
+@pytest.mark.parametrize("source", ["command", "ros"])
+def test_failed_release_needs_new_evidence_after_successful_retry(source):
+    d = Device()
+    if source == "command":
+        assert d.port.trigger_software_estop()
+    else:
+        d.port.update_ros_emergency_state(EmergencyState(software_emergency_stop=True))
+    d.reply = LOST
+    assert d.port.release_software_estop() is False
+    d.port.update_ros_emergency_state(EmergencyState())
+    assert d.port.get_emergency_state().software_emergency_stop
+    d.reply = OK
+    assert d.port.release_software_estop()
+    assert d.port.get_emergency_state().software_emergency_stop
+    d.port.update_ros_emergency_state(EmergencyState())
+    assert not d.port.get_emergency_state().is_triggered
+    assert not d.port.release_software_estop()
+    expected = [(0, True)] if source == "command" else []
+    assert d.calls == expected + [(0, "HDS"), (0, False), (0, False)]
 
 
 @pytest.mark.parametrize("confirm", ["ros", "hds", "on_retry"])
@@ -311,6 +355,370 @@ def test_unknown_nav_concurrent_submit_keeps_first_event(caplog):
     assert nav._pending_nav is pending and calls == [201]
 
 
+@pytest.mark.parametrize("warm", [False, True])
+@pytest.mark.parametrize("pose", [False, True])
+def test_inflight_nav_blocks_health_resume_and_redispatch(warm, pose):
+    entered, finish = threading.Event(), threading.Event()
+    calls = []
+
+    def send(method, url, payload, timeout):
+        op = url.rsplit("/", 1)[1]
+        calls.append(op)
+        if op == "ActionGetState":
+            return RpcResponse(True, 200, {"state": "PncServiceState_IDLE"})
+        if op == "ActionResume":
+            return RpcResponse(True, 200, {**OK.data, "task_id": payload["task_id"]})
+        entered.set()
+        assert finish.wait(5)
+        return LOST
+
+    nav = A3UNavAdapter(rpc_client=AimDKRpcClient(transport=send), monotonic_fn=lambda: 0)
+    if warm:
+        assert nav.health_check()
+    with ThreadPoolExecutor(1) as pool:
+        if pose:
+            first = pool.submit(nav.navigate_to_pose2d, 2, 1.5, -2, 0.25)
+        else:
+            first = pool.submit(nav.navigate_to_goal, 2, 201)
+        try:
+            assert entered.wait(2)
+            healthy = nav.health_check()
+            resumed = nav.resume_task("31")
+            assert nav.navigate_to_goal(2, 202) == (False, "")
+        finally:
+            finish.set()
+        assert first.result(2) == (True, "")
+    assert (healthy, resumed) == (False, False)
+    pending = nav._pending_nav
+    assert pending.map_id == 2 and pending.event_id and pending.reason == "rpc_failed"
+    assert pending.target_id == (None if pose else 201)
+    assert pending.pose == ((1.5, -2, 0.25) if pose else None)
+    assert not nav.health_check() and not nav.resume_task("31")
+    assert nav.navigate_to_goal(2, 202) == (True, "")
+    assert nav._pending_nav is pending
+    op = "PlanningNaviToPose2D" if pose else "PlanningNaviToGoal"
+    assert calls == (["ActionGetState"] if warm else []) + [op]
+
+
+class ResumeRig:
+    """任务 31 已暂停。在传输前或设备回执前分别挂起恢复请求。"""
+
+    def __init__(self, monkeypatch, stage):
+        self.entered = threading.Event()
+        self.finish = threading.Event()
+        self.calls = []
+        self.reply = RpcResponse(True, 200, {**OK.data, "task_id": "31"})
+        self.resume_reply = self.reply
+        self.pause_reply = self.reply
+        self.stage = stage
+        client = AimDKRpcClient(transport=self.send)
+        self.nav = A3UNavAdapter(rpc_client=client, monotonic_fn=lambda: 0)
+        assert self.nav.navigate_to_goal(2, 200) == (True, "31")
+        assert self.nav.pause_task("31")
+        assert self.nav.get_task_state("31") is NavTaskState.PAUSED
+        self.calls.clear()
+        request = client._request
+        deliver = rpc_client._deliver
+
+        def before_request(method, url, *args, **kwargs):
+            if self.stage == "request" and url.endswith("/ActionResume"):
+                self.wait()
+            return request(method, url, *args, **kwargs)
+
+        def before_delivery(handoff):
+            if self.stage == "handoff":
+                self.wait()
+            return deliver(handoff)
+
+        monkeypatch.setattr(client, "_request", before_request)
+        monkeypatch.setattr(rpc_client, "_deliver", before_delivery)
+
+    def wait(self):
+        self.entered.set()
+        assert self.finish.wait(5)
+
+    def send(self, method, url, payload, timeout):
+        op = url.rsplit("/", 1)[1]
+        self.calls.append((op, payload.get("target_id", payload["task_id"])))
+        if op == "ActionGetState":
+            return RpcResponse(True, 200, {"task_id": 31, "state": NavTaskState.PAUSED.value})
+        if op.startswith("PlanningNavi") and payload.get("target_id") != 200:
+            return LOST
+        if op == "ActionResume":
+            if self.stage == "sent":
+                self.wait()
+            return self.resume_reply
+        if op == "ActionCancel":
+            return RpcResponse(True, 200, {**OK.data, "task_id": payload["task_id"]})
+        if op == "ActionPause":
+            return self.pause_reply
+        return self.reply
+
+
+@pytest.mark.parametrize("pose", [False, True])
+def test_new_submission_revokes_unsent_resume(monkeypatch, pose):
+    rig = ResumeRig(monkeypatch, "request")
+    nav = rig.nav
+    with ThreadPoolExecutor(2) as pool:
+        old = pool.submit(nav.resume_task, "31")
+        try:
+            assert rig.entered.wait(2)
+            if pose:
+                new = pool.submit(nav.navigate_to_pose2d, 2, 1.5, -2, 0.25)
+            else:
+                new = pool.submit(nav.navigate_to_goal, 2, 201)
+            assert new.result(2) == (True, "")
+            pending = nav._pending_nav
+            assert pending and not nav.health_check()
+            assert not nav.resume_task("31")
+        finally:
+            rig.finish.set()
+        assert old.result(2) is False
+    assert nav._pending_nav is pending and nav.last_task_id == "31"
+    assert nav.get_task_state("31") is NavTaskState.PAUSED
+    assert rig.calls == ([("PlanningNaviToPose2D", 0)] if pose else [("PlanningNaviToGoal", 201)])
+
+
+@pytest.mark.parametrize("stage", ["request", "handoff", "sent"])
+@pytest.mark.parametrize("cancel", [False, True])
+def test_stop_preempts_resume_without_waiting_for_rpc(monkeypatch, stage, cancel):
+    rig = ResumeRig(monkeypatch, stage)
+    nav = rig.nav
+    with ThreadPoolExecutor(2) as pool:
+        old = pool.submit(nav.resume_task, "31")
+        try:
+            assert rig.entered.wait(2)
+            stop = nav.cancel_task if cancel else nav.pause_task
+            assert pool.submit(stop, "31").result(2)
+        finally:
+            rig.finish.set()
+        assert old.result(2) is False
+    expected = [("ActionResume", 31)] if stage == "sent" else []
+    expected.append(("ActionCancel" if cancel else "ActionPause", 31))
+    assert nav.get_task_state("31") is (NavTaskState.IDLE if cancel else NavTaskState.PAUSED)
+    assert nav.last_task_id == ("" if cancel else "31")
+    assert rig.calls == expected
+
+
+@pytest.mark.parametrize("stage", ["handoff", "sent"])
+def test_resume_reserves_dispatch_until_settled(monkeypatch, stage):
+    rig = ResumeRig(monkeypatch, stage)
+    nav = rig.nav
+    with ThreadPoolExecutor(2) as pool:
+        old = pool.submit(nav.resume_task, "31")
+        try:
+            assert rig.entered.wait(2)
+            assert not nav.health_check()
+            assert pool.submit(nav.resume_task, "31").result(2) is False
+            assert pool.submit(nav.navigate_to_goal, 2, 201).result(2) == (False, "")
+            assert nav.navigate_to_pose2d(2, 1, 2, 0) == (False, "")
+        finally:
+            rig.finish.set()
+        assert old.result(2) is True
+    assert nav.get_task_state("31") is NavTaskState.RUNNING
+    assert nav.navigate_to_goal(2, 201) == (True, "")
+    assert rig.calls == [("ActionResume", 31), ("PlanningNaviToGoal", 201)]
+
+
+@pytest.mark.parametrize("reply", [
+    LOST, OK, RpcResponse(True, 200, {**OK.data, "task_id": "32"}),
+])
+def test_unconfirmed_resume_needs_matching_cancel(monkeypatch, reply):
+    rig = ResumeRig(monkeypatch, "direct")
+    rig.resume_reply = reply
+    nav = rig.nav
+    assert not nav.resume_task("31")
+    assert nav.last_task_id == "31" and not nav.health_check()
+    assert nav.cancel_task("32")
+    assert not nav.resume_task("31")
+    assert nav.navigate_to_goal(2, 201) == (False, "")
+    assert nav.cancel_task("31") and not nav.last_task_id
+    assert nav.navigate_to_goal(2, 201) == (True, "")
+    assert rig.calls == [
+        ("ActionResume", 31), ("ActionCancel", 32), ("ActionCancel", 31),
+        ("PlanningNaviToGoal", 201),
+    ]
+
+
+@pytest.mark.parametrize("control", ["pause_failed", "paused", "other_cancel"])
+def test_only_matching_cancel_can_clear_resume_timeout(monkeypatch, control):
+    rig = ResumeRig(monkeypatch, "sent")
+    rig.resume_reply = LOST
+    if control == "pause_failed":
+        rig.pause_reply = LOST
+    nav = rig.nav
+    with ThreadPoolExecutor(2) as pool:
+        old = pool.submit(nav.resume_task, "31")
+        try:
+            assert rig.entered.wait(2)
+            if control == "other_cancel":
+                assert pool.submit(nav.cancel_task, "32").result(2)
+            else:
+                assert pool.submit(nav.pause_task, "31").result(2) is (control == "paused")
+        finally:
+            rig.finish.set()
+        assert old.result(2) is False
+    assert not nav.health_check()
+    assert nav.navigate_to_goal(2, 201) == (False, "")
+    assert nav.cancel_task("31")
+    assert nav.navigate_to_goal(2, 201) == (True, "")
+
+
+def test_confirmed_cancel_before_late_resume_timeout_stays_settled(monkeypatch):
+    rig = ResumeRig(monkeypatch, "sent")
+    rig.resume_reply = LOST
+    nav = rig.nav
+    with ThreadPoolExecutor(2) as pool:
+        old = pool.submit(nav.resume_task, "31")
+        try:
+            assert rig.entered.wait(2)
+            assert pool.submit(nav.cancel_task, "31").result(2)
+            assert nav.navigate_to_goal(2, 201) == (False, "")
+        finally:
+            rig.finish.set()
+        assert old.result(2) is False
+    assert not nav.last_task_id
+    assert nav.navigate_to_goal(2, 201) == (True, "")
+    assert rig.calls == [("ActionResume", 31), ("ActionCancel", 31), ("PlanningNaviToGoal", 201)]
+
+
+def test_matching_explicit_resume_rejection_releases_dispatch(monkeypatch):
+    rig = ResumeRig(monkeypatch, "direct")
+    rig.resume_reply = RpcResponse(True, 200, {"state": "CommonState_FAILED", "task_id": 31})
+    assert not rig.nav.resume_task("31")
+    assert rig.nav.get_task_state("31") is NavTaskState.PAUSED
+    assert rig.nav.navigate_to_goal(2, 201) == (True, "")
+    assert rig.calls == [("ActionResume", 31), ("PlanningNaviToGoal", 201)]
+
+
+def test_revoked_resume_cleanup_does_not_free_new_dispatch(monkeypatch):
+    rig = ResumeRig(monkeypatch, "request")
+    nav = rig.nav
+    sent, finish = threading.Event(), threading.Event()
+
+    def wait_for_reply():
+        sent.set()
+        assert finish.wait(5)
+
+    with ThreadPoolExecutor(2) as pool:
+        old = pool.submit(nav.resume_task, "31")
+        try:
+            assert rig.entered.wait(2)
+            assert nav.pause_task("31")
+            # 第一笔还卡在传输前，第二笔已经交付。旧线程退出不能释放第二笔。
+            monkeypatch.setattr(rig, "wait", wait_for_reply)
+            rig.stage = "sent"
+            current = pool.submit(nav.resume_task, "31")
+            assert sent.wait(2)
+            rig.finish.set()
+            assert old.result(2) is False
+            assert not nav.health_check()
+            assert nav.navigate_to_goal(2, 201) == (False, "")
+        finally:
+            rig.finish.set()
+            finish.set()
+        assert current.result(2) is True
+    assert rig.calls == [("ActionPause", 31), ("ActionResume", 31)]
+
+
+def test_health_reply_arriving_during_navigation_submission_is_not_ready():
+    probing, submitting = threading.Event(), threading.Event()
+    finish_probe, finish_submit = threading.Event(), threading.Event()
+    calls = []
+
+    def send(method, url, payload, timeout):
+        calls.append(url.rsplit("/", 1)[1])
+        if url.endswith("/ActionGetState"):
+            probing.set()
+            assert finish_probe.wait(5)
+            return RpcResponse(True, 200, {"state": "PncServiceState_IDLE"})
+        submitting.set()
+        assert finish_submit.wait(5)
+        return LOST
+
+    nav = A3UNavAdapter(rpc_client=AimDKRpcClient(transport=send))
+    with ThreadPoolExecutor(2) as pool:
+        probe = pool.submit(nav.health_check)
+        try:
+            assert probing.wait(2)
+            first = pool.submit(nav.navigate_to_goal, 2, 201)
+            assert submitting.wait(2)
+            finish_probe.set()
+            assert probe.result(2) is False
+        finally:
+            finish_probe.set()
+            finish_submit.set()
+        assert first.result(2) == (True, "")
+    assert not nav.health_check()
+    assert calls == ["ActionGetState", "PlanningNaviToGoal"]
+
+
+@pytest.mark.parametrize("outcome", ["cancelled", "cancel_timeout", "wrong_id", "unknown"])
+def test_takeover_settles_late_nav_without_reviving_patrol(outcome):
+    entered, finish = threading.Event(), threading.Event()
+    calls = []
+    accepted = RpcResponse(True, 200, {**OK.data, "task_id": "9001"})
+
+    def send(method, url, payload, timeout):
+        op = url.rsplit("/", 1)[1]
+        calls.append((op, payload.get("target_id", payload["task_id"])))
+        if op == "PlanningNaviToGoal":
+            entered.set()
+            assert finish.wait(5)
+            return LOST if outcome == "unknown" else accepted
+        if op == "ActionCancel":
+            if outcome == "wrong_id":
+                return RpcResponse(True, 200, {**OK.data, "task_id": "9002"})
+            return LOST if outcome == "cancel_timeout" else accepted
+        if op == "ActionGetState":
+            return RpcResponse(True, 200, {"state": "PncServiceState_IDLE"})
+        return LOST
+
+    nav = A3UNavAdapter(rpc_client=AimDKRpcClient(transport=send), monotonic_fn=lambda: 0)
+    orch, ports = build_scenario_orchestrator(port_overrides={"nav": nav})
+    with ThreadPoolExecutor(1) as pool:
+        old = pool.submit(orch.dispatch_patrol_waypoint, 2, 201, "staff_01", 10000)
+        try:
+            assert entered.wait(2)
+            orch.takeover_manual("staff_01", "接管", 10100)
+            assert not nav.health_check()
+            # #43 支持按事件复核。旧版编排没有在途登记和事件参数。
+            if hasattr(orch, "pending_recovery_event_id"):
+                event = orch.pending_recovery_event_id
+                assert not orch.confirm_recovery("staff_01", "在途", 10200, event_id=event)
+                assert orch.scene == SceneMode.MANUAL_OVERRIDE
+        finally:
+            finish.set()
+        with pytest.raises(RuntimeError):
+            old.result(2)
+    assert not any(
+        e.category == "patrol_nav" and e.result == "RUNNING" for e in ports["audit"].order
+    )
+    assert orch.scene != SceneMode.PATROL
+    expected = [("PlanningNaviToGoal", 201)]
+    if outcome == "unknown":
+        assert nav._pending_nav.target_id == 201 and not nav.last_task_id
+    else:
+        expected.append(("ActionCancel", 9001))
+        assert nav.last_task_id == ("" if outcome == "cancelled" else "9001")
+    assert calls == expected
+    if hasattr(orch, "pending_recovery_event_id"):
+        recovered = orch.confirm_recovery(
+            "staff_01", "结算复检", 11000, event_id=orch.pending_recovery_event_id,
+        )
+        assert recovered is (outcome == "cancelled")
+        if recovered:
+            assert orch.scene == SceneMode.IDLE and not orch.active_nav_task_id
+    if outcome == "cancelled":
+        assert nav.health_check()
+        assert calls == expected + [("ActionGetState", 0)]
+    else:
+        assert not nav.health_check()
+        assert not nav.resume_task("9001")
+        assert nav.navigate_to_goal(2, 202) == (outcome == "unknown", "")
+        assert calls == expected
+
+
 def test_unknown_nav_independent_of_known_task_cancel():
     replies = iter([
         RpcResponse(True, 200, {"state": "CommonState_FAILED"}),
@@ -452,6 +860,7 @@ def test_nav_post_exception_latches_unknown(monkeypatch, pose_first):
 @pytest.mark.parametrize("raises", [False, True])
 def test_compensating_stop_blocks_ack(monkeypatch, raises):
     d = Device()
+    assert d.port.trigger_software_estop()
     original = d.port._send_estop_command
 
     def send(enabled):

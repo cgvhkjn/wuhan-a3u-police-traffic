@@ -257,8 +257,9 @@ class A3USafetyAdapter:
 
     def _can_release_locked(self, epoch: int) -> bool:
         ros = self._fresh_ros_frame_locked(self._monotonic())
+        # 监控失联也会显示软件急停，但只有实际锁存才允许发起解除。
         return (
-            epoch == self._stop_epoch and not self._stop_inflight
+            self._software_estop_latched and epoch == self._stop_epoch and not self._stop_inflight
             and not (ros and (ros.wired_emergency_stop or ros.wireless_emergency_stop))
             and self._hds_clear_locked()
         )

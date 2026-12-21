@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from contracts.models import AimDKEndpointsConfig, NavTaskState, PollingGuardConfig
-from .rpc_client import AimDKRpcClient, MinIntervalGate
+from .rpc_client import AimDKRpcClient, MinIntervalGate, RpcHandoff
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +42,14 @@ class _UnknownNavigation:
     target_id: int | None
     pose: tuple[float, float, float] | None
     reason: str
+
+
+@dataclass(slots=True)
+class _ResumeRequest:
+    task_id: str
+    handoff: RpcHandoff
+    committed: bool = False
+    paused: bool = False
 
 
 class A3UNavAdapter:
@@ -81,7 +89,9 @@ class A3UNavAdapter:
         self._state_gate.bind(self._client, self._get_state_url, 1.000001)
         self._lock = threading.Lock()
         self._last_task_id: str = ""
+        # 规划和已进入传输交接的恢复共用一个派发位置，网络等待不持锁。
         self._submitting = False
+        self._resume: _ResumeRequest | None = None
         self._pending_nav: _UnknownNavigation | None = None
         self._pending_cancels: set[str] = set()
         self._cached_states: OrderedDict[str, NavTaskState] = OrderedDict()
@@ -146,6 +156,8 @@ class A3UNavAdapter:
             # 同一任务只接受最新查询，暂停、恢复、取消等成功回执会作废旧查询。
             token = object()
             self._pending_polls[key] = self._latest_probe = token
+            # 任务查询与探活共用频控。新查询在途时不能沿用上个窗口的健康结论。
+            self._last_health_ok = None
 
         encoded = self._encode_task_id(key)
         resp = self._client.post_json(self._get_state_url, {"task_id": encoded})
@@ -156,7 +168,7 @@ class A3UNavAdapter:
             if self._pending_polls.get(key) is not token:
                 return self._cached_states.get(key, NavTaskState.UNDEFINED)
             if self._latest_probe is token:
-                self._last_health_ok = not mismatched and raw_state.startswith("PncServiceState_")
+                self._last_health_ok = not mismatched and state is not NavTaskState.UNDEFINED
             if mismatched:
                 # 本次查询无法确认，保留此前同号回执的缓存，不能冒用其他任务的状态。
                 self._pending_polls.pop(key)
@@ -170,31 +182,86 @@ class A3UNavAdapter:
         return self._control_task(self._pause_url, task_id, NavTaskState.PAUSED)
 
     def resume_task(self, task_id: str) -> bool:
-        """恢复指定已暂停的导航任务。"""
-        return self._control_task(self._resume_url, task_id, NavTaskState.RUNNING)
+        """交付前可撤销，交付后与新规划互斥，迟到回执不得覆盖暂停或取消。"""
+        key = self._parse_task_id(task_id)
+        if not key:
+            return False
+
+        def commit() -> bool:
+            with self._lock:
+                if self._resume is not request or self._has_unsettled_navigation_locked():
+                    return False
+                self._submitting = request.committed = True
+                return True
+
+        request = _ResumeRequest(key, RpcHandoff(commit))
+        with self._lock:
+            if self._resume is not None or self._has_unsettled_navigation_locked():
+                return False
+            self._resume = request
+        settled = False
+        try:
+            resp = self._client.post_guarded(
+                self._resume_url, {"task_id": int(key)}, request.handoff,
+            )
+            with self._lock:
+                if self._resume is not request or resp is None or not resp.ok:
+                    return False
+                if self._parse_task_id(resp.data.get("task_id")) != key:
+                    return False
+                state = resp.data.get("state")
+                settled = state in (COMMON_STATE_SUCCESS, "CommonState_FAILED")
+                if request.paused or state != COMMON_STATE_SUCCESS:
+                    return False
+                self._remember_task_state_locked(key, NavTaskState.RUNNING)
+                return True
+        finally:
+            with self._lock:
+                if self._resume is request:
+                    # 已交付但结果未知，必须收到同号取消确认，不能依赖旧的健康缓存。
+                    if request.handoff.submitted_ns is not None and not settled:
+                        self._pending_cancels.add(key)
+                    self._resume = None
+                if request.committed:
+                    self._submitting = False
+
+    def _revoke_resume_locked(self, *, pause: bool = False) -> None:
+        if self._resume is None:
+            return
+        handoff = self._resume.handoff
+        handoff.revoke()
+        # 暂停阻止旧回执覆盖状态，但不能代替取消核清已交付的恢复。
+        if not pause or handoff.submitted_ns is None:
+            self._resume = None
 
     def cancel_task(self, task_id: str) -> bool:
         """取消指定导航任务（急停或任务中止时优先调用）。"""
         return self._control_task(self._cancel_url, task_id, NavTaskState.IDLE)
 
+    def _has_unsettled_navigation_locked(self) -> bool:
+        """持锁检查。提交未返回、提交未知或取消未确认时，探活和恢复均不能放行。"""
+        return self._submitting or self._unknown_submission or bool(self._pending_cancels)
+
     def health_check(self) -> bool:
         """通过 ActionGetState(task_id=0) 探测 ADU PNC 服务在线状态（遵守 < 1 Hz 门控）。"""
         with self._lock:
             # 编排人工核销不能替代本端核清。#43 恢复前会复检全部端口。
-            if self._unknown_submission or self._pending_cancels:
+            if self._has_unsettled_navigation_locked():
                 return False
             if not self._state_gate.try_acquire():
                 return self._state_gate.owns_latest() and self._last_health_ok is True
             token = self._latest_probe = object()
+            self._last_health_ok = None
 
         resp = self._client.post_json(self._get_state_url, {"task_id": 0})
         raw_state = _as_clean_str(resp.data.get("state")) if resp.ok else ""
+        state = self._parse_nav_state(raw_state)
         with self._lock:
             if self._latest_probe is token:
-                self._last_health_ok = raw_state.startswith("PncServiceState_")
+                self._last_health_ok = state is not NavTaskState.UNDEFINED
             return (
-                not self._unknown_submission and not self._pending_cancels
-                and self._last_health_ok is True
+                not self._has_unsettled_navigation_locked()
+                and self._state_gate.owns_latest() and self._last_health_ok is True
             )
 
     def _submit_navigation(
@@ -208,6 +275,7 @@ class A3UNavAdapter:
                 return True, ""
             if self._submitting or self._pending_cancels:
                 return False, ""  # 本次明确未发送
+            self._revoke_resume_locked()
             self._submitting = True
         try:
             # 在交给传输层之前复制标量，避免错误回执或原地修改污染目标和时间。
@@ -270,12 +338,11 @@ class A3UNavAdapter:
         if not key:
             return False
         with self._lock:
+            request = self._resume
+            if request and (not request.committed or request.task_id == key):
+                self._revoke_resume_locked(pause=state == NavTaskState.PAUSED)
             if state == NavTaskState.IDLE:
                 self._pending_cancels.add(key)
-            elif state == NavTaskState.RUNNING and (
-                self._pending_cancels or self._unknown_submission
-            ):
-                return False
         resp = self._client.post_json(url, {"task_id": int(key)})
         if not resp.ok or resp.data.get("state") != COMMON_STATE_SUCCESS:
             return False
@@ -284,6 +351,8 @@ class A3UNavAdapter:
             logger.error("导航控制回执缺号或串号，任务 %s 未确认，保留跟踪", key)
             return False
         with self._lock:
+            if request and self._resume is request and request.task_id == key:
+                request.paused = True
             self._remember_task_state_locked(key, state)
             if state == NavTaskState.IDLE:
                 self._pending_cancels.discard(key)
