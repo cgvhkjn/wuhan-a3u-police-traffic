@@ -480,6 +480,7 @@ class SafetySnapshot(BaseModel):
     pending_critical_alerts: list[HDSAlert] = Field(default_factory=list)
     snapshot_seq: int
     hds_rate_limited: bool = False
+    risk_version: int | None = None
     sw_event_id: str | None = None
     hw_event_id: str | None = None
     observed_monotonic_ms: float | None = None
@@ -498,12 +499,77 @@ class SafetySnapshot(BaseModel):
             raise ValueError("安全快照 snapshot_seq 必须为 >= 1 的严格整数")
         return value
 
+    @field_validator("risk_version", mode="before")
+    @classmethod
+    def _require_non_negative_risk_version(cls, value: Any) -> int | None:
+        if value is None:
+            return None
+        if type(value) is not int or value < 0:
+            raise ValueError("安全快照 risk_version 必须为 >= 0 的严格整数或 None")
+        return value
+
     @field_validator("emergency_state", mode="before")
     @classmethod
     def _require_emergency_state(cls, value: Any) -> Any:
         if not isinstance(value, (EmergencyState, dict)):
             raise ValueError("安全快照缺少有效的 emergency_state")
         return value
+
+
+class UnknownNavClearanceEvidence(BaseModel):
+    """未知/缺号导航人工核销的结构化设备核查证据模型（C08 V2.4）。
+
+    明确责任边界：
+    - 编排层负责具名操作员、服务端鉴权、与原始未知提交 `(event_id, map_id, target_id)` 一致性核对及审计持久化；
+    - 设备核查来源与物理停止依据由现场或受控控制台提供，仅凭泛化口头文本不足以证明设备已停。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    source: Literal["field_verified", "console_telemetry", "simulated_test"]
+    event_id: str = Field(min_length=1, max_length=128)
+    map_id: int
+    target_id: int | None = None
+    operator_id: str = Field(min_length=1, max_length=64)
+    checked_at_ms: int = Field(ge=0)
+    device_status: Literal["stopped", "not_accepted"]
+    device_proof: str = Field(min_length=4, max_length=512)
+    note: str = Field(default="", max_length=256)
+
+    @field_validator("map_id", "checked_at_ms", mode="before")
+    @classmethod
+    def _require_strict_int(cls, value: Any) -> int:
+        if type(value) is not int:
+            raise ValueError("UnknownNavClearanceEvidence 整数字段禁止布尔或非整数类型")
+        return value
+
+    @field_validator("target_id", mode="before")
+    @classmethod
+    def _require_optional_strict_int(cls, value: Any) -> int | None:
+        if value is None:
+            return None
+        if type(value) is not int:
+            raise ValueError("UnknownNavClearanceEvidence.target_id 必须为整数或 None")
+        return value
+
+    @field_validator("event_id", "operator_id", "device_proof", mode="after")
+    @classmethod
+    def _require_non_blank_text(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned or not cleaned.isprintable():
+            raise ValueError("结构化核查证据必填字段不可为空白或含不可打印字符")
+        return cleaned
+
+    def to_statement(self) -> str:
+        """转换为适配层兼容的规范核查结论文本，保留来源、目标与设备状态。"""
+        prefix = {
+            "field_verified": "现场",
+            "console_telemetry": "人工",
+            "simulated_test": "模拟",
+        }[self.source]
+        target_label = f"目标{self.target_id}" if self.target_id is not None else "缺号任务"
+        outcome = "已停止" if self.device_status == "stopped" else "未受理"
+        return f"{prefix}已核实{target_label}{outcome}"
 
 
 class SelfCheckReport(BaseModel):

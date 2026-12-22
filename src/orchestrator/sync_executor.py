@@ -296,7 +296,9 @@ class SyncActionAudioExecutor:
                     audio_accepted=False,
                     start_skew_ms=0.0,
                 )
-            if self._effective_cancel(is_cancelled):
+            if self._effective_cancel(is_cancelled) or (
+                local_validity_check is not None and local_validity_check() is not True
+            ):
                 return SyncExecutionReceipt(
                     action_id=unit.action_id,
                     motion_id=unit.motion_id,
@@ -455,11 +457,15 @@ class SyncActionAudioExecutor:
                         return self._cancelled_after_motion(unit, motion_ok)
                     if not self._check_offline_media_ready(unit.offline_audio_file, is_cancelled):
                         audio_ok, actual_trace, audio_mode = False, "", "offline_media_unavailable"
-                    elif self._effective_cancel(is_cancelled):
+                    elif self._effective_cancel(is_cancelled) or (
+                        local_validity_check is not None and local_validity_check() is not True
+                    ):
                         return self._cancelled_after_motion(unit, motion_ok)
                     else:
                         t_audio = self._clock_ms()
-                        if self._effective_cancel(is_cancelled):
+                        if self._effective_cancel(is_cancelled) or (
+                            local_validity_check is not None and local_validity_check() is not True
+                        ):
                             return self._cancelled_after_motion(unit, motion_ok)
                         try:
                             with self._audio_cancel_scope(is_cancelled):

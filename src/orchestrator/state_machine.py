@@ -29,9 +29,11 @@ from contracts.models import (
     SafetySnapshot,
     SceneMode,
     SelfCheckReport,
+    SignalLampState,
     SiteConfig,
     TimingPlanOption,
     TimingRecommendation,
+    UnknownNavClearanceEvidence,
     VisionEvent,
 )
 from contracts.ports import (
@@ -291,6 +293,7 @@ class MissionOrchestrator:
         self._stop_in_flight: int = 0
         self._self_check_in_flight: int = 0
         self._recovery_in_flight: int = 0
+        self._nav_clearance_in_flight: int = 0
         self._self_check_passed: bool = config.mode != "hardware"
         self._failed_self_check_ports: set[str] = set()
         self._supervisor_ref: weakref.ref | None = None
@@ -320,6 +323,8 @@ class MissionOrchestrator:
         self._unconfirmed_unknown_nav: bool = False
         self._unknown_nav_seq: int = 0
         self._unknown_nav_event_id: str | None = None
+        self._unknown_nav_adapter_event_id: str | None = None
+        self._unknown_nav_adapter_snapshot: dict[str, Any] | None = None
         self._unknown_nav_target: dict[str, Any] | None = None
         self._scene: SceneMode = SceneMode.IDLE
         self._owner: ControlOwner = ControlOwner.AUTO
@@ -345,9 +350,11 @@ class MissionOrchestrator:
         self._pending_hw_ack_ids: set[str] = set()
         self._pending_snap_ack_seqs: set[int] = set()
         self._active_recovery_event_id: str | None = None
+        self._active_recovery_risk_version: int | None = None
         self._recovery_event_seq: int = 0
         self._require_explicit_recovery_event: bool = False
         self._sw_release_failed_events: set[str] = set()
+        self._sw_release_issued_events: set[str] = set()
         self._max_seen_snapshot_seq: int = 0
         self._last_snapshot_fingerprint: tuple[Any, ...] | None = None
         self._seen_safety_event_ids: list[str] = []
@@ -644,9 +651,69 @@ class MissionOrchestrator:
             or bool(self._unconfirmed_extra_channels)
         )
 
+    def _peek_adapter_risk_version(self) -> tuple[int | None, str | None, str | None]:
+        """C07 V2.4：零网络 I/O 读取安全适配器的单调风险代次与待处理事件编号。"""
+        peek_fn = getattr(self._safety, "peek_safety_snapshot", None)
+        if callable(peek_fn):
+            try:
+                snap = peek_fn()
+            except Exception:
+                snap = None
+            if snap is not None:
+                raw_rv = getattr(snap, "risk_version", None)
+                rv = raw_rv if type(raw_rv) is int and raw_rv >= 0 else None
+                raw_sw = getattr(snap, "sw_event_id", None)
+                raw_hw = getattr(snap, "hw_event_id", None)
+                sw_id = raw_sw.strip() if isinstance(raw_sw, str) and raw_sw.strip() else None
+                hw_id = raw_hw.strip() if isinstance(raw_hw, str) and raw_hw.strip() else None
+                return rv, sw_id, hw_id
+        raw_rv = getattr(self._safety, "risk_version", None)
+        rv = raw_rv if type(raw_rv) is int and raw_rv >= 0 else None
+        sw_id, hw_id = self._read_pending_safety_event_ids()
+        return rv, sw_id, hw_id
+
+    def _sync_recovery_event_with_adapter_risk(self) -> bool:
+        """C07 V2.4：同步底层安全适配器风险代次；若出现新一轮急停/风险上升沿则立即作废旧恢复授权并换发新事件。"""
+        with self._lock:
+            need_check = (
+                self._active_recovery_event_id is not None
+                or self._scene == SceneMode.ESTOP
+            )
+        if not need_check:
+            return False
+        rv, sw_evt, hw_evt = self._peek_adapter_risk_version()
+        if rv is None:
+            return False
+        with self._lock:
+            if self._active_recovery_event_id is None and self._scene != SceneMode.ESTOP:
+                return False
+            if self._active_recovery_risk_version is None:
+                self._active_recovery_risk_version = rv
+                return False
+            if rv > self._active_recovery_risk_version:
+                self._active_recovery_risk_version = rv
+                preferred: str | None = None
+                for cand in (hw_evt, sw_evt):
+                    if (
+                        cand
+                        and cand != self._active_recovery_event_id
+                        and cand not in self._seen_safety_event_ids
+                    ):
+                        preferred = cand
+                        break
+                self._issue_recovery_event_id_locked(
+                    preferred_id=preferred,
+                    require_explicit=True,
+                    force_rotate=True,
+                )
+                self._state_epoch += 1
+                return True
+        return False
+
     @property
     def pending_recovery_event_id(self) -> str | None:
-        """P0-R01 / P1-R17：当前锁定态等待人工确认恢复的绑定事件凭据。"""
+        """P0-R01 / P1-R17 / C07：当前锁定态等待人工确认恢复的绑定事件凭据（实时同步底层风险代次）。"""
+        self._sync_recovery_event_with_adapter_risk()
         with self._lock:
             return self._active_recovery_event_id
 
@@ -657,8 +724,11 @@ class MissionOrchestrator:
         require_explicit: bool = False,
         force_rotate: bool = False,
     ) -> str:
-        if preferred_id and preferred_id.strip():
-            self._active_recovery_event_id = preferred_id.strip()
+        cleaned_pref = (
+            preferred_id.strip() if isinstance(preferred_id, str) and preferred_id.strip() else None
+        )
+        if cleaned_pref and (not force_rotate or cleaned_pref != self._active_recovery_event_id):
+            self._active_recovery_event_id = cleaned_pref
         elif force_rotate or not self._active_recovery_event_id:
             self._recovery_event_seq += 1
             self._active_recovery_event_id = f"rec_evt_{self._recovery_event_seq}"
@@ -681,6 +751,8 @@ class MissionOrchestrator:
                 issues["self_check_in_flight"] = "启动自检仍在执行中"
             if self._recovery_in_flight > 0:
                 issues["recovery_in_flight"] = "恢复核查仍在执行中"
+            if self._nav_clearance_in_flight > 0:
+                issues["nav_clearance_in_flight"] = "未知导航核销正在执行中"
             if self._has_stale_nav_dispatch_locked():
                 issues["stale_nav_dispatch"] = "存在归属未定的旧在途导航"
             if self._has_stale_exec_in_flight_locked():
@@ -698,6 +770,7 @@ class MissionOrchestrator:
 
     def get_runtime_snapshot(self) -> dict:
         """向看板（src/dashboard/）与 8 小时压测脚本提供统一运行态与 worken 指标快照。"""
+        self._sync_recovery_event_with_adapter_risk()
         business_ready, readiness_issues = self.get_business_readiness()
         with self._lock:
             scene_val = self._scene.value
@@ -857,6 +930,8 @@ class MissionOrchestrator:
             raise RuntimeError("系统正在执行启动自检，禁止并发下发自动任务")
         if self._recovery_in_flight > 0:
             raise RuntimeError("系统正在执行人工恢复核查，禁止并发下发自动任务")
+        if self._nav_clearance_in_flight > 0:
+            raise RuntimeError("系统正在执行未知导航核销，禁止并发下发自动任务")
         if self._stop_in_flight > 0:
             raise RuntimeError("停机指令仍在执行中，禁止下发新的自动任务")
         if self._has_stale_nav_dispatch_locked():
@@ -1100,11 +1175,15 @@ class MissionOrchestrator:
             ):
                 self._unconfirmed_unknown_nav = False
                 self._unknown_nav_event_id = None
+                self._unknown_nav_adapter_event_id = None
+                self._unknown_nav_adapter_snapshot = None
                 self._unknown_nav_target = None
 
         if clear_unknown_nav:
             self._unconfirmed_unknown_nav = False
             self._unknown_nav_event_id = None
+            self._unknown_nav_adapter_event_id = None
+            self._unknown_nav_adapter_snapshot = None
             self._unknown_nav_target = None
 
         # 按目标结算 TTS
@@ -1367,6 +1446,54 @@ class MissionOrchestrator:
 
         return cleaned_op
 
+    def _read_nav_pending_snapshot(self) -> dict[str, Any] | None:
+        """C08 V2.4：锁外读取导航适配器当前待核清未知提交的独立副本。"""
+        get_pending_fn = getattr(self._nav, "get_pending_unknown_nav", None)
+        if not callable(get_pending_fn):
+            return None
+        try:
+            raw_pending = get_pending_fn()
+        except Exception:
+            return None
+        if isinstance(raw_pending, dict) and raw_pending:
+            return dict(raw_pending)
+        return None
+
+    def _bind_unknown_nav_locked(
+        self,
+        *,
+        map_id: int,
+        target_id: int,
+        now_ms: int,
+        unknown_seq: int,
+        adapter_pending: dict[str, Any] | None,
+    ) -> tuple[str, str | None]:
+        """持 self._lock 首次进入未知提交状态时固化绑定编排事件号、适配器原始事件号与目标快照。"""
+        orch_evt_id = f"nav_unk_{unknown_seq}"
+        self._unknown_nav_event_id = orch_evt_id
+        self._unknown_nav_target = {
+            "map_id": map_id,
+            "target_id": target_id,
+            "timestamp_ms": now_ms,
+        }
+        bound_adapter_id: str | None = None
+        bound_snapshot: dict[str, Any] | None = None
+        if isinstance(adapter_pending, dict):
+            raw_eid = adapter_pending.get("event_id")
+            p_map = adapter_pending.get("map_id")
+            p_target = adapter_pending.get("target_id")
+            if (
+                isinstance(raw_eid, str)
+                and raw_eid.strip()
+                and p_map == map_id
+                and p_target == target_id
+            ):
+                bound_adapter_id = raw_eid.strip()
+                bound_snapshot = dict(adapter_pending)
+        self._unknown_nav_adapter_event_id = bound_adapter_id
+        self._unknown_nav_adapter_snapshot = bound_snapshot
+        return orch_evt_id, bound_adapter_id
+
     def acknowledge_unknown_nav_cleared(
         self,
         operator_id: str,
@@ -1374,19 +1501,21 @@ class MissionOrchestrator:
         now_ms: int,
         *,
         event_id: str | None = None,
-        evidence: str | None = None,
+        evidence: str | UnknownNavClearanceEvidence | None = None,
         authorized: bool = True,
         auth_token: str | None = None,
     ) -> bool:
-        """C08：现场人工核实未知/缺号导航任务已停止后的受控跨层核销入口。
+        """C08 V2.4：现场人工核实未知/缺号导航任务已停止后的受控跨层核销入口。
 
-        校验顺序：
+        校验与提交顺序：
         1. 具名操作员、授权标志及服务端鉴权器（hardware 模式缺鉴权器一律拒）；
-        2. 核查依据校验（拒绝空白、敷衍短词或仅称超时/已发停止/空闲）；
-        3. 存在性校验（编排侧或适配器侧必须存在待核清未知导航）；
-        4. 事件凭据校验（错凭据/旧事件拒绝；hardware 模式强制显式传 event_id）；
-        5. 若导航端口实现 NavUnknownClearancePort，先锁外调用适配器核销且须返回字面 True；
-        6. 再次持锁确认期间未发生新安全风险（epoch 未变），方可清除编排锁并写 CLEARED 审计。
+        2. 核查依据校验（支持字符串或结构化 UnknownNavClearanceEvidence，拒绝空白、敷衍短词或仅称超时/已发停止/空闲）；
+        3. 单飞互斥与原始绑定核验：严格比对首次锁定时的 `(orchestrator_event_id, bound_adapter_event_id, map_id, target_id)`，
+           严禁用核销当下新查到的陌生适配器事件号替代原绑定；
+        4. 先锁外调用适配器 `acknowledge_unknown_submission_cleared(...)` 并收到字面 True；
+        5. 复核核销期间未发生新的停止或安全风险（epoch 与待核事件未变）；若冲突则不写 CLEARED、立即调用可选回滚接口恢复适配器记录；
+        6. 锁外严格写入 `CLEARED` 审计并校验 `append_event(entry) is True`；若抛异常或返回非 True，立即回滚适配器并保留编排待核记录，绝不放行恢复或二发；
+        7. 仅在 `CLEARED` 持久化确认成功后，持锁结算清除编排侧未知导航锁定。
         """
         cleaned_op = self._validate_recovery_authority(
             operator_id=operator_id,
@@ -1402,164 +1531,383 @@ class MissionOrchestrator:
         if cleaned_op is None:
             return False
 
-        eff_evidence = (evidence if evidence is not None else (note or "")).strip()
-        if not _is_valid_unknown_nav_evidence(eff_evidence):
-            self._safe_log(
-                now_ms=now_ms,
-                category="unknown_nav_clear_rejected",
-                summary="未知导航核销被拒绝：缺少有效的核查依据与已停止/未受理结论",
-                result="REJECTED",
-                human_review_required=True,
-                human_annotation=f"操作员 {cleaned_op} 提交的核销依据不足",
-                metadata={"reason_code": "insufficient_clearance_evidence"},
-            )
-            return False
-
-        with self._lock:
-            orch_has_unknown = self._unconfirmed_unknown_nav
-            orch_evt_id = self._unknown_nav_event_id
-            orch_target = dict(self._unknown_nav_target) if self._unknown_nav_target else None
-            epoch_before = self._state_epoch
-            scene_now = self._scene
-
-        adapter_pending: dict[str, Any] | None = None
-        get_pending_fn = getattr(self._nav, "get_pending_unknown_nav", None)
-        if callable(get_pending_fn):
-            try:
-                raw_pending = get_pending_fn()
-                if isinstance(raw_pending, dict) and raw_pending:
-                    adapter_pending = dict(raw_pending)
-            except Exception as exc:
+        structured_evidence: UnknownNavClearanceEvidence | None = None
+        if isinstance(evidence, UnknownNavClearanceEvidence):
+            structured_evidence = evidence
+            if structured_evidence.operator_id != cleaned_op:
                 self._safe_log(
                     now_ms=now_ms,
                     category="unknown_nav_clear_rejected",
-                    summary=f"未知导航核销被拒绝：读取导航适配器待核清记录异常（{type(exc).__name__}）",
+                    summary="未知导航核销被拒绝：结构化核查证据操作员与授权操作员不一致",
                     result="REJECTED",
                     human_review_required=True,
-                    human_annotation=f"操作员 {cleaned_op} 读取底层未知导航记录失败",
-                    metadata={"reason_code": "adapter_pending_query_error", "error": redact_audit_text(str(exc))},
-                    scene_override=scene_now,
+                    human_annotation=f"操作员 {cleaned_op} 提交的结构化证据身份不一致",
+                    metadata={"reason_code": "structured_evidence_operator_mismatch"},
                 )
                 return False
-
-        if not orch_has_unknown and adapter_pending is None:
-            self._safe_log(
-                now_ms=now_ms,
-                category="unknown_nav_clear_rejected",
-                summary="未知导航核销被拒绝：当前不存在待核清的未知导航提交记录",
-                result="REJECTED",
-                human_review_required=True,
-                human_annotation=f"操作员 {cleaned_op} 在无待核清任务时发起核销",
-                metadata={"reason_code": "no_pending_unknown_nav"},
-                scene_override=scene_now,
-            )
-            return False
-
-        adapter_evt_id_raw = adapter_pending.get("event_id") if adapter_pending else None
-        adapter_evt_id = (
-            adapter_evt_id_raw.strip()
-            if isinstance(adapter_evt_id_raw, str) and adapter_evt_id_raw.strip()
-            else None
-        )
-        valid_evt_ids = {eid for eid in (orch_evt_id, adapter_evt_id) if eid}
-        cleaned_evt = event_id.strip() if isinstance(event_id, str) and event_id.strip() else None
-        if event_id is not None and cleaned_evt is None:
-            self._safe_log(
-                now_ms=now_ms,
-                category="unknown_nav_clear_rejected",
-                summary="未知导航核销被拒绝：提交的事件凭据为空",
-                result="REJECTED",
-                human_review_required=True,
-                human_annotation=f"操作员 {cleaned_op} 提交空未知导航事件凭据",
-                metadata={"reason_code": "empty_unknown_nav_event_id"},
-                scene_override=scene_now,
-            )
-            return False
-        if self.config.mode == "hardware" and valid_evt_ids and cleaned_evt is None:
-            self._safe_log(
-                now_ms=now_ms,
-                category="unknown_nav_clear_rejected",
-                summary="未知导航核销被拒绝：hardware 模式必须显式绑定当前待核清事件编号",
-                result="REJECTED",
-                human_review_required=True,
-                human_annotation=f"操作员 {cleaned_op} 缺少待核清事件编号",
-                metadata={"reason_code": "missing_unknown_nav_event_id"},
-                scene_override=scene_now,
-            )
-            return False
-        if cleaned_evt is not None and valid_evt_ids and cleaned_evt not in valid_evt_ids:
-            self._safe_log(
-                now_ms=now_ms,
-                category="unknown_nav_clear_rejected",
-                summary=f"未知导航核销被拒绝：事件凭据不匹配（提交={cleaned_evt}），拒绝错配或旧事件重放",
-                result="REJECTED",
-                human_review_required=True,
-                human_annotation=f"操作员 {cleaned_op} 提交错误未知导航事件凭据",
-                metadata={
-                    "reason_code": "unknown_nav_event_id_mismatch",
-                    "submitted_event_id": cleaned_evt,
-                    "orchestrator_event_id": orch_evt_id or "",
-                    "adapter_event_id": adapter_evt_id or "",
-                },
-                scene_override=scene_now,
-            )
-            return False
-
-        # 若适配器实现 NavUnknownClearancePort，必须先确认适配器侧核销成功，再结算编排侧
-        adapter_clear_fn = getattr(self._nav, "acknowledge_unknown_submission_cleared", None)
-        adapter_cleared: bool | None = None
-        if callable(adapter_clear_fn):
-            target_adapter_evt = adapter_evt_id or cleaned_evt or orch_evt_id or ""
-            try:
-                adapter_cleared = (
-                    adapter_clear_fn(
-                        event_id=target_adapter_evt,
-                        operator_id=cleaned_op,
-                        evidence=eff_evidence,
-                        now_ms=now_ms,
-                    )
-                    is True
-                )
-            except Exception as exc:
+            if event_id is not None and event_id.strip() and event_id.strip() != structured_evidence.event_id:
                 self._safe_log(
                     now_ms=now_ms,
                     category="unknown_nav_clear_rejected",
-                    summary=f"未知导航核销被拒绝：导航适配器核销异常（{type(exc).__name__}），保留锁定",
+                    summary="未知导航核销被拒绝：结构化核查证据事件号与提交事件号不一致",
                     result="REJECTED",
                     human_review_required=True,
-                    human_annotation=f"操作员 {cleaned_op} 底层导航核销异常",
-                    metadata={
-                        "reason_code": "adapter_clearance_exception",
-                        "adapter_cleared": False,
-                        "error": redact_audit_text(str(exc)),
-                    },
-                    scene_override=scene_now,
+                    human_annotation=f"操作员 {cleaned_op} 提交的结构化证据事件号不一致",
+                    metadata={"reason_code": "structured_evidence_event_mismatch"},
                 )
                 return False
-            if adapter_cleared is not True:
+            if event_id is None:
+                event_id = structured_evidence.event_id
+            eff_evidence = structured_evidence.to_statement()
+        else:
+            eff_evidence = (evidence if evidence is not None else (note or "")).strip()
+            if not _is_valid_unknown_nav_evidence(eff_evidence):
                 self._safe_log(
                     now_ms=now_ms,
                     category="unknown_nav_clear_rejected",
-                    summary="未知导航核销被拒绝：导航适配器未确认核销，保留编排未知导航锁定",
+                    summary="未知导航核销被拒绝：缺少有效的核查依据与已停止/未受理结论",
                     result="REJECTED",
                     human_review_required=True,
-                    human_annotation=f"操作员 {cleaned_op} 底层导航适配器拒绝核销",
-                    metadata={
-                        "reason_code": "adapter_clearance_rejected",
-                        "adapter_cleared": False,
-                        "adapter_event_id": adapter_evt_id or "",
-                    },
-                    scene_override=scene_now,
+                    human_annotation=f"操作员 {cleaned_op} 提交的核销依据不足",
+                    metadata={"reason_code": "insufficient_clearance_evidence"},
                 )
                 return False
 
         with self._lock:
-            if self._state_epoch != epoch_before or (
-                orch_evt_id is not None and self._unknown_nav_event_id != orch_evt_id
-            ):
-                scene_after = self._scene
-                race_blocked = True
+            if self._nav_clearance_in_flight > 0:
+                scene_busy = self._scene
+                clearance_busy = True
             else:
+                self._nav_clearance_in_flight += 1
+                clearance_busy = False
+                orch_has_unknown = self._unconfirmed_unknown_nav
+                orch_evt_id = self._unknown_nav_event_id
+                bound_adapter_evt_id = self._unknown_nav_adapter_event_id
+                orch_target = dict(self._unknown_nav_target) if self._unknown_nav_target else None
+                epoch_before = self._state_epoch
+                scene_now = self._scene
+
+        if clearance_busy:
+            self._safe_log(
+                now_ms=now_ms,
+                category="unknown_nav_clear_rejected",
+                summary="未知导航核销被拒绝：已有核销操作正在执行中，禁止并发重入",
+                result="REJECTED",
+                human_review_required=True,
+                human_annotation=f"操作员 {cleaned_op} 并发核销被拒",
+                metadata={"reason_code": "clearance_in_flight"},
+                scene_override=scene_busy,
+            )
+            return False
+
+        try:
+            adapter_pending: dict[str, Any] | None = None
+            get_pending_fn = getattr(self._nav, "get_pending_unknown_nav", None)
+            if callable(get_pending_fn):
+                try:
+                    raw_pending = get_pending_fn()
+                    if isinstance(raw_pending, dict) and raw_pending:
+                        adapter_pending = dict(raw_pending)
+                except Exception as exc:
+                    self._safe_log(
+                        now_ms=now_ms,
+                        category="unknown_nav_clear_rejected",
+                        summary=f"未知导航核销被拒绝：读取导航适配器待核清记录异常（{type(exc).__name__}）",
+                        result="REJECTED",
+                        human_review_required=True,
+                        human_annotation=f"操作员 {cleaned_op} 读取底层未知导航记录失败",
+                        metadata={"reason_code": "adapter_pending_query_error", "error": redact_audit_text(str(exc))},
+                        scene_override=scene_now,
+                    )
+                    return False
+
+            if not orch_has_unknown and adapter_pending is None:
+                self._safe_log(
+                    now_ms=now_ms,
+                    category="unknown_nav_clear_rejected",
+                    summary="未知导航核销被拒绝：当前不存在待核清的未知导航提交记录",
+                    result="REJECTED",
+                    human_review_required=True,
+                    human_annotation=f"操作员 {cleaned_op} 在无待核清任务时发起核销",
+                    metadata={"reason_code": "no_pending_unknown_nav"},
+                    scene_override=scene_now,
+                )
+                return False
+
+            cur_adapter_evt_raw = adapter_pending.get("event_id") if adapter_pending else None
+            cur_adapter_evt_id = (
+                cur_adapter_evt_raw.strip()
+                if isinstance(cur_adapter_evt_raw, str) and cur_adapter_evt_raw.strip()
+                else None
+            )
+
+            # C08 V2.4：严格核对编排首次锁定绑定的原始适配器事件号与目标，禁止用新提交覆盖或误清其他提交
+            if orch_has_unknown and bound_adapter_evt_id is not None:
+                binding_ok = (
+                    adapter_pending is not None
+                    and cur_adapter_evt_id == bound_adapter_evt_id
+                    and (
+                        orch_target is None
+                        or (
+                            adapter_pending.get("map_id") == orch_target.get("map_id")
+                            and adapter_pending.get("target_id") == orch_target.get("target_id")
+                        )
+                    )
+                )
+                if not binding_ok:
+                    self._safe_log(
+                        now_ms=now_ms,
+                        category="unknown_nav_clear_rejected",
+                        summary="未知导航核销被拒绝：导航适配器当前待核记录与编排首次绑定的原始提交不一致，禁止误清",
+                        result="REJECTED",
+                        human_review_required=True,
+                        human_annotation=f"操作员 {cleaned_op} 核销因跨层原始提交错配被拦截",
+                        metadata={
+                            "reason_code": "unknown_nav_binding_mismatch",
+                            "orchestrator_event_id": orch_evt_id or "",
+                            "bound_adapter_event_id": bound_adapter_evt_id,
+                            "current_adapter_event_id": cur_adapter_evt_id or "",
+                        },
+                        scene_override=scene_now,
+                    )
+                    return False
+            elif orch_has_unknown and adapter_pending is not None and orch_target is not None:
+                if (
+                    adapter_pending.get("map_id") != orch_target.get("map_id")
+                    or adapter_pending.get("target_id") != orch_target.get("target_id")
+                ):
+                    self._safe_log(
+                        now_ms=now_ms,
+                        category="unknown_nav_clear_rejected",
+                        summary="未知导航核销被拒绝：导航适配器待核目标与编排记录目标不一致",
+                        result="REJECTED",
+                        human_review_required=True,
+                        human_annotation=f"操作员 {cleaned_op} 核销目标错配被拦截",
+                        metadata={"reason_code": "unknown_nav_target_mismatch"},
+                        scene_override=scene_now,
+                    )
+                    return False
+
+            effective_adapter_evt_id = (
+                bound_adapter_evt_id
+                if bound_adapter_evt_id is not None
+                else cur_adapter_evt_id
+            )
+            valid_evt_ids = {
+                eid
+                for eid in (
+                    orch_evt_id,
+                    bound_adapter_evt_id if bound_adapter_evt_id is not None else cur_adapter_evt_id,
+                )
+                if eid
+            }
+            cleaned_evt = event_id.strip() if isinstance(event_id, str) and event_id.strip() else None
+            if event_id is not None and cleaned_evt is None:
+                self._safe_log(
+                    now_ms=now_ms,
+                    category="unknown_nav_clear_rejected",
+                    summary="未知导航核销被拒绝：提交的事件凭据为空",
+                    result="REJECTED",
+                    human_review_required=True,
+                    human_annotation=f"操作员 {cleaned_op} 提交空未知导航事件凭据",
+                    metadata={"reason_code": "empty_unknown_nav_event_id"},
+                    scene_override=scene_now,
+                )
+                return False
+            if self.config.mode == "hardware" and valid_evt_ids and cleaned_evt is None:
+                self._safe_log(
+                    now_ms=now_ms,
+                    category="unknown_nav_clear_rejected",
+                    summary="未知导航核销被拒绝：hardware 模式必须显式绑定当前待核清事件编号",
+                    result="REJECTED",
+                    human_review_required=True,
+                    human_annotation=f"操作员 {cleaned_op} 缺少待核清事件编号",
+                    metadata={"reason_code": "missing_unknown_nav_event_id"},
+                    scene_override=scene_now,
+                )
+                return False
+            if cleaned_evt is not None and valid_evt_ids and cleaned_evt not in valid_evt_ids:
+                self._safe_log(
+                    now_ms=now_ms,
+                    category="unknown_nav_clear_rejected",
+                    summary=f"未知导航核销被拒绝：事件凭据不匹配（提交={cleaned_evt}），拒绝错配或旧事件重放",
+                    result="REJECTED",
+                    human_review_required=True,
+                    human_annotation=f"操作员 {cleaned_op} 提交错误未知导航事件凭据",
+                    metadata={
+                        "reason_code": "unknown_nav_event_id_mismatch",
+                        "submitted_event_id": cleaned_evt,
+                        "orchestrator_event_id": orch_evt_id or "",
+                        "adapter_event_id": effective_adapter_evt_id or "",
+                    },
+                    scene_override=scene_now,
+                )
+                return False
+
+            if structured_evidence is not None:
+                expected_ref = orch_target or adapter_pending or {}
+                if (
+                    expected_ref.get("map_id") is not None
+                    and structured_evidence.map_id != expected_ref.get("map_id")
+                ) or (
+                    structured_evidence.target_id is not None
+                    and expected_ref.get("target_id") is not None
+                    and structured_evidence.target_id != expected_ref.get("target_id")
+                ):
+                    self._safe_log(
+                        now_ms=now_ms,
+                        category="unknown_nav_clear_rejected",
+                        summary="未知导航核销被拒绝：结构化核查证据目标与待核清提交不一致",
+                        result="REJECTED",
+                        human_review_required=True,
+                        human_annotation=f"操作员 {cleaned_op} 结构化证据目标不匹配",
+                        metadata={"reason_code": "structured_evidence_target_mismatch"},
+                        scene_override=scene_now,
+                    )
+                    return False
+
+            # 若适配器实现 NavUnknownClearancePort，严格使用绑定的原始适配器事件号发起核销
+            adapter_clear_fn = getattr(self._nav, "acknowledge_unknown_submission_cleared", None)
+            adapter_cleared: bool | None = None
+            target_adapter_evt = (
+                bound_adapter_evt_id or cur_adapter_evt_id or cleaned_evt or orch_evt_id or ""
+            )
+
+            def _rollback_adapter_clearance(reason_tag: str) -> bool:
+                if adapter_cleared is not True or not target_adapter_evt:
+                    return False
+                rollback_fn = getattr(self._nav, "rollback_unknown_submission_clearance", None)
+                if not callable(rollback_fn):
+                    return False
+                try:
+                    return rollback_fn(event_id=target_adapter_evt, reason=reason_tag) is True
+                except Exception:
+                    return False
+
+            if callable(adapter_clear_fn):
+                try:
+                    adapter_cleared = (
+                        adapter_clear_fn(
+                            event_id=target_adapter_evt,
+                            operator_id=cleaned_op,
+                            evidence=eff_evidence,
+                            now_ms=now_ms,
+                        )
+                        is True
+                    )
+                except Exception as exc:
+                    self._safe_log(
+                        now_ms=now_ms,
+                        category="unknown_nav_clear_rejected",
+                        summary=f"未知导航核销被拒绝：导航适配器核销异常（{type(exc).__name__}），保留锁定",
+                        result="REJECTED",
+                        human_review_required=True,
+                        human_annotation=f"操作员 {cleaned_op} 底层导航核销异常",
+                        metadata={
+                            "reason_code": "adapter_clearance_exception",
+                            "adapter_cleared": False,
+                            "error": redact_audit_text(str(exc)),
+                        },
+                        scene_override=scene_now,
+                    )
+                    return False
+                if adapter_cleared is not True:
+                    self._safe_log(
+                        now_ms=now_ms,
+                        category="unknown_nav_clear_rejected",
+                        summary="未知导航核销被拒绝：导航适配器未确认核销，保留编排未知导航锁定",
+                        result="REJECTED",
+                        human_review_required=True,
+                        human_annotation=f"操作员 {cleaned_op} 底层导航适配器拒绝核销",
+                        metadata={
+                            "reason_code": "adapter_clearance_rejected",
+                            "adapter_cleared": False,
+                            "adapter_event_id": effective_adapter_evt_id or "",
+                        },
+                        scene_override=scene_now,
+                    )
+                    return False
+
+            # C08 V2.4 检查点 1：核销返回后先核验期间未发生并发停止/新安全风险；若冲突则回滚适配器且绝不写 CLEARED
+            with self._lock:
+                if self._state_epoch != epoch_before or (
+                    orch_evt_id is not None and self._unknown_nav_event_id != orch_evt_id
+                ):
+                    scene_after = self._scene
+                    race_blocked = True
+                else:
+                    scene_after = self._scene
+                    race_blocked = False
+
+            if race_blocked:
+                rolled_back = _rollback_adapter_clearance("new_risk_during_clearance")
+                self._safe_log(
+                    now_ms=now_ms,
+                    category="unknown_nav_clear_rejected",
+                    summary="未知导航核销被拒绝：核销期间出现新的安全风险或状态切换，旧核销已作废",
+                    result="REJECTED",
+                    human_review_required=True,
+                    human_annotation=f"操作员 {cleaned_op} 核销因新安全风险被作废",
+                    metadata={
+                        "reason_code": "new_risk_during_clearance",
+                        "adapter_rolled_back": rolled_back,
+                    },
+                    scene_override=scene_after,
+                )
+                return False
+
+            # C08 V2.4 检查点 2：严格确认 CLEARED 审计持久化返回字面 True 后方可清除编排锁定；失败则回滚适配器并保留待核记录
+            clear_meta: dict[str, Any] = {
+                "operator_id": cleaned_op,
+                "orchestrator_event_id": orch_evt_id or "",
+                "adapter_event_id": effective_adapter_evt_id or "",
+                "target": orch_target or adapter_pending or {},
+                "evidence": eff_evidence,
+                "adapter_cleared": adapter_cleared,
+            }
+            if structured_evidence is not None:
+                clear_meta["structured_evidence"] = structured_evidence.model_dump(mode="json")
+            safe_meta = redact_audit_value(clear_meta)
+            cleared_entry = AuditLogEntry(
+                event_id=f"evt_{uuid.uuid4().hex[:12]}",
+                timestamp_ms=now_ms,
+                site_id=self.config.site_id,
+                scene=scene_after,
+                category="unknown_nav_cleared",
+                summary=redact_audit_text(f"人工核清缺号/未知导航状态：{eff_evidence}"),
+                result="CLEARED",
+                human_review_required=False,
+                human_annotation=redact_audit_text(f"操作员 {cleaned_op} 现场确认未知导航任务已停止"),
+                metadata=safe_meta if isinstance(safe_meta, dict) else {},
+            )
+            audit_persisted = False
+            audit_err = ""
+            try:
+                audit_persisted = self._audit.append_event(cleared_entry) is True
+            except Exception as exc:
+                audit_persisted = False
+                audit_err = type(exc).__name__
+
+            if not audit_persisted:
+                rolled_back = _rollback_adapter_clearance("audit_persist_failed")
+                self._safe_log(
+                    now_ms=now_ms,
+                    category="unknown_nav_clear_rejected",
+                    summary="未知导航核销被拒绝：CLEARED 审计记录未确认持久化，已保留待核清锁定",
+                    result="REJECTED",
+                    human_review_required=True,
+                    human_annotation=f"操作员 {cleaned_op} 核销审计落库失败",
+                    metadata={
+                        "reason_code": "clearance_audit_persist_failed",
+                        "audit_error": audit_err,
+                        "adapter_rolled_back": rolled_back,
+                    },
+                    scene_override=scene_after,
+                )
+                return False
+
+            # C08 V2.4 检查点 3：CLEARED 审计已确认落库，原子结算清除编排侧未知导航锁定
+            with self._lock:
                 self._settle_stop_locked(
                     channels_ok=None,
                     remaining_nav=list(self._unconfirmed_nav_tasks),
@@ -1567,41 +1915,10 @@ class MissionOrchestrator:
                     clear_unknown_nav=True,
                     escalate_to_fault=False,
                 )
-                scene_after = self._scene
-                race_blocked = False
-
-        if race_blocked:
-            self._safe_log(
-                now_ms=now_ms,
-                category="unknown_nav_clear_rejected",
-                summary="未知导航核销被拒绝：核销期间出现新的安全风险或状态切换，旧核销已作废",
-                result="REJECTED",
-                human_review_required=True,
-                human_annotation=f"操作员 {cleaned_op} 核销因新安全风险被作废",
-                metadata={"reason_code": "new_risk_during_clearance"},
-                scene_override=scene_after,
-            )
-            return False
-
-        self._safe_log(
-            now_ms=now_ms,
-            category="unknown_nav_cleared",
-            summary=f"人工核清缺号/未知导航状态：{eff_evidence}",
-            result="CLEARED",
-            human_annotation=f"操作员 {cleaned_op} 现场确认未知导航任务已停止",
-            metadata=redact_audit_value(
-                {
-                    "operator_id": cleaned_op,
-                    "orchestrator_event_id": orch_evt_id or "",
-                    "adapter_event_id": adapter_evt_id or "",
-                    "target": orch_target or adapter_pending or {},
-                    "evidence": eff_evidence,
-                    "adapter_cleared": adapter_cleared,
-                }
-            ),  # type: ignore[arg-type]
-            scene_override=scene_after,
-        )
-        return True
+            return True
+        finally:
+            with self._lock:
+                self._nav_clearance_in_flight = max(0, self._nav_clearance_in_flight - 1)
 
     def _assert_audit_writable(self) -> None:
         """需审计留痕的业务动作前校验审计存储可写（S01）；绝不在急停/停机路径调用。"""
@@ -2179,9 +2496,10 @@ class MissionOrchestrator:
         sw_event_id: str | None = None,
         hw_event_id: str | None = None,
     ) -> bool:
-        """P0-R01/03 & P1-R05/06/07：延迟 ACK、上升沿去重、子集收缩不双计、同事件软急停单飞重试。"""
+        """P0-R01/03 & P1-R05/06/07 & C07：延迟 ACK、上升沿去重、子集收缩不双计、同事件软急停单飞重试、风险代次轮换恢复事件。"""
         full_sig = (risk_kind, alert_signature)
         incoming_tokens = self._build_risk_tokens(risk_kind, alert_signature, sw_event_id, hw_event_id)
+        peek_rv, _, _ = self._peek_adapter_risk_version()
         is_ack_only = False
         with self._lock:
             already_estop = self._scene == SceneMode.ESTOP and self._owner == ControlOwner.HUMAN
@@ -2204,6 +2522,11 @@ class MissionOrchestrator:
 
             new_sw_event = bool(sw_event_id) and (sw_event_id != self._latched_sw_event_id)
             new_hw_event = bool(hw_event_id) and (hw_event_id != self._latched_hw_event_id)
+            new_risk_version = bool(
+                peek_rv is not None
+                and self._active_recovery_risk_version is not None
+                and peek_rv > self._active_recovery_risk_version
+            )
             reappeared_after_clear = already_estop and (not self._risk_active_currently) and (
                 risk_kind != "software_estop"
             )
@@ -2226,13 +2549,19 @@ class MissionOrchestrator:
                     and self._latched_safety_signature[0] in ("h1_fatal", "hardware_estop")
                 )
             )
-            sw_echo = risk_kind == "software_estop" and self._latched_sw_estop_sent and already_estop
+            sw_echo = (
+                risk_kind == "software_estop"
+                and self._latched_sw_estop_sent
+                and already_estop
+                and (not new_risk_version)
+            )
 
             same_risk = (
                 already_estop
                 and (not reappeared_after_clear)
                 and (not new_sw_event)
                 and (not new_hw_event)
+                and (not new_risk_version)
                 and (
                     self._latched_safety_signature == full_sig
                     or subset_of_latched
@@ -2293,9 +2622,13 @@ class MissionOrchestrator:
                 preferred_rec_evt = hw_event_id or sw_event_id
                 self._issue_recovery_event_id_locked(
                     preferred_id=preferred_rec_evt,
-                    require_explicit=bool(hw_event_id or sw_event_id),
+                    require_explicit=bool(hw_event_id or sw_event_id or new_risk_version),
                     force_rotate=(not already_estop) or (not same_risk),
                 )
+                if peek_rv is not None:
+                    self._active_recovery_risk_version = max(
+                        self._active_recovery_risk_version or 0, peek_rv
+                    )
                 if need_software_estop:
                     self._latched_sw_estop_sent = True
                 self._state_epoch += 1
@@ -3002,10 +3335,31 @@ class MissionOrchestrator:
                 )
                 return ArbitrationDecision(False, str(exc), scene_after)
 
-        # 2. 锁外读取并校验测试灯态新鲜度（P1-R12：保存不可变副本与入口单调时基，防止共享可变对象与默认时钟漏检过期）
+        # 2. 锁外读取并校验测试灯态新鲜度（P1-R12 / C11 方案 A：保存不可变副本、零 I/O 本地版本基线与入口单调时基）
+        def _read_signal_version() -> int | None:
+            getter = getattr(self._signal, "get_signal_state_version", None)
+            if callable(getter):
+                val = getter()
+                return val if type(val) is int else None
+            attr = getattr(self._signal, "signal_state_version", None)
+            return attr if type(attr) is int else None
+
+        def _peek_signal_cached() -> SignalLampState | None:
+            peeker = getattr(self._signal, "peek_cached_lamp_state", None)
+            if callable(peeker):
+                val = peeker()
+                return val if isinstance(val, SignalLampState) else None
+            return None
+
         raw_lamp = self._signal.get_latest_lamp_state()
         lamp = raw_lamp.model_copy(deep=True) if hasattr(raw_lamp, "model_copy") else raw_lamp
         initial_lamp_phase = lamp.phase
+        try:
+            initial_signal_version = _read_signal_version()
+        except Exception:
+            initial_signal_version = None
+        has_peek_cached_lamp = callable(getattr(self._signal, "peek_cached_lamp_state", None))
+        has_local_signal_observer = (initial_signal_version is not None) or has_peek_cached_lamp
         entry_mono_ms = float(self._monotonic()) * 1000.0
         if not lamp.is_fresh(now_ms, self.config.signal_ttl_sec):
             reason_base = f"测试信号灯态失效或超时（phase={lamp.phase.value}, age_ms={now_ms - lamp.timestamp_ms}）"
@@ -3139,12 +3493,29 @@ class MissionOrchestrator:
             return now_ms + elapsed_ms
 
         def _local_signal_still_valid() -> bool:
-            """C11 / P1-R12：零外部读灯的本地时钟新鲜度与授权指令时效校验（用于动作-音频同步窗内及快速预检）。"""
+            """C11 方案 A / P1-R12：零外部网络拉灯的本地版本号、缓存灯态与时钟有效期校验（预检后/动作后/音频最终提交前通用）。"""
             cur_now = _resolve_cur_now_ms()
             if cur_now is None:
                 return False
             if not lamp.is_fresh(cur_now, self.config.signal_ttl_sec):
                 return False
+            if initial_signal_version is not None:
+                try:
+                    cur_ver = _read_signal_version()
+                except Exception:
+                    return False
+                if cur_ver != initial_signal_version:
+                    return False
+            if has_peek_cached_lamp:
+                try:
+                    cached_lamp = _peek_signal_cached()
+                except Exception:
+                    return False
+                if cached_lamp is not None:
+                    if cached_lamp.phase != initial_lamp_phase:
+                        return False
+                    if not cached_lamp.is_fresh(cur_now, self.config.signal_ttl_sec):
+                        return False
             if command is not None:
                 if not command.authorized or not command.operator_id.strip():
                     return False
@@ -3159,7 +3530,7 @@ class MissionOrchestrator:
             return True
 
         def _pre_dispatch_signal_still_valid() -> bool:
-            """P1-R12：仅在媒体预检阻塞或时钟推进时重拉最新灯态，拦停预检期切相或过期旧宣传。"""
+            """P1-R12：仅对无本地变化观测接口的纯拉取灯源在媒体预检阻塞或时钟推进时重拉最新灯态。"""
             try:
                 latest_lamp = self._signal.get_latest_lamp_state()
             except Exception:
@@ -3185,7 +3556,9 @@ class MissionOrchestrator:
             return True
 
         def _should_recheck_external_signal(elapsed_ms: float) -> bool:
-            """C11：普通无阻塞单步保持仅 1 次读灯；仅当媒体预检显著阻塞或参考时钟前进时重读外部灯源。"""
+            """C11 方案 A：已实现本地零 I/O 变化观测的灯源永不追加外部读灯；纯拉取灯源仅在预检阻塞或时钟前进时复读。"""
+            if has_local_signal_observer:
+                return False
             if elapsed_ms >= self._signal_recheck_threshold_ms:
                 return True
             if self._clock_ms_fn is not None:
@@ -3198,7 +3571,7 @@ class MissionOrchestrator:
         network_online = self.config.network_mode == "online_lan"
         try:
             with self.executor._orchestrator_dispatch_scope(), self.executor.cancel_scope(
-                lambda: self._is_preempted(epoch)
+                lambda: self._is_preempted(epoch) or (not _local_signal_still_valid())
             ):
                 receipt = self.executor.execute_unit(
                     unit,
@@ -4344,16 +4717,19 @@ class MissionOrchestrator:
         try:
             raw_ok, raw_task_id = self._nav.navigate_to_goal(map_id=map_id, target_id=target_id, task_id=0)
         except Exception as exc:
-            # P0-R04 / C08：底层导航抛超时/传输异常时任务可能已在设备侧排队，释放计数同一临界区内锁定未知导航并阻断二发
+            # P0-R04 / C08 V2.4：底层导航抛超时/传输异常时任务可能已在设备侧排队，锁外先抓取适配器原始事件绑定，
+            # 同一临界区内锁定未知导航并固化绑定 (orchestrator_event_id, adapter_event_id, target)
+            adapter_pending_now = self._read_nav_pending_snapshot()
             with self._lock:
                 self._nav_dispatches_in_flight.pop(dispatch_seq, None)
                 unknown_seq = self._next_stop_seq_locked()
-                self._unknown_nav_event_id = f"nav_unk_{unknown_seq}"
-                self._unknown_nav_target = {
-                    "map_id": map_id,
-                    "target_id": target_id,
-                    "timestamp_ms": now_ms,
-                }
+                unk_evt_id, bound_adapter_evt_id = self._bind_unknown_nav_locked(
+                    map_id=map_id,
+                    target_id=target_id,
+                    now_ms=now_ms,
+                    unknown_seq=unknown_seq,
+                    adapter_pending=adapter_pending_now,
+                )
                 self._settle_stop_locked(
                     remaining_nav=[],
                     sw_ok=None,
@@ -4362,7 +4738,6 @@ class MissionOrchestrator:
                 )
                 scene_after = self._scene
                 unconfirmed_reason = self._stop_unconfirmed_reason
-                unk_evt_id = self._unknown_nav_event_id
             self._safe_log(
                 now_ms=now_ms,
                 category="patrol_nav",
@@ -4373,6 +4748,7 @@ class MissionOrchestrator:
                 metadata={
                     "task_id": "",
                     "unknown_nav_event_id": unk_evt_id or "",
+                    "adapter_event_id": bound_adapter_evt_id or "",
                     "map_id": map_id,
                     "target_id": target_id,
                     "error": redact_audit_text(str(exc)),
@@ -4388,10 +4764,12 @@ class MissionOrchestrator:
         is_explicit_rejected = (raw_ok is False) and (not is_explicit_unconfirmed)
         is_unknown_outcome = not (is_accepted or is_explicit_rejected)
 
+        adapter_pending_now = self._read_nav_pending_snapshot() if is_unknown_outcome else None
         need_cancel = False
         stale_preempted = False
         cancel_op_seq: int | None = None
         unk_evt_id: str | None = None
+        bound_adapter_evt_id: str | None = None
         with self._lock:
             self._nav_dispatches_in_flight.pop(dispatch_seq, None)
             if self._is_preempted_locked(epoch):
@@ -4402,13 +4780,13 @@ class MissionOrchestrator:
                     cancel_op_seq = self._next_stop_seq_locked()
                 elif is_unknown_outcome:
                     unknown_seq = self._next_stop_seq_locked()
-                    self._unknown_nav_event_id = f"nav_unk_{unknown_seq}"
-                    self._unknown_nav_target = {
-                        "map_id": map_id,
-                        "target_id": target_id,
-                        "timestamp_ms": now_ms,
-                    }
-                    unk_evt_id = self._unknown_nav_event_id
+                    unk_evt_id, bound_adapter_evt_id = self._bind_unknown_nav_locked(
+                        map_id=map_id,
+                        target_id=target_id,
+                        now_ms=now_ms,
+                        unknown_seq=unknown_seq,
+                        adapter_pending=adapter_pending_now,
+                    )
                     self._settle_stop_locked(
                         remaining_nav=[],
                         sw_ok=None,
@@ -4421,13 +4799,13 @@ class MissionOrchestrator:
                     self._active_nav_tasks.append(normalized_id)
             elif is_unknown_outcome:
                 unknown_seq = self._next_stop_seq_locked()
-                self._unknown_nav_event_id = f"nav_unk_{unknown_seq}"
-                self._unknown_nav_target = {
-                    "map_id": map_id,
-                    "target_id": target_id,
-                    "timestamp_ms": now_ms,
-                }
-                unk_evt_id = self._unknown_nav_event_id
+                unk_evt_id, bound_adapter_evt_id = self._bind_unknown_nav_locked(
+                    map_id=map_id,
+                    target_id=target_id,
+                    now_ms=now_ms,
+                    unknown_seq=unknown_seq,
+                    adapter_pending=adapter_pending_now,
+                )
                 self._settle_stop_locked(
                     remaining_nav=[],
                     sw_ok=None,
@@ -4484,7 +4862,12 @@ class MissionOrchestrator:
                 result="UNCONFIRMED",
                 human_review_required=True,
                 human_annotation=f"操作员 {operator_id} 启动巡逻点位未确认",
-                metadata={"task_id": "", "stop_unconfirmed_reason": unconfirmed_reason},
+                metadata={
+                    "task_id": "",
+                    "unknown_nav_event_id": unk_evt_id or "",
+                    "adapter_event_id": bound_adapter_evt_id or "",
+                    "stop_unconfirmed_reason": unconfirmed_reason,
+                },
                 scene_override=scene_after,
             )
             return False, ""
@@ -4842,7 +5225,8 @@ class MissionOrchestrator:
         count_metric: bool = True,
         rotate_recovery_event: bool = True,
     ) -> None:
-        """最高优先级急停（P0-R01/06 + P1-R08）：立即锁定并按目标与 op_seq 独立停止软件急停、语音、动作与导航。"""
+        """最高优先级急停（P0-R01/06 + P1-R08 + C07）：立即锁定并按目标与 op_seq 独立停止软件急停、语音、动作与导航。"""
+        rv_before, _, _ = self._peek_adapter_risk_version()
         with self._lock:
             self._scene = SceneMode.ESTOP
             self._owner = ControlOwner.HUMAN
@@ -4856,7 +5240,7 @@ class MissionOrchestrator:
             sw_seq = op_seq
             has_nav = bool(self._active_nav_tasks or self._unconfirmed_nav_tasks)
             extra_traces, extra_motions = self._collect_pending_stop_targets_locked()
-            self._issue_recovery_event_id_locked(force_rotate=rotate_recovery_event)
+            issued_rec_evt = self._issue_recovery_event_id_locked(force_rotate=rotate_recovery_event)
             if safety_signature is not None:
                 self._latched_safety_signature = safety_signature
             if trigger_software:
@@ -4901,8 +5285,31 @@ class MissionOrchestrator:
             nav_all_cancelled, remaining_nav, cancelled_nav = self._cancel_tracked_nav_tasks()
         finally:
             self._finalize_worken_settlement(active_worken, now_ms, stop_confirmed=motion_audio_ok)
+            rv_after, sw_after, hw_after = self._peek_adapter_risk_version()
             with self._lock:
                 self._stop_in_flight = max(0, self._stop_in_flight - 1)
+                if rv_after is not None and self._active_recovery_event_id == issued_rec_evt:
+                    expected_max = (
+                        rv_before + (1 if trigger_software else 0)
+                        if rv_before is not None
+                        else rv_after
+                    )
+                    if rv_after > expected_max:
+                        self._active_recovery_risk_version = rv_after
+                        preferred_after: str | None = None
+                        for cand in (hw_after, sw_after):
+                            if cand and cand != self._active_recovery_event_id:
+                                preferred_after = cand
+                                break
+                        self._issue_recovery_event_id_locked(
+                            preferred_id=preferred_after,
+                            require_explicit=True,
+                            force_rotate=True,
+                        )
+                    else:
+                        self._active_recovery_risk_version = max(
+                            self._active_recovery_risk_version or 0, rv_after
+                        )
                 self._settle_stop_locked(
                     remaining_nav=remaining_nav,
                     cancelled_nav=cancelled_nav,
@@ -5092,6 +5499,7 @@ class MissionOrchestrator:
         if cleaned_op is None:
             return False
 
+        self._sync_recovery_event_with_adapter_risk()
         with self._lock:
             epoch_before = self._state_epoch
             stop_block_reason = self._check_recovery_preconditions_locked(event_id=event_id)
@@ -5182,6 +5590,8 @@ class MissionOrchestrator:
         """持 self._lock 校验恢复/软急停解除前的在途停机、未确认锁与当前事件凭据绑定。"""
         if self._recovery_in_flight > 0:
             return "已有恢复核查正在执行中，禁止并发重入"
+        if self._nav_clearance_in_flight > 0:
+            return "未知导航核销正在执行中，等待结算完成"
         if self._stop_in_flight > 0:
             return "停机操作仍在执行中"
         if self._self_check_in_flight > 0:
@@ -5229,6 +5639,7 @@ class MissionOrchestrator:
         if cleaned_op is None:
             return False
 
+        self._sync_recovery_event_with_adapter_risk()
         with self._lock:
             epoch_before = self._state_epoch
             stop_block_reason = self._check_recovery_preconditions_locked(event_id=event_id)
@@ -5257,17 +5668,30 @@ class MissionOrchestrator:
                     require_fresh_after_mono_s=lock_mono,
                 )
             )
-            # C07：仅当显式绑定当前恢复事件、鉴权/停机核清通过且底层未曾解除失败时，受控调用 release_software_estop()
+            # C07 V2.4：同步检查读取安全快照期间底层是否出现新风险代次；
+            # 若期间出现新风险，严禁继续代发解除或恢复 IDLE，但若本次检查刚发现新危险（如 H1/HDS 失联）仍须先交由 _lock_on_safety_risk 立即急停锁定。
+            self._sync_recovery_event_with_adapter_risk()
             cleaned_evt_for_release = (
                 event_id.strip() if isinstance(event_id, str) and event_id.strip() else None
             )
             with self._lock:
                 active_evt_now = self._active_recovery_event_id
+                epoch_still_valid = self._state_epoch == epoch_before
                 release_previously_failed = bool(
                     cleaned_evt_for_release and cleaned_evt_for_release in self._sw_release_failed_events
                 )
-            explicit_event_bound = (
+                release_previously_issued = bool(
+                    cleaned_evt_for_release and cleaned_evt_for_release in self._sw_release_issued_events
+                )
+            event_still_current = epoch_still_valid and not (
                 cleaned_evt_for_release is not None
+                and active_evt_now is not None
+                and cleaned_evt_for_release != active_evt_now
+            )
+
+            explicit_event_bound = (
+                event_still_current
+                and cleaned_evt_for_release is not None
                 and active_evt_now is not None
                 and cleaned_evt_for_release == active_evt_now
             )
@@ -5283,24 +5707,26 @@ class MissionOrchestrator:
                 and hw_evt is None
                 and callable(getattr(self._safety, "release_software_estop", None))
             ):
-                with self._lock:
-                    epoch_still_valid = self._state_epoch == epoch_before
-                if not epoch_still_valid:
-                    self._safe_log(
-                        now_ms=now_ms,
-                        category="recovery_blocked",
-                        summary="恢复被拒绝：请求解除软件急停前发生新的安全风险或状态切换",
-                        result="REJECTED",
-                        human_review_required=True,
-                        human_annotation=f"操作员 {cleaned_op} 旧恢复请求已被新事件作废",
-                        scene_override=SceneMode.ESTOP,
-                    )
-                    return False
-
                 already_pending = (
                     getattr(self._safety, "software_estop_release_pending", None) is True
                     or getattr(self._safety, "_release_pending", False) is True
                 )
+                if not already_pending and release_previously_issued:
+                    # 同一事件此前已发出解除但底层待确认状态已被撤销，说明旧授权已被新风险覆盖，禁止重发第二次解除
+                    with self._lock:
+                        self._issue_recovery_event_id_locked(require_explicit=True, force_rotate=True)
+                        self._state_epoch += 1
+                    self._safe_log(
+                        now_ms=now_ms,
+                        category="recovery_blocked",
+                        summary="恢复被拒绝：原解除待确认状态已失效，已换发新恢复事件，禁止旧授权重发解除",
+                        result="REJECTED",
+                        human_review_required=True,
+                        human_annotation=f"操作员 {cleaned_op} 旧恢复事件禁止重复解除",
+                        metadata={"reason_code": "software_estop_release_revoked"},
+                        scene_override=SceneMode.ESTOP,
+                    )
+                    return False
                 if not already_pending:
                     try:
                         release_ok = self._safety.release_software_estop() is True  # type: ignore[attr-defined]
@@ -5334,6 +5760,9 @@ class MissionOrchestrator:
                             scene_override=SceneMode.ESTOP,
                         )
                         return False
+                    with self._lock:
+                        if cleaned_evt_for_release:
+                            self._sw_release_issued_events.add(cleaned_evt_for_release)
                     self._safe_log(
                         now_ms=now_ms,
                         category="software_estop_release_requested",
@@ -5399,6 +5828,19 @@ class MissionOrchestrator:
                 )
                 return False
 
+            if not event_still_current:
+                self._safe_log(
+                    now_ms=now_ms,
+                    category="recovery_blocked",
+                    summary="恢复被拒绝：核查期间底层发生新的急停或安全风险，旧恢复授权已作废",
+                    result="REJECTED",
+                    human_review_required=True,
+                    human_annotation=f"操作员 {cleaned_op} 的旧恢复事件已被新风险作废",
+                    metadata={"reason_code": "recovery_event_rotated_by_new_risk"},
+                    scene_override=SceneMode.ESTOP,
+                )
+                return False
+
             # P1-R01：每次恢复均对全部当前必需端口执行完整复检，不靠上次失败集合缩减
             ports_ok, still_failed, fail_details = self._recheck_ports_for_recovery(
                 failed_ports_snapshot
@@ -5421,7 +5863,8 @@ class MissionOrchestrator:
                 )
                 return False
 
-            # P0-R02：提交 IDLE 前复核本地最新安全态，防止慢端口检查期间物理急停变真被过期读数放行
+            # P0-R02 / C07：提交 IDLE 前同步底层风险代次并复核本地最新安全态
+            self._sync_recovery_event_with_adapter_risk()
             local_ok, local_reason, local_kind, local_sig, local_sw, local_sw_evt, local_hw_evt = (
                 self._recheck_local_safety_before_commit()
             )
@@ -5472,8 +5915,10 @@ class MissionOrchestrator:
                     self._latched_sw_event_id = None
                     self._latched_hw_event_id = None
                     self._active_recovery_event_id = None
+                    self._active_recovery_risk_version = None
                     self._require_explicit_recovery_event = False
                     self._sw_release_failed_events.clear()
+                    self._sw_release_issued_events.clear()
                     self._last_safety_lock_mono_s = None
                     self._state_epoch += 1
                     blocked = False

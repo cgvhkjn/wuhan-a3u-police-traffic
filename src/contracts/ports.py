@@ -170,13 +170,14 @@ class NavReadinessPort(Protocol):
 
 @runtime_checkable
 class NavUnknownClearancePort(Protocol):
-    """吴鑫（src/adapters/）导航端口可选未知提交人工核销协议（C08 · P0）。
+    """吴鑫（src/adapters/）导航端口可选未知提交人工核销协议（C08 · P0 · V2.4）。
 
     跨组核销顺序约定：
-    1. 编排层完成操作员具名身份、服务端鉴权、事件绑定、核查依据与待核清存在性校验；
-    2. 读取 `get_pending_unknown_nav()` 获取待核清记录（含本地 `event_id`、目标点/位姿、原因）；
-    3. 调用 `acknowledge_unknown_submission_cleared(event_id=..., operator_id=..., evidence=..., now_ms=...)`；
-    4. 仅当适配器返回字面 `True` 且期间无新安全风险时，编排层方可结算自身未知锁并写入 `CLEARED` 审计。
+    1. 首次进入未知提交状态时，编排层即调用 `get_pending_unknown_nav()` 冻结绑定原始 `adapter_event_id` 与目标快照；
+    2. 人工核销时编排层先完成具名操作员、服务端鉴权、核查依据、原始绑定一致性（拒绝新提交错配）与单飞互斥校验；
+    3. 仅以首次绑定的原始 `adapter_event_id` 调用 `acknowledge_unknown_submission_cleared(...)`；
+    4. 适配器返回字面 `True` 后，编排层复核核销期间无新安全风险/停止事件，并严格确认 `CLEARED` 审计持久化返回字面 `True` 后方可清空编排锁定；
+    5. 若步骤 4 遭遇并发停机或审计写入失败，编排层立即调用可选 `NavUnknownClearanceRollbackPort.rollback_unknown_submission_clearance(...)` 无损恢复适配器待核记录，确保两侧一致、阻断派发且可重新核查重试。
     """
 
     def get_pending_unknown_nav(self) -> dict[str, Any] | None: ...
@@ -188,6 +189,24 @@ class NavUnknownClearancePort(Protocol):
         operator_id: str,
         evidence: str,
         now_ms: int,
+    ) -> bool: ...
+
+
+@runtime_checkable
+class NavUnknownClearanceRollbackPort(Protocol):
+    """吴鑫（src/adapters/）导航未知提交核销可选补偿回滚协议（C08 · P0 · V2.4）。
+
+    当 `acknowledge_unknown_submission_cleared()` 返回 `True` 后，编排层在最终提交前遭遇并发停机/新风险，
+    或 `CLEARED` 审计持久化返回 `False`/抛异常时，调用本接口按原 `event_id` 无损恢复待核清记录，
+    防止两侧记录分裂导致“编排仍锁但适配器已空、无法重试”。
+    仅当当前无新的未知记录、无在途导航提交且最近一次核销的原始记录 `event_id` 精确匹配时才允许恢复并返回 `True`。
+    """
+
+    def rollback_unknown_submission_clearance(
+        self,
+        *,
+        event_id: str,
+        reason: str = "",
     ) -> bool: ...
 
 
@@ -218,13 +237,16 @@ class SoftwareEstopReleasePort(Protocol):
 
 @runtime_checkable
 class SafetySnapshotPort(Protocol):
-    """吴鑫（src/adapters/）安全端口扩展协议（P0-01 / P0-R01 / P1-R19 / P1-R20）。
+    """吴鑫（src/adapters/）安全端口扩展协议（P0-01 / P0-R01 / P1-R19 / P1-R20 / C07 V2.4）。
 
     等价边界：
     - 可与 PR #41 属性 `pending_software_estop_id`、`pending_hardware_estop_id`、
       `acknowledge_hardware_estop(event_id) -> bool` 共同使用或由快照字段等价承载；
     - 仅当端口显式暴露 `has_internal_rate_limit is True`（单调时钟 >= 5s 实测保证）时，
-      编排层才免除本地 HDS 频控；禁止仅以方法存在或私有属性 `_hds_gate` 推定已限频。
+      编排层才免除本地 HDS 频控；禁止仅以方法存在或私有属性 `_hds_gate` 推定已限频；
+    - 适配器应通过可选零网络 I/O 方法 `peek_safety_snapshot()` 与单调递增的 `SafetySnapshot.risk_version`
+      暴露最新风险上升沿代次（任何软件/硬件/无线急停新上升沿、包括异常混合帧置位，均须递增 `risk_version`），
+      供编排层立即作废旧恢复授权并签发新恢复事件，杜绝旧事件重放发出二次解除或恢复 `IDLE`。
     """
 
     def get_safety_snapshot(self) -> SafetySnapshot:
@@ -241,6 +263,25 @@ class SignalSourcePort(Protocol):
     """吴鑫（src/adapters/）：隔离测试/模拟信号灯状态源。"""
 
     def get_latest_lamp_state(self) -> SignalLampState: ...
+
+
+@runtime_checkable
+class SignalChangeObserverPort(Protocol):
+    """信号灯源可选的零网络 I/O 本地状态变化观测协议（C11 方案 A · V2.4）。
+
+    适用对象：本地内存模拟灯源（如 `MockSignalSourceAdapter`）、ROS 2 / 后台推送缓存灯源或测试替身。
+    语义约定：
+    - `get_signal_state_version() -> int`（或只读整数属性 `signal_state_version: int`）：零网络 I/O 读取单调本地版本号；
+      每次相位变化、置过期或新灯态推送提交的同一临界区内必须原子递增，严禁触发外部 HTTP/RPC 拉取；
+    - `peek_cached_lamp_state() -> SignalLampState | None`：零网络 I/O 读取本地已缓存灯态，供核对相位与时效；
+    - 编排层在常规无阻塞单步中仅调用 `get_latest_lamp_state()` 一次（动作与音频之间零额外外部拉取），
+      在预检后、动作后及音频最终提交取消域内通过本协议零 I/O 感知同毫秒变灯或过期并即时拦截/复位；
+    - 纯拉取无推送缓存灯源（如 `HttpTestSignalSourceAdapter`）不实现本协议，同步窗口内不额外发网络拉灯，
+      其“同毫秒远端变灯无法在不发外部拉取的前提下被感知”的物理边界在契约中明示。
+    """
+
+    def get_signal_state_version(self) -> int: ...
+    def peek_cached_lamp_state(self) -> SignalLampState | None: ...
 
 
 @runtime_checkable
