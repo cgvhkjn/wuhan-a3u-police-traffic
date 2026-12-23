@@ -8,6 +8,7 @@ import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 from .models import CheckResult
@@ -593,7 +594,7 @@ def _interruption_ok(
     if stage == "预检后":
         return sequence == [stage] and receipt.motion_accepted is False and not resets
     return (
-        stage == "动作后"
+        stage in ("动作后", "播报提交前")
         and sequence == ["动作", stage, "复位"]
         and bool(motion_id)
         and receipt.motion_id == motion_id
@@ -605,7 +606,68 @@ def _interruption_ok(
     )
 
 
-def _signal_trial(root: Path, db: Path, stage: str, change: str) -> tuple[list[str], list[str]]:
+class _PullSignal:
+    """纯拉取对照，无版本或缓存接口。"""
+
+    def __init__(self, lamp, events):
+        self._lamp = lamp
+        self._events = events
+
+    def get_latest_lamp_state(self):
+        self._events.append("读灯")
+        return self._lamp
+
+
+class _ObservedSignal(_PullSignal):
+    def __init__(self, lamp, events):
+        super().__init__(lamp, events)
+        self._version = 0
+        self._lock = Lock()
+
+    def publish(self, lamp):
+        with self._lock:
+            self._lamp = lamp
+            self._version += 1
+
+    def get_latest_lamp_state(self):
+        with self._lock:
+            return super().get_latest_lamp_state()
+
+    def get_signal_state_version(self):
+        with self._lock:
+            return self._version
+
+    def peek_cached_lamp_state(self):
+        with self._lock:
+            return self._lamp
+
+
+def _mock_observer_issues(signal, red, green, now):
+    """替身通过不能替代实际模拟适配器的公开缓存契约。"""
+    getter = getattr(signal, "get_signal_state_version", None)
+    peek = getattr(signal, "peek_cached_lamp_state", None)
+
+    def version():
+        return getter() if callable(getter) else getattr(signal, "signal_state_version", None)
+
+    previous = version()
+    if type(previous) is not int or not callable(peek):
+        return ["MockSignalSourceAdapter 缺少整数版本或本地缓存接口"]
+    for phase, stamp in ((green, now), (red, now), (red, now - 60_000)):
+        signal.set_phase(phase, timestamp_ms=stamp)
+        current = version()
+        cached = peek()
+        if type(current) is not int or current <= previous or current != version():
+            return ["模拟灯源提交未递增版本或读取改变版本"]
+        if cached is None or cached.phase != phase or cached.timestamp_ms != stamp:
+            return ["模拟灯源缓存与刚提交的相位或时间戳不一致"]
+        previous = current
+    return []
+
+
+def _signal_trial(
+    root: Path, db: Path, stage: str, change: str, *, pull=False, advance=0
+) -> tuple[list[str], list[str]]:
     from adapters import AimDKRpcClient
     from adapters.a3u_audio import A3UAudioAdapter
     from adapters.mock_adapters import (
@@ -625,17 +687,22 @@ def _signal_trial(root: Path, db: Path, stage: str, change: str) -> tuple[list[s
     resets: list[tuple[str, bool]] = []
     motion_id_sent = ""
 
-    class SignalPort:
-        def get_latest_lamp_state(self) -> SignalLampState:
-            events.append("读灯")
-            changed = stage in events
-            phase = LampPhase.GREEN
-            if change == "红转绿":
-                phase = LampPhase.GREEN if changed else LampPhase.RED
-            elif change == "绿转红" and changed:
-                phase = LampPhase.RED
-            age = int(cfg.signal_ttl_sec * 1000) + 1 if changed and change == "过期" else 100
-            return SignalLampState(phase=phase, timestamp_ms=now_ms - age)
+    tick = now_ms
+    initial = LampPhase.RED if change == "红转绿" else LampPhase.GREEN
+    lamp = SignalLampState(phase=initial, timestamp_ms=now_ms - 100)
+    signal = (_PullSignal if pull else _ObservedSignal)(lamp, events)
+
+    def inject(point):
+        nonlocal tick
+        if point != stage or stage in events:
+            return
+        events.append(stage)
+        tick += advance
+        if change in ("推进", "自然过期"):
+            return
+        phase = LampPhase.RED if change == "绿转红" else LampPhase.GREEN
+        age = int(cfg.signal_ttl_sec * 1000) + 1 if change == "过期" else 100
+        signal.publish(SignalLampState(phase=phase, timestamp_ms=now_ms - age))
 
     class Motion(SimMotionAdapter):
         def play_motion(self, motion_id, *args, **kwargs):
@@ -643,8 +710,8 @@ def _signal_trial(root: Path, db: Path, stage: str, change: str) -> tuple[list[s
             events.append("动作")
             motion_id_sent = motion_id
             accepted = super().play_motion(motion_id, *args, **kwargs)
-            if stage == "动作后" and accepted is True:
-                events.append(stage)
+            if accepted is True:
+                inject("动作后")
             return accepted
 
         def reset_motion(self, motion_id=""):
@@ -656,8 +723,8 @@ def _signal_trial(root: Path, db: Path, stage: str, change: str) -> tuple[list[s
     class Audio(SimAudioAdapter):
         def media_ready(self, file_name):
             ready = super().media_ready(file_name)
-            if stage == "预检后" and ready is True:
-                events.append(stage)
+            if ready is True:
+                inject("预检后")
             return ready
 
         def play_media_file(self, *args, **kwargs):
@@ -669,7 +736,26 @@ def _signal_trial(root: Path, db: Path, stage: str, change: str) -> tuple[list[s
             return super().play_tts(*args, **kwargs)
 
     audio = Audio(tts_online=False)
-    if not stage:
+    if stage == "播报提交前":
+        # 使用真实适配器内的第二次素材核验，仅模拟传输，任何 RPC 都记录。
+        checks = []
+
+        def media_ready(name):
+            checks.append(name)
+            if len(checks) == 2 and motion_id_sent:
+                inject(stage)
+            return True
+
+        def transport(*args, **kwargs):
+            events.append("RPC")
+            raise AssertionError("灯态变化后禁止提交")
+
+        audio = A3UAudioAdapter(
+            tts_online=False,
+            media_ready=media_ready,
+            rpc_client=AimDKRpcClient(transport=transport),
+        )
+    if not stage and not pull:
         real = A3UAudioAdapter(tts_online=False, rpc_client=AimDKRpcClient(transport=_GateRPC()))
         if not any(
             getattr(audio, key, None) is False and getattr(real, key, None) is False
@@ -685,11 +771,15 @@ def _signal_trial(root: Path, db: Path, stage: str, change: str) -> tuple[list[s
             audio_port=audio,
             nav_port=SimNavAdapter(),
             safety_port=SimSafetyAdapter(),
-            signal_port=SignalPort(),
+            signal_port=signal,
+            clock_ms_fn=lambda: tick,
             audit_port=store,
         )
         decision = orch.handle_traffic_publicity_step(now_ms=now_ms)
-        if stage:
+        expected_reads = 2 if pull and advance else 1
+        if events[:1] != ["读灯"] or events.count("读灯") != expected_reads:
+            issues.append(f"{stage}{change}外部读灯次数或时序错误：{events}")
+        if stage and change != "推进":
             if not _interruption_ok(stage, events, decision, motion_id_sent, resets):
                 issues.append(f"{stage}{change}未按要求拦截或复位（{'→'.join(events)}）")
         else:
@@ -700,23 +790,56 @@ def _signal_trial(root: Path, db: Path, stage: str, change: str) -> tuple[list[s
                 and decision.receipt.audio_accepted is True
             ):
                 issues.append(f"未完整派发（{decision.reason}）")
-            issues.extend(_dispatch_order_issues(events))
+            if not stage:
+                issues.extend(_dispatch_order_issues(events))
+            order = ["读灯"] * expected_reads
+            if stage == "预检后":
+                order.insert(1, stage)
+            order.append("动作")
+            if stage == "动作后":
+                order.append(stage)
+            order.append("音频")
+            if stage and events != order:
+                issues.append(f"稳定派发顺序错误：{events}")
         return issues, events
     finally:
         store.close()
 
 
 def _check_c11_sync_executor_signal_poll_and_audio_attr(root: Path) -> CheckResult:
-    """稳定灯态按原读灯预算验收，另在两个外部调用返回时注入灯态变化。"""
+    """分别记录观测替身、纯拉取边界和实际适配器，三类均须通过。"""
+    from adapters import MockSignalSourceAdapter
+    from contracts.models import LampPhase
+    from orchestrator import load_site_config
+
+    cfg = load_site_config(root / "configs/sites/jiangan_1f_ramp_junction_sim.yaml")
+    edge = int(cfg.signal_ttl_sec * 1000) - 100
+    trials = [
+        ("稳定", "", "", False, 0),
+        ("稳定+1ms", "动作后", "推进", False, 1),
+        ("TTL边界", "动作后", "推进", False, edge),
+        ("TTL超限", "动作后", "自然过期", False, edge + 1),
+        ("纯拉取稳定", "", "", True, 0),
+        ("纯拉取预检推进", "预检后", "推进", True, 1),
+        ("音频二次核验", "播报提交前", "绿转红", False, 0),
+    ]
+    for stage in ("预检后", "动作后"):
+        for change in ("红转绿", "绿转红", "过期"):
+            trials.append((stage + change, stage, change, False, 0))
+    successes, issues = [], []
     with tempfile.TemporaryDirectory(prefix="gate_c11_") as tmp:
-        issues, events = _signal_trial(root, Path(tmp) / "stable.db", "", "")
-        successes = []
-        for stage in ("预检后", "动作后"):
-            for change in ("红转绿", "绿转红", "过期"):
-                failures, _ = _signal_trial(root, Path(tmp) / f"{stage}{change}.db", stage, change)
-                if not failures:
-                    successes.append(stage + change)
-                issues.extend(failures)
+        for idx, (label, stage, change, pull, advance) in enumerate(trials):
+            failures, _ = _signal_trial(
+                root, Path(tmp) / f"{idx}.db", stage, change, pull=pull, advance=advance
+            )
+            if failures:
+                issues.extend(f"{label}：{item}" for item in failures)
+            else:
+                successes.append(label)
+    now = 1_010_000
+    mock = MockSignalSourceAdapter(initial_phase=LampPhase.RED, now_ms_fn=lambda: now)
+    mock_issues = _mock_observer_issues(mock, LampPhase.RED, LampPhase.GREEN, now)
+    issues.extend(mock_issues)
     return CheckResult(
         check_id="C11",
         severity="P1",
@@ -727,13 +850,15 @@ def _check_c11_sync_executor_signal_poll_and_audio_attr(root: Path) -> CheckResu
         detail="；".join(
             [
                 *issues,
-                "稳定灯态 " + "→".join(events),
-                "安全拦截通过 " + ("、".join(successes) or "无"),
+                "模拟适配器观测接口" + ("失败" if mock_issues else "通过"),
+                f"场景通过 {len(successes)}/{len(trials)} " + "、".join(successes),
             ]
         ),
         files=(
             "src/orchestrator/sync_executor.py",
             "src/orchestrator/state_machine.py",
+            "src/contracts/ports.py",
+            "src/adapters/signal_source.py",
             "src/adapters/mock_adapters.py",
             "src/adapters/a3u_audio.py",
         ),
