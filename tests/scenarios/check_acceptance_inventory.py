@@ -29,10 +29,16 @@ TARGETS = (
     "tests/soak/test_soak_8h.py::test_critical2_per_channel_shutdown_on_hal_error_and_false_receipt",
 )
 # 原 CSV 是历史证据。30b5dba 增量单列，后续变化需人工核对，禁止动态扩充基线。
-ADDITIONS = (
+ALARM_ADDITIONS = (
     "tests/soak/test_alarm_clock.py::test_supervisor_handles_new_h1_without_recovery_request",
     "tests/soak/test_alarm_clock.py::test_hardware_lock_requires_confirmed_recovery_after_clear",
 )
+KB_ADDITIONS = (
+    "tests/scenarios/test_offline_admission.py::test_kb_without_local_review_blocks_hardware[missing-date]",
+    "tests/scenarios/test_offline_admission.py::test_kb_without_local_review_blocks_hardware[missing-reviewer]",
+    "tests/scenarios/test_offline_admission.py::test_kb_without_local_review_blocks_hardware[other-site]",
+)
+ADDITIONS = ALARM_ADDITIONS + KB_ADDITIONS
 
 
 def _rows(file: str, count: int, key: str) -> list[dict[str, str]]:
@@ -67,9 +73,15 @@ def inventory() -> dict[str, str]:
     if groups != {(s, k): 20 for s in ("1F", "8F") for k in ("api", "manual")}:
         raise ValueError("叫号必须两站两源各 20 笔")
     _rows("assets_84.csv", 84, "索引")
+    if len(set(ADDITIONS)) != len(ADDITIONS):
+        raise ValueError("固定增量重复")
     if set(ADDITIONS) & cases.keys():
         raise ValueError("增量与历史台账重复")
-    return {**cases, **dict.fromkeys(ADDITIONS, "30b5dba增量")}
+    return {
+        **cases,
+        **dict.fromkeys(ALARM_ADDITIONS, "30b5dba增量"),
+        **dict.fromkeys(KB_ADDITIONS, "cd688b4增量"),
+    }
 
 
 class Collection:

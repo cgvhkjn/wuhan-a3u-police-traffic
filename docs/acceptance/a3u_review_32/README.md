@@ -28,10 +28,12 @@ python -m pytest -q -ra --tb=short tests/scenarios/check_audit_recovery.py tests
 
 ## 当前专项分母与核对方法
 
-以 #29 `30b5dba` 为准，原六文件增至 476 项，另有 35 项显式联合用例和 1 项 critical2，预期 **512 个唯一节点**。保留历史 CSV 原样，新增两项均在 `tests/soak/test_alarm_clock.py`，独立核对新 H1 和硬件锁清除后的人工恢复。
+当前固定分母为 **515 个唯一节点**，含原六文件 479 项、35 项显式联合用例和 1 项 critical2。历史 510 项 CSV 原样保留。第一批增量 `30b5dba` 两项均在 `tests/soak/test_alarm_clock.py`，独立核对新 H1 和硬件锁清除后的人工恢复。
 
 - `test_supervisor_handles_new_h1_without_recovery_request`
 - `test_hardware_lock_requires_confirmed_recovery_after_clear`
+
+第二批增量 `cd688b4` 为 `test_offline_admission.py::test_kb_without_local_review_blocks_hardware` 的三个固定参数。逐条核对 `missing-date` 清空审核日期、`missing-reviewer` 清空审核人、`other-site` 仅授权 8F，三者均要求 1F 本站有效记录为零、仅正式库准入失败、禁止启动与派发。禁止运行时自动纳入新节点。收集一致与执行通过分开记录。
 
 在本次检出或隔离副本根目录运行[台账检查器](../../../tests/scenarios/check_acceptance_inventory.py)。先核对收集，再对同批专项 JUnit。用全新证据目录，记录代码和检查器 SHA、未提交差异、依赖、时间、原始命令及文件哈希。不要复用上次 XML。
 
@@ -52,6 +54,20 @@ if ($specialExit -or $inventoryExit -or $fullExit) { throw '有未通过项，�
 ```
 
 仅收集时 `execution=NOT_RUN`，退出 0 只表示清单一致。核对专项时须检查退出码、原始 JUnit 和每项结果。漏收、改名、额外节点、重复、失败、错误、跳过及非零退出均阻断。改名按缺失和新增成对核实，禁止模糊匹配或自动更新基线。短号可对应多个参数，以完整节点为准。停机 225 项只计一次，另验通道与回执。32 项风险、80 笔票据、84 项素材仅核清单结构，各自实测另签。全仓与专项不可相加，跳过须另查原因。
+
+## 联合复验另跑双站录音与复核
+
+[双站录音专项](../../../tests/scenarios/check_hall_audio_review.py) 单独记录 10 项，不计入 515，也不会由默认 pytest 自动收集。联合副本必须具备 #42 的回执接口。使用上述新建的证据目录，保留同一版本与未提交差异记录。独立使用旧看板时只能定位编排和落库，不能判定配套 HTTP 接口通过。
+
+```powershell
+python -c "import sys; sys.path.insert(0, 'src'); from dashboard.audit_store import SQLiteAuditLogStore as Store; assert callable(getattr(Store, 'capture_hall_receipts', None))"
+if ($LASTEXITCODE) { throw '缺少看板回执接口，联合复验受阻' }
+python -m pytest -q --tb=short --junitxml "$evidence/audio.xml" tests/scenarios/check_hall_audio_review.py
+if ($LASTEXITCODE) { throw '双站录音复核未通过' }
+$audio = [xml](Get-Content -Raw -Encoding utf8 "$evidence/audio.xml")
+if ($audio.SelectNodes('//testcase').Count -ne 10 -or $audio.SelectNodes('//skipped|//failure|//error').Count) { throw '缺项、跳过或失败' }
+```
+
 
 ## 2026-12-18 定向验证
 
