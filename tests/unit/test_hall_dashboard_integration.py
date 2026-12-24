@@ -1064,13 +1064,18 @@ def test_demo_runs_offline_and_uses_isolated_simulation(tmp_path, monkeypatch, d
         assert snapshot["orchestrator_bound"] and snapshot["synthetic_frame"]
         assert "模拟" in snapshot["mode_label"]
         response = client.post("/api/hall/query", json={"query_text": "驾驶证到期了怎么换证"})
-        assert response.status_code == 200 and not response.json()["needs_human_review"]
+        assert response.status_code == 200
+        answer = response.json()
+        assert not answer["needs_human_review"] and not answer["human_review_required"]
+        assert answer["audio_mode"] == "muted_display_only" and answer["audio_accepted"] is None
+        assert client.get("/api/snapshot").json()["review_items"] == []
         timing = client.post(
             "/api/monitor/timing",
             json={"intersection_id": "jiangan_sim_t_junction_01", "period_label": "09:30-16:30"},
         ).json()
         assert timing["recommendation"]["simulation_only"] and len(timing["phases"]) == 3
-        review = client.get("/api/snapshot").json()["review_items"][0]
+        review, = client.get("/api/snapshot").json()["review_items"]
+        assert review["category"] == "traffic_timing_recommendation"
         ack = client.post(
             f"/api/audit/review/{review['event_id']}/ack", json={"operator_id": "staff_01"},
         )

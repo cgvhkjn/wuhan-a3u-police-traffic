@@ -65,6 +65,8 @@ def build_demo_dashboard(
     config = load_site_config(config_dir / "scene_template.yaml")
     if config.mode != "simulation" or config.network_mode != "offline_lan":
         raise ValueError("看板演示要求 simulation 和 offline_lan 配置")
+    # 隔离演示不随包分发大厅录音，问答与叫号使用看板的静音展示模式。
+    config.hall_audio_muted = True
     plans = load_offline_timing_plans(config_dir / "traffic_timing_plans_template.yaml")
     adapters = build_adapters_from_site_config(config)
     # C05：复用工厂装配出的共享 HallAudioManifest 音频端口，确保动作与离线语音双受理一致。
@@ -95,6 +97,6 @@ def build_demo_dashboard(
         "knowledge_base": kb,
         "queue_service": queue,
         "timing_plans": tuple(plans),
-        "mode_label": "离线演示 · 模拟画面、叫号与播报状态",
+        "mode_label": "离线演示 · 模拟画面，大厅问答与叫号静音",
         "reset_simulated_estop": safety.reset_all_estop_and_alerts,
     }
