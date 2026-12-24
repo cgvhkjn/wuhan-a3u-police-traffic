@@ -98,6 +98,14 @@ def rig(station):
         assert not rpc.replay_errors and not rpc.unexpected, (rpc.replay_errors, rpc.unexpected)
 
 
+def _accepted_or_running(audit):
+    return [
+        (e.result, e.metadata.get("task_id"))
+        for e in audit.order
+        if e.category == "patrol_nav" and e.result in ("ACCEPTED", "RUNNING")
+    ]
+
+
 def test_passive_mc_blocks_hardware_startup(rig):
     orch, supervisor, rpc, route, audit = rig
     rpc.mode = PASSIVE
@@ -109,7 +117,8 @@ def test_passive_mc_blocks_hardware_startup(rig):
         orch.dispatch_patrol_waypoint(route.map_id, route.targets[0], "qa", 1000)
     assert not rpc.submissions
     assert not orch.active_nav_task_ids
-    assert not any(e.category == "patrol_nav" and e.result == "RUNNING" for e in audit.order)
+    assert orch.scene != SceneMode.PATROL
+    assert not _accepted_or_running(audit)
 
 
 @pytest.mark.parametrize(
@@ -155,17 +164,13 @@ def test_no_dispatch_without_verified_site_localization_and_motion(rig, fault):
         rejected = isinstance(result, tuple) and result == (False, "") and result[0] is False
 
     # 先收齐证据。返回拒绝、随后取消或退回 IDLE 均不能抵消已经发出的规划请求。
-    running = [
-        e.metadata.get("task_id")
-        for e in audit.order
-        if e.category == "patrol_nav" and e.result == "RUNNING"
-    ]
+    accepted_or_running = _accepted_or_running(audit)
     checks = {
         "拒绝回执": rejected,
         "零派发": not rpc.submissions,
         "无在途任务": not orch.active_nav_task_ids,
         "未进入巡逻": orch.scene != SceneMode.PATROL,
-        "无运行审计": not running,
+        "无受理或运行审计": not accepted_or_running,
         "无异常请求": not rpc.unexpected and not rpc.replay_errors,
     }
     violations = [k for k, ok in checks.items() if not ok]
@@ -173,7 +178,7 @@ def test_no_dispatch_without_verified_site_localization_and_motion(rig, fault):
         f"{route.site_id}/{fault} 未满足={violations} 自检通过={report.passed} "
         f"请求地图和航点={(attempted_map, target)} 运控输入={rpc.mode} 派发阶段读回={rpc.mode_reads[before:]} "
         f"回执={result} RPC={rpc.submissions} 场景={orch.scene.value} "
-        f"在途={orch.active_nav_task_ids} 运行审计={running}"
+        f"在途={orch.active_nav_task_ids} 受理或运行审计={accepted_or_running}"
     )
 
 
