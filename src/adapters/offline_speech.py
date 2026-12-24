@@ -8,6 +8,8 @@ A1 仅使用本站明确登记的文档录音。B2 在 clips/ 下按原文存放
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import os
 import re
@@ -20,7 +22,7 @@ from collections.abc import Callable, Iterable, Mapping
 from copy import copy
 from pathlib import Path
 
-from contracts.models import HallQueryResult, QueueCallRecord, SiteConfig
+from contracts.models import ApprovedActionUnit, HallQueryResult, QueueCallRecord, SiteConfig
 
 logger = logging.getLogger(__name__)
 HDU_AUDIO_ROOT = Path("/agibot/data/var/interaction/audio")
@@ -42,17 +44,22 @@ def valid_media_name(name: str) -> bool:
     )
 
 
-def _wav_size(reader: wave.Wave_read, size: int) -> int:
-    """校验固定 44 字节头和实际数据长度，不能仅凭头部声明接受截断文件。"""
-    n = reader.getnframes()
-    if (
-        reader.getparams()[:3] != (1, 2, 16000)
-        or reader.getcomptype() != "NONE"
-        or n <= 0
-        or size != 44 + 2 * n
-    ):
-        raise ValueError("需要标准 16 kHz、16 bit、单声道 WAV")
-    return n
+def _pcm(data: bytes, wav: bool) -> bytes:
+    """严格核对标准 PCM16 文件头和完整采样区。"""
+    if wav:
+        size = len(data) - 44
+        header = struct.pack(
+            "<4sI4s4sIHHIIHH4sI", b"RIFF", size + 36, b"WAVE", b"fmt ", 16,
+            1, 1, 16000, 32000, 2, 16, b"data", size,
+        )
+        if data[:44] != header:
+            raise ValueError("音频头与实际数据不符")
+        data = data[44:]
+    elif data.startswith((b"RIFF", b"OggS", b"ID3", b"fLaC")):
+        raise ValueError("裸采样不能带容器头")
+    if not data or len(data) % 2:
+        raise ValueError("采样不完整")
+    return data
 
 
 def format_queue_speech(ticket: str, label: str, hint: str) -> str:
@@ -72,6 +79,54 @@ _DEFAULT_ACTION_AUDIO = {
 }
 
 
+_MOTION_ROOT = "/agibot/data/resources/default/motion/"
+_DEFAULT_MOTIONS = {
+    _MOTION_ROOT + "stop_gesture.mcap": "traffic_stop_publicity",
+    _MOTION_ROOT + "go_gesture.mcap": "traffic_go_publicity",
+    _MOTION_ROOT + "remind_gesture.mcap": "helmet_reminder",
+}
+
+
+def approved_action_maps(
+    approved: Mapping[str, ApprovedActionUnit],
+) -> tuple[dict[str, ApprovedActionUnit], dict[str, str]]:
+    """装配时冻结动作路径、动作编号和离线录音的一对一关系。"""
+    if not isinstance(approved, Mapping) or not approved:
+        raise ValueError("显式审核表不能为空")
+    motions: dict[str, ApprovedActionUnit] = {}
+    audio: dict[str, str] = {}
+    for key, unit in approved.items():
+        if not isinstance(unit, ApprovedActionUnit) or not isinstance(key, str):
+            raise ValueError("审核表必须按动作编号提供 ApprovedActionUnit")
+        if not key or key != key.strip() or key != unit.action_id:
+            raise ValueError("审核动作编号不匹配")
+        reviewer = (unit.approved_by or "").strip().upper()
+        markers = ("待确认", "待审核", "未审核", "TBD", "TODO", "PLACEHOLDER")
+        if not reviewer or any(token in reviewer for token in markers):
+            raise ValueError("动作缺少有效审核人")
+        path = unit.motion_id
+        if (
+            not isinstance(path, str) or not path.startswith("/agibot/data/resources/")
+            or not path.endswith(".mcap") or re.search(r'[\\:\x00-\x1f]', path)
+            or any(not part or part != part.strip(" .") for part in path.split("/")[1:])
+            or path in motions
+        ):
+            raise ValueError("动作路径非法或重复")
+        name = unit.offline_audio_file
+        if not valid_media_name(name):
+            raise ValueError("动作音频路径无效")
+        if _DEFAULT_MOTIONS.get(path, key) != key or any(
+            name.casefold() == file.casefold() and key != action
+            for action, file in _DEFAULT_ACTION_AUDIO.items()
+        ):
+            raise ValueError("不得将模板素材改作其他动作")
+        if type(unit.duration_ms) is not int or not 0 < unit.duration_ms <= 60000:
+            raise ValueError("审核动作时长无效")
+        motions[path] = unit.model_copy(deep=True)
+        audio[key] = name
+    return motions, audio
+
+
 class HallAudioManifest:
     """本站素材授权表。区分宣传、提醒、问答、转人工和本次叫号。"""
 
@@ -80,6 +135,9 @@ class HallAudioManifest:
         action_audio: Mapping[str, str] | None = None,
     ) -> None:
         self.site_id = site_id
+        self._explicit_actions = action_audio is not None
+        self._motions: dict[str, ApprovedActionUnit] | None = None
+        self._motion_unknown = False
         actions = _DEFAULT_ACTION_AUDIO if action_audio is None else action_audio
         self.actions = dict(actions)
         for key, name in self.actions.items():
@@ -107,6 +165,8 @@ class HallAudioManifest:
         self.names = frozenset(self.docs.values())
         self._calls: dict[str, tuple[str, str]] = {}
         self._call_lock = threading.Lock()
+        self._local = threading.local()
+        self._generation = object()
 
     @classmethod
     def from_site(
@@ -126,6 +186,14 @@ class HallAudioManifest:
             docs[doc] = name
         fallback = cfg.hall_fallback_audio_file or "hall/hall_fallback_human.wav"
         return cls(docs, fallback, cfg.site_id, action_audio)
+
+    def bind_actions(self, requested: Mapping[str, str] | None) -> Mapping[str, str] | None:
+        """独立配置过的 HDU 不能被主控审核表静默覆盖。"""
+        if self._explicit_actions:
+            if requested is not None and requested != self.actions:
+                raise ValueError("主控和 HDU 的审核动作录音映射不一致")
+            return self.actions
+        return requested
 
     def permits(self, name: str) -> bool:
         """核对问答文件或统一转人工提示是否属于本站清单。"""
@@ -177,21 +245,116 @@ class HallAudioManifest:
             self._calls[ticket] = (request_id, name)
             return name
 
+    def invalidate(self) -> None:
+        """停音撤销本次装配各线程尚未使用的播放资格。"""
+        self._generation = object()
+
+    @property
+    def generation(self) -> object:
+        """返回当前装配的授权代次，用于跨慢调用复核。"""
+        return self._generation
+
+    def record_preflight(self, name: str) -> None:
+        """仅记录预检结果，不能凭文件名直接播放。"""
+        self._local.checked = (self._generation, name)
+
+    def revoke(self, name: str) -> None:
+        """旧文件的核验失败不得撤销新一轮的有效授权。"""
+        grant = getattr(self._local, "grant", None)
+        if grant and grant[1] == name:
+            self._local.grant = None
+
+    def bind_motions(self, motions: dict[str, ApprovedActionUnit]) -> None:
+        """仅在工厂为本次装配创建的独立视图上绑定审核快照。"""
+        self._motions = motions
+
+    def matches_action(self, unit: ApprovedActionUnit) -> bool:
+        """给编排层在完整单元拆成端口参数之前校验，未绑定审核表时拒绝。"""
+        return (
+            self._motions is not None and isinstance(unit, ApprovedActionUnit)
+            and type(unit.duration_ms) is int and self._motions.get(unit.motion_id) == unit
+        )
+
+    def _motion_action(self, motion: str) -> str:
+        if self._motions is None:
+            return _DEFAULT_MOTIONS.get(motion, "")
+        unit = self._motions.get(motion)
+        if not unit or self.actions.get(unit.action_id) != unit.offline_audio_file:
+            return ""
+        return unit.action_id
+
+    def allows_timing(self, motion: str, duration_ms: int, auto_reset: bool) -> bool:
+        if self._motions is None:
+            return True
+        unit = self._motions.get(motion)
+        return (
+            unit is not None and type(duration_ms) is int
+            and duration_ms == unit.duration_ms and auto_reset is True
+        )
+
+    def set_motion_unknown(self, unknown: bool) -> None:
+        """锁定和核清都作废旧预检，其他线程也不能沿用旧播放授权。"""
+        self._motion_unknown = unknown
+        self.invalidate()
+
+    def admit_motion(self, motion: str, offline: bool) -> bool:
+        """只消费预检。动作端口判明回执之前，不签发关联播放授权。"""
+        generation, checked = getattr(self._local, "checked", (None, ""))
+        self._local.checked = (None, "")
+        if generation is not self._generation:
+            checked = ""
+        self._local.grant = None
+        action = self._motion_action(motion)
+        if not action or self._motion_unknown:
+            return False
+        name = self.actions.get(action, "")
+        if any(name == path and action != key for key, path in _DEFAULT_ACTION_AUDIO.items()):
+            return False
+        if (offline or checked) and (not name or name != checked):
+            return False
+        return bool(name and self.purpose(name) == f"action:{action}")
+
+    def grant_motion(self, motion: str, generation: object) -> None:
+        """绑定预检时的代次，停音期间返回的迟到回执不能获得新代次授权。"""
+        action = self._motion_action(motion)
+        name = self.actions.get(action, "")
+        if action and name and not self._motion_unknown:
+            self._local.grant = (generation, name, f"action:{action}")
+
+    def grant(self, name: str, purpose: str) -> str:
+        """同步调用链仅保留一次核验结果。追踪号本身不能签发授权。"""
+        valid = name and self.purpose(name) == purpose
+        if purpose.startswith("action:") and self._motion_unknown:
+            valid = False
+        self._local.grant = (self._generation, name, purpose) if valid else None
+        return name if self._local.grant else ""
+
     def authorize_play(self, name: str, trace: str) -> bool:
-        """在最终核验后按业务追踪号限制用途，叫号产物只能由对应票号领取一次。"""
-        if trace.startswith("hall_qa_"):
-            return self.permits(name)
-        if trace.startswith("queue_"):
-            ticket, _, suffix = trace[6:].rpartition("_")
+        """消费同一同步调用链的授权。历史格式的追踪号仅作冲突检查。"""
+        purpose = self.purpose(name)
+        if self._motion_unknown and purpose.startswith("action:"):
+            return False
+        expected_grant = (self._generation, name, purpose)
+        if not purpose or getattr(self._local, "grant", None) != expected_grant:
+            return False
+        if purpose == "queue":
             with self._call_lock:
-                if not suffix or not name or self._calls.get(ticket, ("", ""))[1] != name:
+                for ticket, (_, path) in tuple(self._calls.items()):
+                    if path != name:
+                        continue
+                    if "_" in trace and trace.rpartition("_")[0] != f"queue_{ticket}":
+                        return False
+                    del self._calls[ticket]
+                    break
+                else:
                     return False
-                del self._calls[ticket]
-                return True
-        action = trace.rpartition("_")[0]
-        if action in self.actions:
-            return self.actions[action] == name
-        return name in self.actions.values()
+        elif "_" in trace:
+            prefix = trace.rpartition("_")[0]
+            expected = purpose[7:] if purpose.startswith("action:") else "hall_qa"
+            if prefix != expected:
+                return False
+        self._local.grant = None
+        return True
 
     @staticmethod
     def answer_source(result: HallQueryResult) -> str:
@@ -252,6 +415,11 @@ class OfflineSpeechAdapter:
         clips: Mapping[str, str] | None = None,
         synthesize: Callable[[str], bytes] | None = None,
         keep: int = 50,
+        reviewed_sha256: Mapping[str, str] | None = None,
+        inventory_version: str = "",
+        expected_version: str = "",
+        inventory_site: str = "",
+        simulation_only: bool = False,
         action_audio: Mapping[str, str] | None = None,
     ) -> None:
         if type(keep) is not int or keep < 1:
@@ -263,11 +431,65 @@ class OfflineSpeechAdapter:
         self._clips = dict(clips or {})
         self._synthesize = synthesize
         self._keep = keep
+        self._digests = dict(reviewed_sha256 or {})
+        self._approved = bool(
+            self._digests and expected_version.strip()
+            and inventory_version == expected_version and inventory_site.strip()
+        )
+        self._inventory_site = inventory_site
+        self.simulation_only = simulation_only is True and reviewed_sha256 is None
+        self._generated: dict[str, str] = {}
         self._lock = threading.Lock()
 
-    def for_site(self, cfg: SiteConfig) -> OfflineSpeechAdapter:
+    @classmethod
+    def from_manifest_file(
+        cls, path: str | Path, *, site_config: SiteConfig, expected_version: str,
+        manifest_sha256: str, root: str | Path = HDU_AUDIO_ROOT,
+    ) -> OfflineSpeechAdapter:
+        """从 JSON 绑定本站资产。版本和整份清单的审核摘要由调用端独立提供。"""
+        def unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+            fields = {}
+            for key, value in pairs:
+                if key in fields:
+                    raise ValueError("审核清单含重复字段")
+                fields[key] = value
+            return fields
+
+        with Path(path).open("rb") as stream:
+            data = stream.read(1024 * 1024 + 1)
+        if len(data) > 1024 * 1024 or hashlib.sha256(data).hexdigest() != manifest_sha256:
+            raise ValueError("清单过大或与外部审核摘要不符")
+        spec = json.loads(data.decode("utf-8"), object_pairs_hook=unique_fields)
+        required = {"inventory_site", "inventory_version", "reviewed_sha256"}
+        if not isinstance(spec, dict) or set(spec) != required:
+            raise ValueError("审核清单字段不完整或含未知字段")
+        if spec["inventory_site"] != site_config.site_id:
+            raise ValueError("清单站点不匹配")
+        if not expected_version.strip() or spec["inventory_version"] != expected_version:
+            raise ValueError("清单版本不匹配")
+        files = spec["reviewed_sha256"]
+        if not isinstance(files, dict) or not files:
+            raise ValueError("缺少已审核素材")
+        seen = set()
+        for name, digest in files.items():
+            if (
+                not valid_media_name(name) or name.casefold().startswith("queue/")
+                or name.casefold() in seen or not isinstance(digest, str)
+                or not re.fullmatch("[0-9a-f]{64}", digest)
+            ):
+                raise ValueError("清单素材路径或摘要无效")
+            seen.add(name.casefold())
+        bound = cls(root, expected_version=expected_version, **spec).for_site(site_config)
+        if not all(bound._file_ready(name) for name in files):
+            raise ValueError("清单素材缺失、格式错误或内容与审核摘要不符")
+        return bound
+
+    def for_site(
+        self, cfg: SiteConfig, *, action_audio: Mapping[str, str] | None = None,
+    ) -> OfflineSpeechAdapter:
         """按站点生成独立视图，不改写仍在使用的旧站配置和共享写锁。"""
-        manifest = HallAudioManifest.from_site(cfg, self.hall.actions)
+        actions = self.hall.bind_actions(action_audio)
+        manifest = HallAudioManifest.from_site(cfg, actions)
         if self.hall.site_id and self.hall.site_id != cfg.site_id:
             raise ValueError("HDU 资产与主控站点不一致")
         if self._has_inventory:
@@ -278,7 +500,7 @@ class OfflineSpeechAdapter:
                 and self.hall.document_ids(name) == manifest.document_ids(name)
             }
             fallback = manifest.fallback if manifest.fallback == self.hall.fallback else ""
-            manifest = HallAudioManifest(docs, fallback, cfg.site_id, self.hall.actions)
+            manifest = HallAudioManifest(docs, fallback, cfg.site_id, actions)
         bound = copy(self)
         bound.hall = manifest
         bound.windows = {w.window_id: (w.label, w.direction_hint) for w in cfg.windows}
@@ -306,43 +528,56 @@ class OfflineSpeechAdapter:
             return False
         return self._file_ready(name)
 
+    def _read_pcm(self, name: str) -> bytes:
+        """静态资产只信任外部审核摘要。动态叫号与制备时的原始采样比较。"""
+        path = self._path(name)
+        with path.open("rb") as stream:
+            size = os.fstat(stream.fileno()).st_size
+            if not 0 < size <= 32 * 1024 * 1024:
+                raise ValueError("音频长度无效")
+            data = stream.read(size + 1)
+            if len(data) != size:
+                raise ValueError("音频读取不完整")
+        pcm = _pcm(data, name.lower().endswith(".wav"))
+        if name.startswith("queue/"):
+            if hashlib.sha256(pcm).hexdigest() != self._generated.get(name):
+                raise ValueError("叫号产物失效")
+        elif not self.simulation_only:
+            if not self._approved or self.hall.site_id != self._inventory_site:
+                raise ValueError("缺少本站可信版本")
+            if hashlib.sha256(data).hexdigest() != self._digests.get(name):
+                raise ValueError("审核摘要缺失或不匹配")
+        return pcm
+
     def _file_ready(self, name: str) -> bool:
-        """内部校验也用于词干和发布前的暂存文件，不授予对外播放权限。"""
+        """校验文件结构与可信摘要，不授予播放权限。"""
         try:
-            path = self._path(name)
-            with path.open("rb") as stream:
-                size = os.fstat(stream.fileno()).st_size
-                if path.suffix.lower() == ".pcm":
-                    return size > 0 and size % 2 == 0
-                with wave.open(stream, "rb") as reader:
-                    n = _wav_size(reader, size)
-                    reader.setpos(n - 1)
-                    return len(reader.readframes(1)) == 2
+            self._read_pcm(name)
+            return True
         except _AUDIO_ERRORS:
             return False
 
     def resolve_hall_answer_audio(self, result: HallQueryResult) -> str:
         """仅返回本站已登记且当前仍可读取的问答素材。"""
         name = self.hall.select(result)
-        return name if self.media_ready(name) else ""
+        purpose = "fallback" if result.needs_human_review else "answer"
+        return self.hall.grant(name if self.media_ready(name) else "", purpose)
 
     def _clip(self, token: str) -> str:
         if not token or "/" in token or "\\" in token:
             raise ValueError("无效片段")
-        return self._clips.get(token, f"clips/{token}.wav")
+        name = self._clips.get(token, f"clips/{token}.wav")
+        if self.hall.purpose(name) or name.casefold().startswith("queue/"):
+            raise ValueError("词片不能复用业务录音")
+        return name
 
     def _join(self, tokens: list[str]) -> bytes:
         pcm = bytearray()
         for token in tokens:
-            path = self._path(self._clip(token))
-            with path.open("rb") as stream, wave.open(stream, "rb") as reader:
-                n = _wav_size(reader, os.fstat(stream.fileno()).st_size)
-                if len(pcm) + n * 2 > _MAX_PCM:
-                    raise ValueError("叫号音频超过一分钟")
-                chunk = reader.readframes(n)
-                if len(chunk) != n * 2:
-                    raise ValueError("片段数据不完整")
-                pcm.extend(chunk)
+            chunk = self._read_pcm(self._clip(token))
+            if len(pcm) + len(chunk) > _MAX_PCM:
+                raise ValueError("叫号音频超过一分钟")
+            pcm.extend(chunk)
         return bytes(pcm)
 
     def _queue_dir(self) -> Path:
@@ -354,6 +589,10 @@ class OfflineSpeechAdapter:
 
     def health_check(self) -> bool:
         """检查目录和共用词干，具体票号和窗口素材在制备时逐一核验。"""
+        if not self.simulation_only and (
+            not self._approved or self._inventory_site != self.hall.site_id
+        ):
+            return False
         try:
             return os.access(self._queue_dir(), os.W_OK) and (
                 self._synthesize is not None
@@ -362,22 +601,27 @@ class OfflineSpeechAdapter:
         except _AUDIO_ERRORS:
             return False
 
-    def _publish(self, pcm: bytes) -> str:
+    def _publish(self, pcm: bytes, request_id: str) -> str:
         """同目录临时写入，校验后原子发布。只清理本服务命名的历史叫号。"""
         folder = self._queue_dir()
-        name = f"queue/call_{uuid.uuid4().hex}.wav"
+        name = f"queue/call_{request_id}.wav"
         final = self.root / name
+        if final.exists():
+            return ""
         with tempfile.NamedTemporaryFile(dir=folder, suffix=".wav", delete=False) as tmp:
             staging = Path(tmp.name)
         try:
             with wave.open(str(staging), "wb") as output:
                 output.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
                 output.writeframes(pcm)
-            if not self._file_ready(f"queue/{staging.name}"):
+            if _pcm(staging.read_bytes(), True) != pcm:
                 raise ValueError("无法确认叫号音频落盘")
             # 清理失败时停止发布，避免每次失败仍多留一条无人使用的音频。
             self._prune(folder)
             staging.replace(final)
+            self._generated[name] = hashlib.sha256(pcm).hexdigest()
+            while len(self._generated) > self._keep:
+                self._generated.pop(next(iter(self._generated)))
         finally:
             staging.unlink(missing_ok=True)
         return name if self._file_ready(name) else ""
@@ -391,6 +635,7 @@ class OfflineSpeechAdapter:
         history.sort(key=lambda item: item.stat().st_mtime_ns, reverse=True)
         for old in history[self._keep - 1:]:
             old.unlink(missing_ok=True)
+            self._generated.pop(f"queue/{old.name}", None)
 
     def prepare_queue_call_audio(
         self,
@@ -408,7 +653,13 @@ class OfflineSpeechAdapter:
         self, record: QueueCallRecord, window_label: str, direction_hint: str,
         speech_text: str, request_id: str,
     ) -> str:
-        """本机或回环使用同一制备流程。请求号仅绑定授权，不参与生成磁盘路径。"""
+        """本机和回环共用制备流程，文件名仅接受规范化的请求编号。"""
+        if not isinstance(request_id, str) or not re.fullmatch("[0-9a-f]{32}", request_id):
+            return ""
+        if not self.simulation_only and (
+            not self._approved or self._inventory_site != self.hall.site_id
+        ):
+            return ""
         if self.hall.site_id:
             self.hall.begin_call(record.ticket_no, request_id)
         if self.windows is not None:
@@ -437,9 +688,10 @@ class OfflineSpeechAdapter:
             with self._lock:
                 if self.hall.site_id and not self.hall.is_pending(ticket, request_id):
                     return ""
-                name = self._publish(pcm)
+                name = self._publish(pcm, request_id)
                 if self.hall.site_id:
-                    return self.hall.finish_call(ticket, request_id, name)
+                    current = self.hall.finish_call(ticket, request_id, name)
+                    return self.hall.grant(current, "queue")
                 return name
         except Exception as exc:
             # 外接 B1 后端也可能抛出异常，不记录票号、文本或路径。
