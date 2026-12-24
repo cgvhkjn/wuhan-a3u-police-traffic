@@ -118,9 +118,27 @@ def build_orchestrator_from_files(
     if failures:
         raise TypeError("模块契约校验失败：\n - " + "\n - ".join(failures))
 
+    for cb_name in ("recovery_authenticator", "clock_ms_fn", "monotonic_fn"):
+        cb_val = ports.get(cb_name)
+        if cb_val is not None and not callable(cb_val):
+            raise TypeError(f"模块契约校验失败：{cb_name} 必须为可调用对象或 None")
+
     site_cfg = load_site_config(site_config_path)
     actions = load_approved_actions(approved_actions_path)
     plans = load_offline_timing_plans(timing_plans_path) if timing_plans_path else []
+
+    extra_kwargs: dict[str, Any] = {}
+    for opt_name in (
+        "vision_action_map",
+        "clock_ms_fn",
+        "recovery_authenticator",
+        "monotonic_fn",
+        "max_vision_event_age_ms",
+        "max_vision_event_future_skew_ms",
+        "signal_recheck_threshold_ms",
+    ):
+        if opt_name in ports and ports[opt_name] is not None:
+            extra_kwargs[opt_name] = ports[opt_name]
 
     return MissionOrchestrator(
         config=site_cfg,
@@ -137,6 +155,7 @@ def build_orchestrator_from_files(
         timing_advisor_port=ports.get("timing_advisor_port"),
         offline_speech_port=ports.get("offline_speech_port"),
         offline_timing_plans=plans,
+        **extra_kwargs,
     )
 
 
@@ -162,6 +181,11 @@ class OrchestratorSupervisor:
         self._last_self_check: SelfCheckReport | None = None
         self._poll_cycles: int = 0
         self._lock = threading.Lock()
+        self._orch.attach_supervisor(self)
+
+    @property
+    def orchestrator(self) -> MissionOrchestrator:
+        return self._orch
 
     @property
     def is_running(self) -> bool:
@@ -176,16 +200,10 @@ class OrchestratorSupervisor:
     def poll_cycles(self) -> int:
         return self._poll_cycles
 
-    def start(self) -> SelfCheckReport:
-        """强制先执行启动自检；自检未通过则拒绝进入后台监控运行态。"""
-        report = self._orch.run_self_check(now_ms=self._now_ms(), operator_id=self._operator_id)
-        self._last_self_check = report
-        if not report.passed:
-            return report
-
+    def _ensure_monitor_thread_started(self) -> bool:
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
-                return report
+                return True
             self._stop_event.clear()
             self._thread = threading.Thread(
                 target=self._run_loop,
@@ -193,26 +211,39 @@ class OrchestratorSupervisor:
                 daemon=True,
             )
             self._thread.start()
+            return True
+
+    def start_monitoring_only(self) -> bool:
+        """P0-R10：仅启动后台安全监控线程，不解除任何业务锁、不进入自动营业，用于故障/ESTOP 后解除恢复互等。"""
+        self._orch.attach_supervisor(self)
+        return self._ensure_monitor_thread_started()
+
+    def start(self) -> SelfCheckReport:
+        """强制先执行启动自检；自检未通过则拒绝进入后台监控运行态（可改用 start_monitoring_only 仅启安全巡检）。"""
+        self._orch.attach_supervisor(self)
+        prestart_ctx = getattr(self._orch, "_supervisor_prestart_scope", None)
+        if callable(prestart_ctx):
+            with prestart_ctx(self):
+                report = self._orch.run_self_check(
+                    now_ms=self._now_ms(), operator_id=self._operator_id
+                )
+        else:
+            report = self._orch.run_self_check(now_ms=self._now_ms(), operator_id=self._operator_id)
+        self._last_self_check = report
+        if not report.passed:
+            return report
+
+        self._ensure_monitor_thread_started()
         return report
 
     def poll_once(self, now_ms: int | None = None) -> bool:
-        """单次安全监控巡检：底层急停、致命告警或安全通道失联均 fail-closed 触发急停。"""
+        """P0-R03：统一走编排安全巡检与上升沿事件处置路径，禁止旁路 health_check 漏消费待处理事件。"""
         ts = now_ms if now_ms is not None else self._now_ms()
         self._poll_cycles += 1
         try:
-            health_fn = getattr(self._orch._safety, "health_check", None)
-            if callable(health_fn) and not health_fn():
-                self._orch._lock_on_safety_risk(
-                    risk_kind="safety_unavailable",
-                    reason="后台安全监控检测到安全通道/HDS 失联（fail-closed）",
-                    alert_signature=("safety_unavailable",),
-                    need_software_estop=True,
-                    now_ms=ts,
-                    operator_id=self._operator_id,
-                )
-                return True
             return self._orch.poll_safety_monitors(now_ms=ts, force_consume=True)
         except Exception as exc:
+            sw_evt, hw_evt = self._orch._read_pending_safety_event_ids()
             self._orch._lock_on_safety_risk(
                 risk_kind="safety_unavailable",
                 reason=f"后台安全监控轮询异常（fail-closed）：{exc}",
@@ -220,6 +251,8 @@ class OrchestratorSupervisor:
                 need_software_estop=True,
                 now_ms=ts,
                 operator_id=self._operator_id,
+                sw_event_id=sw_evt,
+                hw_event_id=hw_evt,
             )
             return True
 
@@ -233,3 +266,4 @@ class OrchestratorSupervisor:
             t = self._thread
         if t is not None and t.is_alive():
             t.join(timeout=timeout_sec)
+        self._orch.detach_supervisor(self)
