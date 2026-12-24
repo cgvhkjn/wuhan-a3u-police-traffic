@@ -419,7 +419,9 @@ def _nav_sequence(orch: Any, rpc: _GateRPC, evidence: list[str]) -> bool:
         and rpc.goals == [(2, 201), (2, 202)]
         and orch.active_nav_task_id == "9001"
         and row.get("metadata", {}).get("task_id") == "9001"
-        and _staff_record(orch, "patrol_nav", "RUNNING", 10000)
+        and row.get("metadata", {}).get("dispatch_state") == "ACCEPTED"
+        and row.get("metadata", {}).get("running_confirmed") is False
+        and _staff_record(orch, "patrol_nav", "ACCEPTED", 10000)
     )
 
 

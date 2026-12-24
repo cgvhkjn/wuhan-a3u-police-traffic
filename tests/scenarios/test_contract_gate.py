@@ -217,7 +217,14 @@ class GateTests(unittest.TestCase):
                     return (0 if defect == "numeric" else False), ""
                 orch.active_nav_task_id = "9001"
                 record(
-                    "patrol_nav", 10000, "RUNNING", "wrong" if defect == "wrong-task" else "9001"
+                    "patrol_nav",
+                    10000,
+                    "RUNNING" if defect == "early-running" else "ACCEPTED",
+                    "wrong" if defect == "wrong-task" else "9001",
+                )
+                rows["patrol_nav"][0]["metadata"].update(
+                    dispatch_state="RUNNING" if defect == "wrong-state" else "ACCEPTED",
+                    running_confirmed=defect == "early-confirmation",
                 )
                 return True, "9001"
 
@@ -266,6 +273,13 @@ class GateTests(unittest.TestCase):
                 self.assertFalse(report.passed)
                 if defect != "wrong-task":
                     self.assertNotIn(202, stages)
+
+    def test_navigation_acceptance_does_not_confirm_running(self):
+        for defect in ("early-running", "wrong-state", "early-confirmation"):
+            with self.subTest(defect=defect):
+                report, stages = self._navigation(defect=defect)
+                self.assertIn(202, stages)
+                self.assertFalse(report.passed)
 
     def test_navigation_order(self):
         report, stages = self._navigation()
