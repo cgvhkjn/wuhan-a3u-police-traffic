@@ -63,7 +63,8 @@ def test_store_satisfies_port_contract(store: SQLiteAuditLogStore) -> None:
     assert store.health_check() is True
 
 
-def test_recovery_keeps_the_claim_and_receipt_before_settlement(tmp_path: Path) -> None:
+@pytest.mark.parametrize("trusted", [True, False], ids=["trusted", "unrelated"])
+def test_recovery_keeps_the_claim_and_receipt_before_settlement(tmp_path: Path, trusted: bool) -> None:
     database = tmp_path / "audit.db"
     queue = DualSourceQueueService(allowed_windows=["W01"])
     with SQLiteAuditLogStore(database) as store:
@@ -72,6 +73,14 @@ def test_recovery_keeps_the_claim_and_receipt_before_settlement(tmp_path: Path) 
         record = queue.submit_manual_call("H001", "W01", "staff_01", 1000)
         with queue.track_attempt(require_receipt=True) as attempt, store.capture_queue_receipts(attempt):
             assert queue.fetch_next_call() is record
+            if trusted:
+                entry = entry.model_copy(update={
+                    "event_id": "evt_123456789abc",
+                    "metadata": {
+                        "ticket_no": record.ticket_no, "window_id": record.window_id,
+                        "source": record.source.value, "round_id": attempt.round_id,
+                    },
+                })
             with SQLiteAuditLogStore(database) as reopened:
                 before, = reopened.load_queue_recovery(entry.site_id)
                 assert before.record == record and before.status == "UNCONFIRMED"
@@ -79,7 +88,7 @@ def test_recovery_keeps_the_claim_and_receipt_before_settlement(tmp_path: Path) 
                 assert store.append_event(entry)
                 after, = reopened.load_queue_recovery(entry.site_id)
                 assert after.round_id == before.round_id
-                assert after.audit_event_id == entry.event_id
+                assert after.audit_event_id == (entry.event_id if trusted else None)
 
 
 def test_recovery_imports_identifiable_legacy_tickets_once(tmp_path: Path) -> None:
@@ -100,6 +109,48 @@ def test_recovery_imports_identifiable_legacy_tickets_once(tmp_path: Path) -> No
 
     with SQLiteAuditLogStore(path) as store:
         assert store.load_queue_recovery(opening.site_id) == []
+
+
+@pytest.mark.parametrize("fault", [None, "duplicate", "missing-row", "wrong-event"])
+def test_queue_settlement_is_outermost_and_rechecks_sqlite(store, monkeypatch, fault) -> None:
+    queue = DualSourceQueueService(allowed_windows=["W01"])
+    queue.bind_recovery_store("wuhan_jiangan_template", store)
+    queue.submit_manual_call("H001", "W01", "staff_01", 1000)
+    settled = []
+    original = store.settle_queue_round
+
+    def count(*args, **kwargs):
+        settled.append(args[2])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(store, "settle_queue_round", count)
+    with queue.track_attempt() as attempt:
+        assert queue.fetch_next_call() is not None
+        with queue.track_attempt() as inner:
+            assert inner is attempt
+            entry = _entry(
+                "evt_123456789abc", category="queue_call", result="CALLED",
+                metadata={"ticket_no": "H001", "window_id": "W01", "source": "manual", "round_id": attempt.round_id},
+            )
+            assert store.append_event(entry)
+            if fault == "duplicate":
+                assert not store.append_event(entry)
+            if fault == "missing-row":
+                store._conn.execute("DELETE FROM audit_log WHERE event_id = ?", (entry.event_id,))
+                store._conn.commit()
+            queue.finish_attempt(
+                attempt, receipt_confirmed=True,
+                audit_event_id="evt_abcdefabcdef" if fault == "wrong-event" else entry.event_id,
+            )
+            assert settled == [] and queue.recent_calls() == {} and queue.pending_retry_details() == []
+        assert settled == []
+    assert settled == [attempt.round_id]
+    if fault is None:
+        assert queue.recent_calls() == {"H001": 1000}
+    else:
+        pending, = queue.pending_retry_details()
+        assert pending.status == "UNCONFIRMED" and pending.audit_event_id is None
+        assert queue.recent_calls() == {}
 
 
 @pytest.mark.parametrize("site_id", ["1f", "8f"])
@@ -180,7 +231,7 @@ def test_dashboard_review_ack_rolls_back_conflicts_and_storage_failures(store, d
     ack_event = f"review_ack:{original.event_id}"
     assert store.append_event(original)
     assert store.append_event(_entry(ack_event, site_id="other-site", category="review_ack", result="FAILED"))
-    app = create_app(audit_store=store)
+    app = create_app(audit_store=store, audit_site_id=original.site_id)
     path = f"/api/audit/review/{original.event_id}/ack"
     operator = {"operator_id": "staff_01"}
     with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50000)) as client:
@@ -210,7 +261,7 @@ def test_repeat_acknowledges_a_regular_event_with_a_redacted_identifier(store, d
     create_app, TestClient = dashboard_api
     original = _entry("manual_13812345678", human_review_required=True)
     assert store.append_event(original)
-    app = create_app(audit_store=store)
+    app = create_app(audit_store=store, audit_site_id=original.site_id)
     with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50000)) as client:
         path = f"/api/audit/review/{original.event_id}/ack"
         body = {"operator_id": "staff_01"}
@@ -234,7 +285,7 @@ def test_repeat_rejects_damaged_raw_review_metadata_without_writing(store, dashb
             "UPDATE audit_log SET metadata = ? WHERE event_id = ?", (metadata, f"review_ack:{event_id}"),
         )
     before = store._conn.total_changes
-    app = create_app(audit_store=store)
+    app = create_app(audit_store=store, audit_site_id="wuhan_jiangan_template")
     with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50000)) as client:
         response = client.post(f"/api/audit/review/{event_id}/ack", json={"operator_id": "staff_01"})
     assert response.status_code == 409
@@ -283,7 +334,10 @@ def test_audit_only_exports_declared_columns_when_sqlite_schema_has_extra_fields
                 "UPDATE audit_log SET phone = ?, citizen_id = ?, plate = ?",
                 ("13812345678", "827719947446099026", "鄂A00000"),
             )
-        app = create_app(audit_store=store, live_interval_s=0.5, sync_interval_s=0)
+        app = create_app(
+            audit_store=store, audit_site_id="wuhan_jiangan_template",
+            live_interval_s=0.5, sync_interval_s=0,
+        )
         with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50000)) as client:
             history, = client.get("/api/audit/recent").json()["items"]
             assert set(history) == fields | {"review_acknowledged"}
@@ -561,6 +615,7 @@ def client(tmp_path: Path, dashboard_api):
     with SQLiteAuditLogStore(tmp_path / "audit.db") as db:
         app = create_app(
             audit_store=db,
+            audit_site_id="wuhan_jiangan_template",
             knowledge_base=load_default_knowledge_base(),
             queue_service=DualSourceQueueService(allowed_windows={"1", "3"}),
         )
@@ -644,12 +699,15 @@ def test_audit_ack_persists_once_and_omits_query_original(tmp_path) -> None:
         assert "内部测试自由输入" not in str(deliveries)
 
 
-def test_remote_operator_requires_https_credentials_and_same_origin(dashboard_api) -> None:
+def test_remote_operator_requires_https_credentials_and_same_origin(dashboard_api, store) -> None:
     from starlette.websockets import WebSocketDisconnect
 
     create_app, TestClient = dashboard_api
     queue = DualSourceQueueService(allowed_windows={"W01"})
-    app = create_app(queue_service=queue, operator_credentials=("staff_01", "demo-test-key"))
+    app = create_app(
+        audit_store=store, audit_site_id="wuhan_jiangan_template",
+        queue_service=queue, operator_credentials=("staff_01", "demo-test-key"),
+    )
     with TestClient(app, base_url="https://dashboard.local") as client:
         assert client.get("/").status_code == 401
         assert client.get("/", auth=("staff_01", "invalid")).status_code == 401

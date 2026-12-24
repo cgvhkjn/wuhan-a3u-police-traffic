@@ -30,7 +30,7 @@ HALL_DASHBOARD_DEMO=1 PYTHONPATH=src python -m uvicorn dashboard.app:build_defau
 2. 录入样例票号 `A012`，选择一个窗口并叫下一号。
 3. 输入模拟路口和时段 `09:30-16:30`，观察推荐理由、模拟相位与复核记录。
 4. 标记已查看，刷新后确认复核项已移出待办、确认事件仍可在日志中查到。
-5. 发送模拟急停请求，确认叫号被拒绝，然后人工确认恢复。
+5. 发送模拟急停请求，确认叫号被拒绝，核对当前事件后先复位模拟急停，再具名人工确认恢复。
 
 演示只使用合成画面、示例政策和模拟设备。模拟播报只记录派发状态。这一模式没有声音输出。
 
@@ -60,6 +60,8 @@ app = create_app(
         "perception_port": perception_port,
         "timing_advisor_port": timing_advisor_port,
         "offline_timing_plans": plans,
+        # hardware 模式需注入现场可信的服务端恢复鉴权器。
+        "recovery_authenticator": recovery_authenticator,
     },
     audit_store=audit_store,
     knowledge_base=kb,
@@ -72,6 +74,8 @@ app = create_app(
 
 `orchestrator_options` 中若传入 `audit_port` 或 `queue_port`，工厂会在应用启动前检查它们与看板的实例是否相同。
 传入两个实例时，即使它们指向同一个数据库文件，也会报装配错误。已有编排器的调用通过 `orchestrator=` 注入，由调用方负责传入原来的端口实例。
+在 V2.3 硬件契约中，可显式提供可信的 `recovery_authenticator`。若由看板工厂构造硬件编排器，
+且配置了工作人员认证但未提供独立鉴权器，工厂会桥接认证后的身份与当前恢复事件，签发仅能消费一次的服务端凭据。
 
 `frame_path` 可省略。填入后，由经过现场授权的本地画面生产端原子更新该 JPEG/PNG 文件，
 可由生产端一并绘制匿名识别框。大屏定时读取同一个文件，超过 10 秒未更新会隐藏旧画面。
@@ -110,6 +114,7 @@ app = create_app(
 | GET | `/api/audit/recent` · POST `/api/audit/sync` | 日志查询与手动补传 |
 | POST | `/api/audit/review/{event_id}/ack` | 记录工作人员已查看；重复提交返回已确认 |
 | POST | `/api/estop` · `/api/recovery` | 急停与人工确认恢复（仅经编排器公开方法） |
+| POST | `/api/demo/reset-estop` | 仅离线演示，提交当前事件号并复位模拟设备急停 |
 | WS | `/ws/live` | 大屏实时推送（默认 2 秒一帧） |
 
 ## 约定

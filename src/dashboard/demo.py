@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
-from adapters import SimAudioAdapter, SimSafetyAdapter, build_adapters_from_site_config
+from adapters import SimSafetyAdapter, build_adapters_from_site_config
 from contracts.models import (
     TimingPlanOption,
     TimingRecommendation,
@@ -25,6 +25,9 @@ from .audit_store import SQLiteAuditLogStore
 class SyntheticTraffic:
     """演示依赖替身。只输出匿名固定数据和示例方案。"""
 
+    def __init__(self, site_id: str = "") -> None:
+        self.bound_site_id = site_id
+
     def poll_events(self) -> list[VisionEvent]:
         return []
 
@@ -35,7 +38,7 @@ class SyntheticTraffic:
         return TrafficFlowSnapshot(
             intersection_id=intersection_id, period_label=period_label,
             main_queue_len=8, branch_queue_len=4, pedestrian_count=5,
-            timestamp_ms=int(time.time() * 1000),
+            timestamp_ms=int(time.time() * 1000), source_site_id=self.bound_site_id,
         )
 
     def recommend_plan(
@@ -62,14 +65,20 @@ def build_demo_dashboard(
     config = load_site_config(config_dir / "scene_template.yaml")
     if config.mode != "simulation" or config.network_mode != "offline_lan":
         raise ValueError("看板演示要求 simulation 和 offline_lan 配置")
+    # 隔离演示不随包分发大厅录音，问答与叫号使用看板的静音展示模式。
+    config.hall_audio_muted = True
     plans = load_offline_timing_plans(config_dir / "traffic_timing_plans_template.yaml")
     adapters = build_adapters_from_site_config(config)
-    # 此替身仅记录播报请求，用来验证离线上下游接线，不输出真实音频。
-    audio = SimAudioAdapter(tts_online=True)
-    safety = SimSafetyAdapter()
+    # C05：复用工厂装配出的共享 HallAudioManifest 音频端口，确保动作与离线语音双受理一致。
+    audio = adapters.audio_port
+    safety = (
+        adapters.safety_port
+        if isinstance(adapters.safety_port, SimSafetyAdapter)
+        else SimSafetyAdapter()
+    )
     kb = load_default_knowledge_base(allow_demo=True, model_dir=model_dir)
     queue = DualSourceQueueService(allowed_windows=[window.window_id for window in config.windows])
-    traffic = SyntheticTraffic()
+    traffic = SyntheticTraffic(config.site_id)
     return {
         "orchestrator_options": {
             "config": config,
@@ -88,6 +97,6 @@ def build_demo_dashboard(
         "knowledge_base": kb,
         "queue_service": queue,
         "timing_plans": tuple(plans),
-        "mode_label": "离线演示 · 模拟画面、叫号与播报状态",
+        "mode_label": "离线演示 · 模拟画面，大厅问答与叫号静音",
         "reset_simulated_estop": safety.reset_all_estop_and_alerts,
     }
