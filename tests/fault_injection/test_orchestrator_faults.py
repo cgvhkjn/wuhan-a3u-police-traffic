@@ -420,6 +420,18 @@ def test_a01_stop_does_not_downgrade_fault_lock(site_yaml: Path):
     assert orch.scene == SceneMode.IDLE
 
 
+def _assert_self_check_estop(orch, ports, now_ms):
+    assert orch.scene == SceneMode.ESTOP
+    assert orch.control_owner == ControlOwner.HUMAN
+    assert ports["safety"].sw_estop_calls >= 1
+    assert ports["safety"].emergency.software_emergency_stop is True
+    before = ports["nav"].counter
+    with pytest.raises(RuntimeError):
+        orch.dispatch_patrol_waypoint(1, 1, "op_ryy", now_ms)
+    assert ports["nav"].counter == before
+    assert not orch.active_nav_task_ids
+
+
 @pytest.mark.parametrize("site_yaml", SITE_CONFIG_FILES)
 def test_a02_h1_fatal_alert_blocks_self_check_and_recovery(site_yaml: Path):
     """A02：非急停码 H1_FATAL 活跃告警存在时，两站自检与恢复均必须拒绝。"""
@@ -435,11 +447,14 @@ def test_a02_h1_fatal_alert_blocks_self_check_and_recovery(site_yaml: Path):
     report = orch.run_self_check(now_ms=10_000, operator_id="op_ryy")
     assert report.passed is False
     assert report.checks["safety_alerts_clear"] is False
-    assert orch.scene == SceneMode.FAULT
-    assert orch.confirm_recovery(operator_id="op_ryy", note="带致命告警尝试恢复", now_ms=10_100) is False
-    assert orch.scene == SceneMode.FAULT
+    _assert_self_check_estop(orch, ports, 10_050)
+    assert orch.confirm_recovery("op_ryy", "带致命告警尝试恢复", now_ms=10_100) is False
+    assert orch.scene == SceneMode.ESTOP
 
     ports["safety"].alerts = []
+    assert orch.confirm_recovery("op_ryy", "底层仍急停", now_ms=10_150) is False
+    _assert_self_check_estop(orch, ports, 10_160)
+    ports["safety"].emergency = EmergencyState()  # 模拟设备侧已解除急停
     assert orch.confirm_recovery(operator_id="op_ryy", note="致命告警已清除", now_ms=10_200) is True
     assert orch.scene == SceneMode.IDLE
 
@@ -573,8 +588,14 @@ def test_s01_unwritable_audit_blocks_business_but_not_estop():
     assert rep.checks["audit_log"] is False
     assert orch.scene == SceneMode.FAULT
 
-    # 人工复位至 IDLE 后审计仍不可写：业务操作不得先播报再报错
-    assert orch.confirm_recovery(operator_id="op_ryy", note="恢复测试", now_ms=10_100) is True
+    assert orch.confirm_recovery("op_ryy", "只读期间拒绝恢复", now_ms=10_050) is False
+    assert orch.scene == SceneMode.FAULT
+    ports["audit"].health_check = lambda: True
+    assert orch.confirm_recovery("op_ryy", "审计可写后恢复", now_ms=10_100) is True
+    assert orch.scene == SceneMode.IDLE
+
+    # 恢复后再次注入只读，业务不得先播报再报错。
+    ports["audit"].health_check = lambda: False
     with pytest.raises(RuntimeError, match="审计存储不可写"):
         orch.handle_traffic_publicity_step(now_ms=10_200)
     assert ports["audio"].media_calls == [] and ports["audio"].tts_calls == []
@@ -746,14 +767,24 @@ def test_stale_recovery_cannot_override_new_takeover_and_fast_recovery_blocks_ol
     t_nav.start()
     assert nav_started.wait(timeout=1.0)
     orch.takeover_manual(operator_id="op_b", reason="中途接管", now_ms=10_450)
-    assert orch.confirm_recovery("op_b", "快速恢复", now_ms=10_500) is True
-    nav_release.set()
-    t_nav.join(timeout=2.0)
+    try:
+        assert orch.confirm_recovery("op_b", "快速恢复", now_ms=10_500) is False
+        assert orch.control_owner == ControlOwner.HUMAN
+        assert orch.scene == SceneMode.MANUAL_OVERRIDE
+    finally:
+        nav_release.set()
+        t_nav.join(timeout=2.0)
 
+    assert not t_nav.is_alive()
     assert len(nav_errs) == 1 and isinstance(nav_errs[0], RuntimeError)
+    assert ports["nav"].cancelled_tasks == [str(ports["nav"].counter)]
+    assert not ports["nav"].active_tasks and not orch.active_nav_task_ids
+    assert not any(
+        e.category == "patrol_nav" and e.result in ("ACCEPTED", "RUNNING")
+        for e in ports["audit"].order
+    )
+    assert orch.confirm_recovery("op_b", "迟到导航撤销已确认", now_ms=10_600) is True
     assert orch.scene == SceneMode.IDLE
-    assert orch.active_nav_task_id is None
-    assert len(ports["nav"].cancelled_tasks) == 1
 
 
 def test_stop_channel_exception_does_not_abort_remaining_cleanup():
@@ -942,11 +973,14 @@ def test_p0_3_unhealthy_safety_monitor_with_empty_alerts_fails_closed():
     assert rep.passed is False
     assert rep.checks["estop_clear"] is False
     assert rep.checks["safety_alerts_clear"] is False
-    assert orch.scene == SceneMode.FAULT
-    assert orch.confirm_recovery(operator_id="op_ryy", note="HDS 离线尝试恢复", now_ms=30_100) is False
-    assert orch.scene == SceneMode.FAULT
+    _assert_self_check_estop(orch, ports, 30_050)
+    assert orch.confirm_recovery("op_ryy", "HDS 离线尝试恢复", now_ms=30_100) is False
+    assert orch.scene == SceneMode.ESTOP
 
     hds_online[0] = True
+    assert orch.confirm_recovery("op_ryy", "底层仍急停", now_ms=30_150) is False
+    _assert_self_check_estop(orch, ports, 30_160)
+    ports["safety"].emergency = EmergencyState()  # 模拟设备侧已解除急停
     assert orch.confirm_recovery(operator_id="op_ryy", note="HDS 恢复在线后确认", now_ms=30_200) is True
     assert orch.scene == SceneMode.IDLE
 
@@ -1505,21 +1539,24 @@ def test_v03_timing_plan_intersection_ownership_rejects_mismatch():
     """V03 路口归属：方案库声明 jiangan_sim_t_junction_01 时，传入 outside_qa_99 必须降级转人工；同路口对照正常推荐。"""
     from orchestrator.config_loader import load_offline_timing_plans
     from perception.timing import OfflineTimingAdvisor
-    from tests.fakes.in_memory_ports import FakePerceptionPort
 
     plans = load_offline_timing_plans(REPO_ROOT / "configs" / "traffic_timing_plans_template.yaml")
     assert all(p.intersection_id == "jiangan_sim_t_junction_01" for p in plans)
 
     orch, ports = _make_orch()
-    orch._timing_advisor = OfflineTimingAdvisor()
+    now_ms = 60_000
+    orch._timing_advisor = OfflineTimingAdvisor(clock_ms_fn=lambda: now_ms)
     orch._timing_plans = plans
-    orch._perception = FakePerceptionPort()
+    # 从采集侧预置本站快照，不从当前请求推断来源。
+    snapshot = ports["perception"].snapshot
+    snapshot.source_site_id = "wuhan_jiangan_template"
+    snapshot.timestamp_ms = now_ms
 
     # 1. 错配路口 outside_qa_99 -> 降级 NO_VALID_DATA 转人工，不输出 PLAN_OFF_PEAK
     rec_bad = orch.handle_traffic_timing_step(
         intersection_id="outside_qa_99",
         period_label="10:00-11:00",
-        now_ms=60_000,
+        now_ms=now_ms,
     )
     assert rec_bad.recommended_plan_id == "NO_VALID_DATA"
     assert rec_bad.simulation_only is True
@@ -1529,10 +1566,12 @@ def test_v03_timing_plan_intersection_ownership_rejects_mismatch():
     assert ports["audit"].order[-1].human_review_required is True
 
     # 2. 对照：匹配路口 jiangan_sim_t_junction_01 -> 正常输出模拟推荐
+    now_ms += 500
+    snapshot.timestamp_ms = now_ms
     rec_ok = orch.handle_traffic_timing_step(
         intersection_id="jiangan_sim_t_junction_01",
         period_label="10:00-11:00",
-        now_ms=60_500,
+        now_ms=now_ms,
     )
     assert rec_ok.recommended_plan_id != "NO_VALID_DATA"
     assert rec_ok.simulation_only is True
@@ -2157,9 +2196,16 @@ def test_issue33_offline_preflight_blocks_motion_and_unifies_hall_answer_source(
         selected_doc_id="DOC_A",
         offline_audio_file="hall/b.wav",
     )
-    orch.handle_hall_query(HallQueryRequest(query_text="错配测试", timestamp_ms=11_100))
+    tts_before = len(ports["audio"].tts_calls)
+    mismatch = orch.handle_hall_query(HallQueryRequest(query_text="错配测试", timestamp_ms=11_100))
     assert len(ports["audio"].media_calls) == media_before
-    assert ports["audit"].order[-1].result == "AUDIO_FAIL"
+    assert len(ports["audio"].tts_calls) == tts_before
+    assert mismatch.needs_human_review is True
+    entry = ports["audit"].order[-1]
+    assert entry.result == "FALLBACK_HUMAN" and entry.human_review_required is True
+    assert entry.metadata["source_verified"] is False
+    assert entry.metadata["block_reason"] == "source_unverified_blocked"
+    assert entry.metadata["audio_accepted"] is False
 
     # 3c. 转人工结果即使携带 hall/b.wav 也绝不误播 B，只播本站兜底
     kb.res = HallQueryResult(

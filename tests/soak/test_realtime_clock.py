@@ -1,13 +1,22 @@
 """1F/8F 实时路径：内存端口与可控时钟，不接设备、不实际等待。"""
 
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
+from adapters import A3USafetyAdapter, AimDKRpcClient
+from contracts import EmergencyState, models
 from orchestrator import MissionOrchestrator
 from tests.fakes.in_memory_ports import FakeAuditLogPort, FakeSafetyPort
 from tests.scenarios.helpers import SITE_1F_RAMP, SITE_8F_HALL
-from tests.soak.soak_runner import SoakConfig, evaluate_soak_acceptance, run_soak_test
+from tests.soak.soak_runner import (
+    SoakConfig,
+    _ObservedSafety,
+    evaluate_soak_acceptance,
+    run_soak_test,
+)
+from tests.soak.test_alarm_clock import AlarmSource
 
 EPOCH = 1_765_400_000
 
@@ -44,13 +53,16 @@ def test_hourly_control_and_independent_coverage_gates(config):
     safety = FakeSafetyPort()
     summary = _replay(config, ports={"safety": safety})
     assert summary.actual_monotonic_elapsed_sec == 3600
-    assert summary.safety_polls_executed == safety.poll_calls == 361  # 含自检
+    assert summary.startup_safety_reads > 0
+    assert summary.safety_polls_executed == safety.poll_calls
+    assert safety.poll_calls - summary.startup_safety_reads == 360
     assert summary.monitored_cycles == summary.completed_cycles == 360
     assert summary.expected_executions == summary.total_executions == 360
     assert summary.availability_ratio == 1.0
     assert not evaluate_soak_acceptance(summary)
     for changed in (
         {"monitored_cycles": 2}, {"total_executions": 2}, {"safety_polls_executed": 3},
+        {"safety_polls_executed": summary.safety_polls_executed - 1},
         {"actual_monotonic_elapsed_sec": 3599}, {"skipped_catchup_cycles": 1},
     ):
         assert evaluate_soak_acceptance(replace(summary, **changed))
@@ -109,8 +121,50 @@ def test_skipped_poll_is_not_masked_by_self_check(config, monkeypatch):
         return poll(self, now_ms)
 
     monkeypatch.setattr(MissionOrchestrator, "poll_safety_monitors", skip_third)
-    summary = _replay(replace(config, duration_sec=30))
-    assert summary.safety_polls_executed == 3
+    safety = FakeSafetyPort()
+    summary = _replay(replace(config, duration_sec=30), ports={"safety": safety})
+    assert summary.startup_safety_reads > 0
+    assert summary.safety_polls_executed == safety.poll_calls
+    assert safety.poll_calls - summary.startup_safety_reads == 2
     assert summary.monitored_cycles == summary.total_executions == 2
     assert summary.run_status == "aborted"
+    assert summary.shutdown_status["attempted"] and summary.shutdown_status["all_stopped"]
     assert "monitored_cycles=2/3" in evaluate_soak_acceptance(summary)
+
+
+def test_adapter_poll_coverage_matches_hds_reads(config):
+    source = AlarmSource()
+    safety = A3USafetyAdapter(
+        rpc_client=AimDKRpcClient(transport=source.send), monotonic_fn=lambda: source.elapsed
+    )
+
+    def advance(elapsed, seconds):
+        source.elapsed = elapsed + seconds
+        return seconds
+
+    summary = _replay(
+        replace(config, duration_sec=30), ports={"safety": safety}, adjust_sleep=advance
+    )
+    assert not source.unexpected
+    assert source.reads == [(0, False), (10, False), (20, False), (30, False)]
+    assert summary.safety_polls_executed - summary.startup_safety_reads == 3
+    assert summary.monitored_cycles == summary.completed_cycles == summary.total_executions == 3
+    assert not evaluate_soak_acceptance(summary)
+
+
+def test_snapshot_coverage_requires_a_new_healthy_sequence():
+    def snapshot(seq, healthy=True):
+        cls = getattr(models, "SafetySnapshot", SimpleNamespace)
+        return cls(snapshot_seq=seq, healthy=healthy, emergency_state=EmergencyState())
+
+    samples = [snapshot(3), snapshot(3), snapshot(2), snapshot(4, False), snapshot(5), snapshot(6)]
+    responses = iter(samples)
+    port = SimpleNamespace(get_safety_snapshot=lambda: next(responses))
+    observed = _ObservedSafety(port)
+    for sample, expected in zip(samples, (1, 1, 1, 1, 1, 2), strict=True):
+        if sample.snapshot_seq == 5:
+            # ROS 帧让缓存版本从 4 升到 5，限频返回该缓存仍不能计入巡检。
+            port.peek_safety_snapshot = lambda: snapshot(5)
+        assert observed.get_safety_snapshot() is sample
+        assert observed.state_reads == observed.alert_reads == expected
+    assert not hasattr(_ObservedSafety(FakeSafetyPort()), "get_safety_snapshot")

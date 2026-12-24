@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -57,6 +58,41 @@ def test_all_site_configs_pass_cli_redline_validation():
         assert cfg.polling_guard.alert_poll_interval_sec >= 5.0
         assert cfg.polling_guard.audio_poll_interval_sec >= 1.1
         assert cfg.polling_guard.nav_poll_interval_sec >= 1.1
+
+
+@pytest.mark.parametrize(
+    "site", [REPO_ROOT / "configs/scene_template.yaml", SITE_1F_RAMP, SITE_8F_HALL]
+)
+def test_migration_binds_release_paths_and_rejects_placeholder_actions(
+    site, tmp_path, monkeypatch, capsys
+):
+    """点位迁移不得改用演示库或依赖当前目录。正式材料由 C14 在交付包内复验。"""
+    raw = yaml.safe_load(site.read_text(encoding="utf-8"))
+    assert raw["hall_service"]["knowledge_base_path"] == "configs/hall_kb_approved.yaml"
+    assert REPO_ROOT / raw["traffic_publicity"]["action_script_path"] == APPROVED_ACTIONS_YAML
+    assert REPO_ROOT / raw["traffic_timing"]["offline_plans_path"] == TIMING_PLANS_YAML
+    # 使用临时副本固定反例，正式审批到位后本测试仍需拒绝占位动作。
+    actions = yaml.safe_load(APPROVED_ACTIONS_YAML.read_text(encoding="utf-8"))
+    actions["actions"][0]["approved_by"] = "TBD"
+    invalid = tmp_path / "invalid-actions.yaml"
+    invalid.write_text(yaml.safe_dump(actions, allow_unicode=True), encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    rc = cli_main(
+        [
+            "validate-config",
+            str(site),
+            "--strict-production",
+            "--actions",
+            str(invalid),
+            "--timing-plans",
+            str(TIMING_PLANS_YAML),
+        ]
+    )
+    report = json.loads(capsys.readouterr().err)
+    assert rc == 1 and report["status"] == "FAIL"
+    assert (
+        "approved_by" in report["error"] and actions["actions"][0]["action_id"] in report["error"]
+    )
 
 
 @pytest.mark.parametrize("site", [SITE_1F_RAMP, SITE_8F_HALL])

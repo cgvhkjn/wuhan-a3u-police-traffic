@@ -16,13 +16,17 @@ from perception import (
     Detection,
     Frame,
     MockDetector,
-    OfflineTimingAdvisor,
     PerceptionService,
     load_scene_config,
 )
 from tests.fakes.in_memory_ports import FakePerceptionPort
 from tests.scenarios.datasets import ALL_EIGHT_PERCEPTION_EVENT_TYPES
-from tests.scenarios.helpers import SITE_1F_RAMP, build_scenario_orchestrator
+from tests.scenarios.helpers import (
+    SITE_1F_RAMP,
+    ReplayClock,
+    build_peak_replay_ports,
+    build_scenario_orchestrator,
+)
 from tests.scenarios.perception_evaluator import (
     SimulatedClipSegment,
     evaluate_perception_segments,
@@ -351,19 +355,18 @@ def test_perception_evaluator_guards_input_flapping_noop_feed_and_mixed_redline(
     assert rep_mix.normal_false_alarm_rate == 1.0
 
 
-def test_real_pr7_perception_service_and_offline_timing_advisor_integration():
+def test_real_pr7_perception_service_and_offline_timing_advisor_integration(monkeypatch):
     """直连尹文卓 PR #7 真实 load_scene_config + PerceptionService + OfflineTimingAdvisor。"""
-    scene_cfg = load_scene_config(SITE_1F_RAMP)
-    detector = MockDetector([Detection("rider", (200, 180, 280, 320), 0.96)])
-    service = PerceptionService(scene_cfg, detector=detector, auto_step_on_poll=False)
-    advisor = OfflineTimingAdvisor()
+    rider = Detection("rider", (200, 180, 280, 320), 0.96)
+    clock = ReplayClock(now_ms=1_000)
+    service, advisor = build_peak_replay_ports(clock, monkeypatch, rider)
 
     orch, ports = build_scenario_orchestrator(
         SITE_1F_RAMP,
         online_audit=False,
         port_overrides={"perception": service, "timing": advisor},
     )
-    assert orch.run_self_check(now_ms=1_000, operator_id="op_jh").passed is True
+    assert orch.run_self_check(now_ms=clock(), operator_id="op_jh").passed is True
 
     seg = SimulatedClipSegment(
         segment_id="REAL-PR7-NO-HELMET",
@@ -375,6 +378,7 @@ def test_real_pr7_perception_service_and_offline_timing_advisor_integration():
     )
 
     def _replay_frames(s: SimulatedClipSegment) -> None:
+        clock.now_ms = s.now_ms
         service.process_frame(Frame(timestamp_ms=s.now_ms - 33))
         service.process_frame(Frame(timestamp_ms=s.now_ms))
 
@@ -385,13 +389,20 @@ def test_real_pr7_perception_service_and_offline_timing_advisor_integration():
     assert report.total_fp == 0
     assert report.total_fn == 0
 
+    clock.now_ms = seg.now_ms + 5_000
     rec = orch.handle_traffic_timing_step(
         intersection_id="jiangan_sim_t_junction_01",
         period_label="08:00-09:00",
-        now_ms=25_000,
+        now_ms=clock(),
     )
     assert rec.simulation_only is True
-    assert ports["audit"].order[-1].result == "SIMULATION_ONLY"
+    assert rec.recommended_plan_id == "PLAN_MAIN_PEAK"
+    assert rec.estimated_queue_reduction_pct > 0
+    entry = ports["audit"].order[-1]
+    assert entry.timestamp_ms == clock()
+    assert entry.result == "SIMULATION_ONLY"
+    assert entry.metadata["main_queue_len"] == 9
+    assert entry.metadata["plan_id"] == rec.recommended_plan_id
 
 
 def test_1f_ramp_branch_lane_red_light_run_and_green_control_replay():
@@ -445,6 +456,8 @@ def test_offline_traffic_timing_advisor_three_operating_regimes():
     orch, ports = build_scenario_orchestrator(SITE_1F_RAMP, online_audit=False)
     assert orch.run_self_check(now_ms=1_000, operator_id="op_jh").passed is True
 
+    # 模拟采集端独立声明 1F 来源，不能从待验证的编排实例反填。
+    capture_site = "wuhan_jiangan_1f_ramp_junction_sim"
     scenarios = [
         ("10:00-11:00", 4, 3, 5, False, "PLAN_OFF_PEAK"),
         ("08:00-09:00", 12, 5, 6, False, "PLAN_MAIN_PEAK"),
@@ -457,6 +470,7 @@ def test_offline_traffic_timing_advisor_three_operating_regimes():
         ports["perception"].snapshot = TrafficFlowSnapshot(
             intersection_id="jiangan_sim_t_junction_01",
             period_label=period,
+            source_site_id=capture_site,
             main_queue_len=main_q,
             branch_queue_len=branch_q,
             pedestrian_count=peds,
@@ -471,7 +485,39 @@ def test_offline_traffic_timing_advisor_three_operating_regimes():
         assert rec.recommended_plan_id == expected_plan_id
         assert rec.simulation_only is True
         assert rec.rationale.strip() != ""
-        assert ports["audit"].order[-1].result == "SIMULATION_ONLY"
+        entry = ports["audit"].order[-1]
+        assert entry.result == "SIMULATION_ONLY"
+        assert "snapshot_source_site_id" in entry.metadata, "配时审计缺少独立的采集站点"
+        assert entry.metadata["snapshot_source_site_id"] == orch.config.site_id
+
+
+@pytest.mark.parametrize(
+    "source,calibration,reason",
+    [
+        ("", "", "SNAPSHOT_SOURCE_MISSING"),
+        ("wuhan_jiangan_8f_hall_sim", "", "SITE_SOURCE_MISMATCH"),
+        ("wuhan_jiangan_1f_ramp_junction_sim", "wuhan_jiangan_8f_hall_sim",
+         "SOURCE_CALIBRATION_CONFLICT"),
+    ],
+)
+def test_timing_rejects_untrusted_snapshot_source(source, calibration, reason):
+    perception = FakePerceptionPort()
+    perception.bound_site_id = calibration
+    perception.snapshot = perception.snapshot.model_copy(
+        update={"source_site_id": source, "timestamp_ms": 50_000}
+    )
+    orch, ports = build_scenario_orchestrator(SITE_1F_RAMP, port_overrides={"perception": perception})
+    assert orch.run_self_check(1_000, "qa").passed
+    rec = orch.handle_traffic_timing_step("jiangan_sim_t_junction_01", "08:00-09:00", 50_100)
+    assert rec.recommended_plan_id == "NO_VALID_DATA"
+    assert rec.estimated_queue_reduction_pct == 0 and rec.simulation_only
+    entry = ports["audit"].order[-1]
+    assert entry.result == reason and entry.human_review_required
+    required = {"snapshot_source_site_id", "calibration_site_id", "expected_site_id"}
+    assert not (required - entry.metadata.keys()), ("配时拒绝审计缺字段", required - entry.metadata.keys())
+    assert entry.metadata["snapshot_source_site_id"] == source
+    assert entry.metadata["calibration_site_id"] == calibration
+    assert entry.metadata["expected_site_id"] == orch.config.site_id
 
 
 @pytest.mark.parametrize("stamp", [-1, 20_001])
