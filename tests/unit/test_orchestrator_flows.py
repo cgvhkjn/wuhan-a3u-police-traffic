@@ -187,6 +187,16 @@ def test_vision_event_dedup_and_anonymous_redline():
 
 def test_offline_traffic_timing_recommendation_wh_p1():
     orch, ports = _build_orchestrator()
+    snapshot = ports["perception"].snapshot
+    snapshot.timestamp_ms = 49_500
+    assert not snapshot.source_site_id
+    missing = orch.handle_traffic_timing_step("jiangan_sim_t_junction_01", "08:00-09:00", 49_500)
+    assert missing.recommended_plan_id == "NO_VALID_DATA"
+    rejected = ports["audit"].order[-1]
+    assert rejected.result == "SNAPSHOT_SOURCE_MISSING" and rejected.human_review_required
+
+    snapshot.source_site_id = "wuhan_jiangan_template"
+    snapshot.timestamp_ms = 50_000
     rec = orch.handle_traffic_timing_step(
         intersection_id="jiangan_sim_t_junction_01",
         period_label="08:00-09:00",
