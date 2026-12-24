@@ -434,6 +434,45 @@ def test_a3u_safety_adapter_hds_rate_limit_estop_and_ros_override():
     assert safety.get_emergency_state().wireless_emergency_stop is True
 
 
+def test_signal_observer_version_and_peek_do_not_poll(monkeypatch):
+    signal = MockSignalSourceAdapter(now_ms_fn=lambda: 10_000)
+    assert signal.get_signal_state_version() == 0
+    first = signal.get_latest_lamp_state()
+    monkeypatch.setattr(signal, "get_latest_lamp_state", lambda: pytest.fail("重复读灯"))
+    assert signal.peek_cached_lamp_state() == first
+    signal.set_phase(LampPhase.GREEN)
+    signal.set_phase(LampPhase.RED)
+    assert signal.peek_cached_lamp_state() == first
+    assert signal.get_signal_state_version() == 2
+    signal.set_phase(LampPhase.RED, timestamp_ms=100, is_valid=False)
+    stale = signal.peek_cached_lamp_state()
+    assert stale.timestamp_ms == 100 and not stale.is_valid
+    assert signal.get_signal_state_version() == 3
+    signal.clear_manual_timestamp()
+    assert signal.peek_cached_lamp_state().timestamp_ms == 10_000
+    assert signal.get_signal_state_version() == 4
+    http = HttpTestSignalSourceAdapter("http://127.0.0.1/lamp")
+    assert not hasattr(http, "get_signal_state_version")
+    assert not hasattr(http, "peek_cached_lamp_state")
+
+
+def test_signal_observer_peek_tracks_automatic_phase_boundaries():
+    now = [10_000]
+    signal = MockSignalSourceAdapter(
+        cycle_schedule=[(LampPhase.RED, 2.0), (LampPhase.GREEN, 3.0)],
+        now_ms_fn=lambda: now[0],
+    )
+    assert signal.peek_cached_lamp_state().phase == LampPhase.RED
+    now[0] += 2000
+    assert signal.peek_cached_lamp_state().phase == LampPhase.GREEN
+    signal.set_phase(LampPhase.YELLOW, timestamp_ms=500)
+    assert signal.peek_cached_lamp_state().phase == LampPhase.YELLOW
+    signal.clear_manual_timestamp()
+    assert signal.peek_cached_lamp_state().phase == LampPhase.GREEN
+    now[0] += 3000
+    assert signal.peek_cached_lamp_state().phase == LampPhase.RED
+
+
 def test_signal_source_adapters_mock_cycle_and_compliance_guard():
     now_holder = [10_000]
     mock_sig = MockSignalSourceAdapter(
@@ -1887,7 +1926,7 @@ def test_late_status_cannot_overwrite_control(assets, control, late_failure):
                 expected = NavTaskState.PAUSED
             elif control == "resume":
                 assert nav.resume_task(key)
-                expected = NavTaskState.RUNNING
+                expected = NavTaskState.UNDEFINED  # 恢复受理不能证明运行，旧查询也不能覆盖
             else:
                 assert nav.cancel_task(key)
                 expected = NavTaskState.IDLE
@@ -2302,12 +2341,18 @@ def test_audio_fallback_requires_explicit_rejection(assets):
 
 
 @pytest.mark.parametrize("site", [SITE_1F_RAMP, SITE_8F_HALL], ids=["1f", "8f"])
-def test_hardware_factory_requires_motion_mode_by_default(site):
+def test_hardware_factory_requires_motion_mode_by_default(site, monkeypatch):
     """默认硬件装配不能将仅可通信的非 MOTION 状态当作自检通过。"""
     cfg = load_site_config(site).model_copy(update={"mode": "hardware"})
     data = {"info": {"current_action": "MotionControlAction_IDLE"}}
+    clock = _FakeClock()
+    monkeypatch.setattr("adapters.a3u_motion.time", types.SimpleNamespace(monotonic=clock))
     transport = _StubTransport(lambda *_: RpcResponse(ok=True, status_code=200, data=data))
     bundle = build_adapters_from_site_config(cfg, rpc_client=AimDKRpcClient(transport=transport))
     assert not bundle.motion_port.health_check()
     data["info"]["current_action"] = "MotionControlAction_MOTION"
+    assert not bundle.motion_port.health_check()
+    assert len(transport.calls) == 1
+    clock.advance(5)
     assert bundle.motion_port.health_check()
+    assert len(transport.calls) == 2

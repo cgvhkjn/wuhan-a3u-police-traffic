@@ -10,16 +10,18 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from typing import Any, Callable
 
 from contracts.models import AimDKEndpointsConfig, ApprovedActionUnit
 from .offline_speech import HallAudioManifest
-from .rpc_client import AimDKRpcClient, CancelScopeMixin, RpcHandoff, RpcResponse
+from .rpc_client import AimDKRpcClient, CancelScopeMixin, MinIntervalGate, RpcHandoff, RpcResponse
 
 logger = logging.getLogger(__name__)
 
 COMMON_STATE_SUCCESS = "CommonState_SUCCESS"
 MOTION_ACTION_NAME = "MotionControlAction_MOTION"
+MC_POLL_INTERVAL_SEC = 5.0
 
 
 class MotionUnconfirmedError(RuntimeError):
@@ -81,6 +83,7 @@ class A3UMotionAdapter(MotionApprovalMixin):
         require_motion_mode_for_health: bool = False,
         media_guard: Callable[[str], bool] | None = None,
         *, hall: HallAudioManifest | None = None,
+        monotonic_fn: Callable[[], float] | None = None,
     ) -> None:
         """初始化动作适配器。
 
@@ -110,6 +113,12 @@ class A3UMotionAdapter(MotionApprovalMixin):
             f"http://{self._endpoints.mdu_ip}:{self._mc_action_rpc_port}"
             "/rpc/aimdk.protocol.MotionControlActionService/GetAction"
         )
+        self._monotonic = monotonic_fn or time.monotonic
+        self._mc_gate = MinIntervalGate(MC_POLL_INTERVAL_SEC, self._monotonic)
+        self._mc_gate.bind(self._client, self._get_mc_action_url, MC_POLL_INTERVAL_SEC)
+        self._mc_lock = threading.Lock()
+        self._mc_action = ""
+        self._mc_started = 0.0
 
     @property
     def last_motion_id(self) -> str:
@@ -251,21 +260,37 @@ class A3UMotionAdapter(MotionApprovalMixin):
         return ok
 
     def get_motion_control_action(self) -> str:
-        """查询当前运控动作模式（如 MotionControlAction_MOTION），失败返回空字符串。"""
-        resp = self._client.post_json(self._get_mc_action_url, {})
-        if not resp.ok:
+        """巡逻只接受本次实时查询。限频、在途或查询失败一律返回空串。"""
+        return self._read_mc_action(allow_cached=False)
+
+    def _read_mc_action(self, *, allow_cached: bool) -> str:
+        # 独立锁不阻塞动作复位。其他实例开始刷新后，本实例的旧结果立即失效。
+        if not self._mc_lock.acquire(blocking=False):
             return ""
-        info = resp.data.get("info")
-        if isinstance(info, dict):
-            action = info.get("current_action")
-            return action.strip() if isinstance(action, str) else ""
-        return ""
+        try:
+            if not self._mc_gate.try_acquire():
+                age = self._monotonic() - self._mc_started
+                if allow_cached and 0 <= age < MC_POLL_INTERVAL_SEC and self._mc_gate.owns_latest():
+                    return self._mc_action
+                return ""
+            self._mc_action = ""
+            self._mc_started = self._monotonic()
+            resp = self._client.post_json(self._get_mc_action_url, {})
+            info = resp.data.get("info") if resp.ok else None
+            action = info.get("current_action") if isinstance(info, dict) else None
+            age = self._monotonic() - self._mc_started
+            if (isinstance(action, str) and 0 <= age < MC_POLL_INTERVAL_SEC
+                    and self._mc_gate.owns_latest()):
+                self._mc_action = action.strip()
+            return self._mc_action
+        finally:
+            self._mc_lock.release()
 
     def health_check(self) -> bool:
         """检查 MDU 运控与动作服务（56322 + 56444）连通性，单测 stub 下不穿透裸 TCP。"""
         if self.pending_motion_id:
             return False
-        current_action = self.get_motion_control_action()
+        current_action = self._read_mc_action(allow_cached=True)
         if not current_action:
             return False
         if self._require_motion_mode and current_action != MOTION_ACTION_NAME:

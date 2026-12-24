@@ -56,6 +56,7 @@ class MockSignalSourceAdapter:
         self._now_ms = now_ms_fn or _default_now_ms
         self._source = source
         self._lock = threading.Lock()
+        self._version: int = 0
         self._phase = initial_phase
         self._is_valid = True
         self._manual_timestamp_ms: int | None = None
@@ -82,14 +83,28 @@ class MockSignalSourceAdapter:
             self._phase = phase
             self._is_valid = bool(is_valid)
             self._manual_timestamp_ms = timestamp_ms
+            self._version += 1
 
     def clear_manual_timestamp(self) -> None:
         """恢复每次查询实时生成当前时间戳。"""
         with self._lock:
             self._manual_timestamp_ms = None
+            self._version += 1
+
+    def get_signal_state_version(self) -> int:
+        """与手动灯态更新共用同一把锁，同毫秒内的重复写入也可识别。"""
+        with self._lock:
+            return self._version
 
     def get_latest_lamp_state(self) -> SignalLampState:
         """返回最新模拟信号灯状态。"""
+        return self._local_lamp_state()
+
+    def peek_cached_lamp_state(self) -> SignalLampState:
+        """仅读本地状态和模拟时钟，自动轮转时也能复核当前相位。"""
+        return self._local_lamp_state()
+
+    def _local_lamp_state(self) -> SignalLampState:
         now_ms = self._now_ms()
         with self._lock:
             if self._cycle_schedule and self._manual_timestamp_ms is None:

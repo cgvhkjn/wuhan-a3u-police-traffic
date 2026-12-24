@@ -7,7 +7,7 @@ import pytest
 
 from adapters import (
     A3UAudioAdapter, A3UMotionAdapter, A3UNavAdapter, A3USafetyAdapter, AimDKRpcClient,
-    MotionUnconfirmedError, Ros2EmergencySubscriber, RpcResponse, rpc_client,
+    MotionUnconfirmedError, NavLocalizationProof, Ros2EmergencySubscriber, RpcResponse, rpc_client,
 )
 from contracts.models import EmergencyState, NavTaskState, SceneMode
 from tests.scenarios.helpers import build_scenario_orchestrator
@@ -261,10 +261,21 @@ def test_nav_clearance_explicit_outcome(evidence):
     assert nav.get_pending_unknown_nav() is None
 
 
+def _standard_nav_with_proof(client, map_id):
+    """标准客户端仅替换 post_json，先通过真实准入路径再注入传输故障。"""
+    proof = NavLocalizationProof(
+        localized=True, map_id=map_id, site_id="test", source="memory_test", observed_at_ms=9000,
+    )
+    return A3UNavAdapter(
+        rpc_client=client, site_id="test", expected_map_id=map_id,
+        localization_provider=lambda: proof, localization_now_ms=lambda: 9000,
+    )
+
+
 def test_nav_clearance_simulation_note_rejected_on_standard_client(monkeypatch):
     client = AimDKRpcClient()
     monkeypatch.setattr(client, "post_json", lambda *_: LOST)
-    nav = A3UNavAdapter(rpc_client=client)
+    nav = _standard_nav_with_proof(client, 2)
     assert nav.navigate_to_goal(2, 201) == (True, "")
     args = _clearance(nav.get_pending_unknown_nav()["event_id"])
     args["evidence"] = "模拟核实缺号任务已停止"
@@ -305,6 +316,80 @@ def test_nav_clearance_same_target_still_requires_current_event():
     assert not nav.acknowledge_unknown_submission_cleared(**args)
     assert nav.get_pending_unknown_nav() == second
     assert not nav.health_check() and not nav.resume_task("31")
+
+
+@pytest.mark.parametrize("pose", [False, True])
+def test_nav_rollback_restores_exact_record_once_and_allows_retry(pose):
+    calls = []
+
+    def send(method, url, data, timeout):
+        calls.append(url)
+        return LOST
+
+    nav = A3UNavAdapter(rpc_client=AimDKRpcClient(transport=send))
+    rollback = nav.rollback_unknown_submission_clearance
+    assert not rollback(event_id="missing")
+    if pose:
+        assert nav.navigate_to_pose2d(2, 1, -2, 0.5) == (True, "")
+    else:
+        assert nav.navigate_to_goal(2, 201) == (True, "")
+    original = nav.get_pending_unknown_nav()
+    event = original["event_id"]
+    assert not rollback(event_id=event)
+    assert nav.acknowledge_unknown_submission_cleared(**_clearance(event))
+    for bad in ("", None, event + " ", "stale"):
+        assert rollback(event_id=bad) is False
+        assert nav.get_pending_unknown_nav() is None
+    barrier = threading.Barrier(2)
+
+    def restore():
+        barrier.wait(2)
+        return rollback(event_id=event, reason="audit_failed")
+
+    with ThreadPoolExecutor(2) as pool:
+        futures = [pool.submit(restore) for _ in range(2)]
+        assert sorted(f.result(3) for f in futures) == [False, True]
+    assert not nav.health_check() and not nav.resume_task("31")
+    assert nav.navigate_to_goal(2, 202) == (True, "")
+    assert len(calls) == 1 and nav.get_pending_unknown_nav() == original
+    assert nav.acknowledge_unknown_submission_cleared(**_clearance(event))
+    assert nav.get_pending_unknown_nav() is None
+
+
+@pytest.mark.parametrize("accepted", [False, True])
+def test_nav_rollback_cannot_cross_new_submission(accepted):
+    entered, release = threading.Event(), threading.Event()
+
+    def send(method, url, data, timeout):
+        if data["target_id"] == 201:
+            return LOST
+        entered.set()
+        assert release.wait(5)
+        return RpcResponse(True, 200, {**OK.data, "task_id": 31}) if accepted else LOST
+
+    nav = A3UNavAdapter(rpc_client=AimDKRpcClient(transport=send))
+    assert nav.navigate_to_goal(2, 201) == (True, "")
+    event = nav.get_pending_unknown_nav()["event_id"]
+    assert nav.acknowledge_unknown_submission_cleared(**_clearance(event))
+    with ThreadPoolExecutor(1) as pool:
+        future = pool.submit(nav.navigate_to_goal, 2, 202)
+        try:
+            assert entered.wait(2)
+            assert not nav.rollback_unknown_submission_clearance(event_id=event)
+        finally:
+            release.set()
+        assert future.result(3) == (True, "31" if accepted else "")
+    assert not nav.rollback_unknown_submission_clearance(event_id=event)
+    pending = nav.get_pending_unknown_nav()
+    if accepted:
+        assert pending is None
+    else:
+        assert pending["target_id"] == 202
+        current = pending["event_id"]
+        assert nav.acknowledge_unknown_submission_cleared(**_clearance(current))
+        assert not nav.rollback_unknown_submission_clearance(event_id=event)
+        assert nav.rollback_unknown_submission_clearance(event_id=current)
+        assert nav.get_pending_unknown_nav() == pending
 
 
 def test_nav_clearance_racing_invalid_evidence_cannot_win():
@@ -1163,7 +1248,7 @@ def test_resume_reserves_dispatch_until_settled(monkeypatch, stage):
         finally:
             rig.finish.set()
         assert old.result(2) is True
-    assert nav.get_task_state("31") is NavTaskState.RUNNING
+    assert nav.get_task_state("31") is NavTaskState.UNDEFINED  # 尚无恢复后的同号查询
     assert nav.navigate_to_goal(2, 201) == (True, "")
     assert rig.calls == [("ActionResume", 31), ("PlanningNaviToGoal", 201)]
 
@@ -1490,7 +1575,7 @@ def test_nav_post_exception_latches_unknown(monkeypatch, pose_first):
         raise RuntimeError("lost after send")
 
     monkeypatch.setattr(client, "post_json", fail)
-    nav = A3UNavAdapter(rpc_client=client)
+    nav = _standard_nav_with_proof(client, 1)
 
     def goal():
         return nav.navigate_to_goal(1, 7)

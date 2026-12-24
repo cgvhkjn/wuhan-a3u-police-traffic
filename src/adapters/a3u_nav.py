@@ -20,9 +20,25 @@ from typing import Any, Callable
 from contracts.models import AimDKEndpointsConfig, NavTaskState, PollingGuardConfig
 from .rpc_client import AimDKRpcClient, MinIntervalGate, RpcHandoff
 
+try:
+    from contracts.models import NavLocalizationProof
+except ImportError:
+    # 独立 #44 还没有 #43 的可选准入契约。合并后直接使用公共模型。
+    @dataclass(frozen=True, slots=True)
+    class NavLocalizationProof:
+        localized: bool
+        map_id: int
+        site_id: str
+        observed_at_ms: int
+        source: str
+        max_age_ms: int = 10_000
+
+
+LocalizationProvider = Callable[[], NavLocalizationProof | None]
 logger = logging.getLogger(__name__)
 
 COMMON_STATE_SUCCESS = "CommonState_SUCCESS"
+COMMON_STATE_FAILURES = ("CommonState_FAILURE", "CommonState_FAILED")
 DEFAULT_MAX_CACHED_TASKS = 256
 
 # 与编排层的保留身份一致。具名身份的真实性、授权和设备证据仍须由编排层核查。
@@ -76,6 +92,11 @@ class A3UNavAdapter:
         rpc_client: AimDKRpcClient | None = None,
         monotonic_fn: Callable[[], float] | None = None,
         max_cached_tasks: int = DEFAULT_MAX_CACHED_TASKS,
+        *,
+        site_id: str | None = None,
+        expected_map_id: int | None = None,
+        localization_provider: LocalizationProvider | None = None,
+        localization_now_ms: Callable[[], int] | None = None,
     ) -> None:
         if max_cached_tasks <= 0:
             raise ValueError("max_cached_tasks 必须大于 0")
@@ -83,6 +104,15 @@ class A3UNavAdapter:
         self._guard = polling_guard or PollingGuardConfig()
         self._client = rpc_client or AimDKRpcClient(timeout_sec=2.0)
         self._max_cached_tasks = int(max_cached_tasks)
+        self._site_id = site_id
+        self._expected_map_id = expected_map_id
+        self._localization_provider = localization_provider
+        self._now_ms = localization_now_ms or (lambda: time.time_ns() // 1_000_000)
+        # 站点装配和真实传输均需证明。独立内存协议测试可不绑定站点。
+        self._require_localization = (
+            site_id is not None or localization_provider is not None
+            or not self._client.uses_custom_transport
+        )
 
         pnc_base = (
             f"http://{self._endpoints.adu_ip}:{self._endpoints.pnc_rpc_port}"
@@ -107,11 +137,42 @@ class A3UNavAdapter:
         self._submitting = False
         self._resume: _ResumeRequest | None = None
         self._pending_nav: _UnknownNavigation | None = None
+        self._last_cleared_nav: _UnknownNavigation | None = None
         self._pending_cancels: set[str] = set()
         self._cached_states: OrderedDict[str, NavTaskState] = OrderedDict()
         self._pending_polls: dict[str, object] = {}
         self._latest_probe: object | None = None
         self._last_health_ok: bool | None = None
+
+    def get_localization_proof(self) -> NavLocalizationProof | None:
+        """读取可信定位桥的最新快照。观测与编排均使用 Unix 毫秒，不以读取时间刷新证明。"""
+        if self._localization_provider is None or not self._site_id:
+            return None
+        try:
+            sample = self._localization_provider()
+            if not isinstance(sample, NavLocalizationProof):
+                return None
+            # 公共模型可变。先复制标量，校验与返回使用同一次观测。
+            localized, map_id, site = sample.localized, sample.map_id, sample.site_id
+            observed, source, ttl = sample.observed_at_ms, sample.source, sample.max_age_ms
+            now = self._now_ms()
+            if (
+                localized is not True or type(map_id) is not int or map_id <= 0
+                or (self._expected_map_id is not None and map_id != self._expected_map_id)
+                or not isinstance(site, str) or not site.strip() or site != self._site_id
+                or not isinstance(source, str) or not source.strip()
+                or type(observed) is not int or observed <= 0 or type(now) is not int
+                or type(ttl) is not int or not 0 < ttl <= 10_000
+                or not -1_000 <= now - observed <= ttl
+            ):
+                return None
+            return NavLocalizationProof(
+                localized=localized, map_id=map_id, site_id=site, source=source,
+                observed_at_ms=observed, max_age_ms=ttl,
+            )
+        except Exception as exc:
+            logger.warning("定位证明不可用 (%s)", type(exc).__name__)
+            return None
 
     @property
     def _unknown_submission(self) -> bool:
@@ -157,8 +218,27 @@ class A3UNavAdapter:
             target = statement["target"]
             if target is not None and target != str(pending.target_id):
                 return False
+            self._last_cleared_nav = pending
             self._pending_nav = None
             # 不沿用核销前的探活结果或迟到回执，下一次探测仍受原频控约束。
+            self._latest_probe = None
+            self._last_health_ok = None
+            return True
+
+    def rollback_unknown_submission_clearance(
+        self, *, event_id: str, reason: str = "",
+    ) -> bool:
+        """核销期间停机或审计失败时，仅恢复刚核销的原始记录。原因由编排层审计。"""
+        if type(event_id) is not str or not event_id:
+            return False
+        with self._lock:
+            cleared = self._last_cleared_nav
+            if self._submitting or self._pending_nav is not None:
+                return False
+            if cleared is None or cleared.event_id != event_id:
+                return False
+            self._pending_nav = cleared
+            self._last_cleared_nav = None
             self._latest_probe = None
             self._last_health_ok = None
             return True
@@ -269,10 +349,11 @@ class A3UNavAdapter:
                 if self._parse_task_id(resp.data.get("task_id")) != key:
                     return False
                 state = resp.data.get("state")
-                settled = state in (COMMON_STATE_SUCCESS, "CommonState_FAILED")
+                settled = state == COMMON_STATE_SUCCESS or state in COMMON_STATE_FAILURES
                 if request.paused or state != COMMON_STATE_SUCCESS:
                     return False
-                self._remember_task_state_locked(key, NavTaskState.RUNNING)
+                # 恢复受理只作废旧状态，须等待新的同号 ActionGetState。
+                self._remember_task_state_locked(key, NavTaskState.UNDEFINED)
                 return True
         finally:
             with self._lock:
@@ -335,8 +416,14 @@ class A3UNavAdapter:
             if self._submitting or self._pending_cancels:
                 return False, ""  # 本次明确未发送
             self._revoke_resume_locked()
+            # 新规划占用派发位置后，旧核销的补偿窗口已关闭。
+            self._last_cleared_nav = None
             self._submitting = True
         try:
+            if self._require_localization:
+                proof = self.get_localization_proof()
+                if proof is None or proof.map_id != payload["map_id"]:
+                    return False, ""
             # 在交给传输层之前复制标量，避免错误回执或原地修改污染目标和时间。
             event_id = uuid.uuid4().hex
             submitted_at = self._monotonic()
@@ -354,18 +441,23 @@ class A3UNavAdapter:
             except Exception:
                 reason = "rpc_exception"
             else:
-                if state == "CommonState_FAILED":
-                    return False, ""
                 if resp.ok is not True:
                     reason = "rpc_failed"
-                elif state != COMMON_STATE_SUCCESS:
+                elif state != COMMON_STATE_SUCCESS and state not in COMMON_STATE_FAILURES:
                     reason = "invalid_state"
-                elif not returned_id:
+                elif not returned_id and (
+                    requested_id or state == COMMON_STATE_SUCCESS or "task_id" in resp.data
+                ):
+                    # 仅自动编号的明确拒绝允许省略任务号。
                     reason = "invalid_task_id"
+                elif requested_id and returned_id != str(requested_id):
+                    reason = "mismatched_task_id"
+                elif state in COMMON_STATE_FAILURES:
+                    return False, ""
                 else:
                     with self._lock:
                         self._last_task_id = returned_id
-                        self._remember_task_state_locked(returned_id, NavTaskState.RUNNING)
+                        self._remember_task_state_locked(returned_id, NavTaskState.UNDEFINED)
                     return True, returned_id
 
             # 请求可能已经送达。只允许按本次事件核销，急停、探活和其他任务回执均不能解锁。

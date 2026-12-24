@@ -10,7 +10,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -25,7 +25,7 @@ from contracts.ports import (
 )
 from .a3u_audio import A3UAudioAdapter
 from .a3u_motion import A3UMotionAdapter, MotionUnconfirmedError
-from .a3u_nav import A3UNavAdapter
+from .a3u_nav import A3UNavAdapter, LocalizationProvider, NavLocalizationProof
 from .a3u_safety import A3USafetyAdapter, Ros2EmergencySubscriber
 from .hdu_speech import HduSpeechClient, create_hdu_server
 from .offline_speech import (
@@ -76,6 +76,8 @@ def build_adapters_from_site_config(
     require_motion_mode_for_health: bool = True,
     offline_speech_port: OfflineSpeechAdapter | HduSpeechClient | None = None,
     approved_actions: Mapping[str, ApprovedActionUnit] | None = None,
+    localization_provider: LocalizationProvider | None = None,
+    localization_now_ms: Callable[[], int] | None = None,
 ) -> AdapterBundle:
     """按 SiteConfig 一键装配真机（hardware）或本地仿真（simulation）适配层。
 
@@ -88,6 +90,8 @@ def build_adapters_from_site_config(
             离线或首选离线的硬件缺少核验能力时自检失败。纯仿真可不注入。
         approved_actions: 与编排层共用的审核表。显式提供时全量替换模板，禁止空表回退。
         require_motion_mode_for_health: 硬件装配默认要求自检确认 MOTION 模式。
+        localization_provider: 受信任的非阻塞定位快照读取器。未接入时硬件规划拒发。
+        localization_now_ms: 与定位观测和编排同一时间基准的毫秒时钟，默认 Unix 毫秒。
     """
     signal_port: SignalSourcePort
     if test_signal_url:
@@ -148,6 +152,10 @@ def build_adapters_from_site_config(
                 endpoints=site_config.aimdk,
                 polling_guard=site_config.polling_guard,
                 rpc_client=client,
+                site_id=site_config.site_id,
+                expected_map_id=getattr(getattr(site_config, "patrol", None), "map_id", None),
+                localization_provider=localization_provider,
+                localization_now_ms=localization_now_ms,
             ),
             safety_port=A3USafetyAdapter(
                 endpoints=site_config.aimdk,
@@ -185,6 +193,7 @@ __all__ = [
     "create_hdu_server",
     "MinIntervalGate",
     "MotionUnconfirmedError",
+    "NavLocalizationProof",
     "MockSignalSourceAdapter",
     "Ros2EmergencySubscriber",
     "RpcResponse",
