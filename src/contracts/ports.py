@@ -52,6 +52,17 @@ class RobotMotionPort(Protocol):
 
 
 @runtime_checkable
+class MotionControlActionPort(Protocol):
+    """吴鑫（src/adapters/）动作端口实时运控状态查询协议（AimDK 7.1.2 / 7.9.1，S01–S08）。
+
+    hardware 模式派发自主巡逻导航前，编排层强制调用 `get_motion_control_action()` 核验实时运控模式；
+    缺失、不可调用、抛出异常、返回空值或返回值非 `"MotionControlAction_MOTION"` 时，零规划请求拦截。
+    """
+
+    def get_motion_control_action(self) -> str: ...
+
+
+@runtime_checkable
 class MotionCancelScopePort(Protocol):
     """吴鑫（src/adapters/）动作端口可选取消域协议（A01）：将编排控制代次失效信号透传至提交点。
 

@@ -67,6 +67,7 @@ class SyncActionAudioExecutor:
             "motion_succeeded": [],
             "motion_failed": [],
         }
+        self._last_stop_motion_mode: str = "none"
         self._cancel_check_var: ContextVar[Callable[[], bool] | None] = ContextVar(
             "sync_executor_cancel_check", default=None
         )
@@ -253,6 +254,12 @@ class SyncActionAudioExecutor:
         with self._lock:
             return {k: list(v) for k, v in self._last_stop_targets.items()}
 
+    @property
+    def last_stop_motion_mode(self) -> str:
+        """最近一次 stop_immediately 动作复位模式：targeted（已知目标）/ conservative_empty（无活动动作保守复位）/ none。"""
+        with self._lock:
+            return self._last_stop_motion_mode
+
     def execute_unit(
         self,
         unit: ApprovedActionUnit,
@@ -262,6 +269,7 @@ class SyncActionAudioExecutor:
         pre_dispatch_check: Callable[[], bool] | None = None,
         local_validity_check: Callable[[], bool] | None = None,
         recheck_signal_predicate: Callable[[float], bool] | None = None,
+        is_preempted: Callable[[], bool] | None = None,
     ) -> SyncExecutionReceipt:
         """同步触发动作与播报（A01/A02、C09/C11、P0-R07/08/09、P1-R09/10/12）。"""
         self._assert_admission()
@@ -524,14 +532,21 @@ class SyncActionAudioExecutor:
             if type(motion_sub_ns) is int and type(audio_sub_ns) is int:
                 skew_ms = abs(audio_sub_ns - motion_sub_ns) / 1_000_000.0
 
-        # P1-05 / P1-R09：动作已受理而音频失败（明确拒绝或未知）且未被抢占时，立即补偿复位动作
+        # P1-05 / P1-R09 / C11 V2.5：区分「外部急停/接管抢占」与「仅灯态失效」；
+        # 仅当真正被外部抢占时交由上层 _handle_preempted_late_stop 统一补停；若未被抢占但动作已受理且音频失败/未知，仍须立即补偿复位动作
         compensation_reset_ok: bool | None = None
-        cancelled_now = self._effective_cancel(is_cancelled)
-        if motion_ok and (not audio_ok) and (not cancelled_now):
+        if is_preempted is not None:
+            try:
+                preempted_now = is_preempted() is True
+            except Exception:
+                preempted_now = True
+        else:
+            preempted_now = self._effective_cancel(is_cancelled)
+        if motion_ok and (not audio_ok) and (not preempted_now):
             compensation_reset_ok = self._compensate_reset_motion(unit.motion_id)
 
         # P0-R07：若执行期间已被抢占取消，绝不污染当前活跃 _active_motion_id / _active_trace_id
-        if not cancelled_now:
+        if not preempted_now:
             with self._lock:
                 if motion_ok and compensation_reset_ok is not True:
                     self._active_motion_id = unit.motion_id
@@ -737,8 +752,10 @@ class SyncActionAudioExecutor:
         for mid in raw_motions:
             if mid not in motions_to_reset:
                 motions_to_reset.append(mid)
+        stop_motion_mode = "targeted" if motions_to_reset else "none"
         if not motions_to_reset and include_active:
             motions_to_reset.append("")
+            stop_motion_mode = "conservative_empty"
 
         motion_succeeded: list[str] = []
         motion_failed: list[str] = []
@@ -767,6 +784,7 @@ class SyncActionAudioExecutor:
             if motion_reset and (self._active_motion_id or "") in motion_succeeded:
                 self._active_motion_id = None
             self._last_stop_info = dict(info)
+            self._last_stop_motion_mode = stop_motion_mode
             self._last_stop_targets = {
                 "tts_succeeded": tts_succeeded,
                 "tts_failed": tts_failed,

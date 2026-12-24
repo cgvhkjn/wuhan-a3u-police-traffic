@@ -24,6 +24,7 @@ from contracts.models import (
     HallQueryResult,
     HDSAlert,
     LampPhase,
+    NavTaskState,
     QueueCallRecord,
     QueueSource,
     SafetySnapshot,
@@ -329,6 +330,9 @@ class MissionOrchestrator:
         self._scene: SceneMode = SceneMode.IDLE
         self._owner: ControlOwner = ControlOwner.AUTO
         self._active_nav_tasks: list[str] = []
+        self._nav_task_states: dict[str, str] = {}
+        self._nav_task_meta: dict[str, dict[str, Any]] = {}
+        self._nav_running_logging: set[str] = set()
         self._active_publicity_phase: LampPhase | None = None
         self._active_publicity_channels: set[str] = set()
         self._active_worken_call_ms: int | None = None
@@ -777,6 +781,11 @@ class MissionOrchestrator:
             owner_val = self._owner.value
             nav_task_id = self._active_nav_tasks[-1] if self._active_nav_tasks else None
             nav_tasks = list(self._active_nav_tasks)
+            nav_task_states = {
+                tid: self._nav_task_states.get(tid, "ACCEPTED") for tid in nav_tasks
+            }
+            nav_task_state = nav_task_states.get(nav_task_id) if nav_task_id else None
+            nav_running_confirmed = bool(nav_task_id is not None and nav_task_state == "RUNNING")
             stop_in_flight = self._stop_in_flight
             stop_unconfirmed = self._stop_unconfirmed_reason
             pending_rec_evt = self._active_recovery_event_id
@@ -804,6 +813,9 @@ class MissionOrchestrator:
             "active_trace_id": self.executor.active_trace_id,
             "active_nav_task_id": nav_task_id,
             "active_nav_task_ids": nav_tasks,
+            "active_nav_task_state": nav_task_state,
+            "active_nav_task_states": nav_task_states,
+            "active_nav_running_confirmed": nav_running_confirmed,
             "stop_in_flight": stop_in_flight,
             "stop_unconfirmed_reason": stop_unconfirmed,
             "pending_audit_logs": pending_logs,
@@ -840,6 +852,20 @@ class MissionOrchestrator:
     def active_nav_task_ids(self) -> list[str]:
         with self._lock:
             return list(self._active_nav_tasks)
+
+    @property
+    def active_nav_task_state(self) -> str | None:
+        """返回当前最新活跃巡逻任务的确认态（ACCEPTED / RUNNING / PAUSED / None）。"""
+        with self._lock:
+            if not self._active_nav_tasks:
+                return None
+            tid = self._active_nav_tasks[-1]
+            return self._nav_task_states.get(tid, "ACCEPTED")
+
+    @property
+    def active_nav_running_confirmed(self) -> bool:
+        """仅当当前最新活跃巡逻任务已收到同号 ActionGetState=RUNNING 回执时为 True。"""
+        return self.active_nav_task_state == "RUNNING"
 
     def _safe_log(
         self,
@@ -1830,9 +1856,7 @@ class MissionOrchestrator:
 
             # C08 V2.4 检查点 1：核销返回后先核验期间未发生并发停止/新安全风险；若冲突则回滚适配器且绝不写 CLEARED
             with self._lock:
-                if self._state_epoch != epoch_before or (
-                    orch_evt_id is not None and self._unknown_nav_event_id != orch_evt_id
-                ):
+                if self._state_epoch != epoch_before or self._unknown_nav_event_id != orch_evt_id:
                     scene_after = self._scene
                     race_blocked = True
                 else:
@@ -1906,15 +1930,38 @@ class MissionOrchestrator:
                 )
                 return False
 
-            # C08 V2.4 检查点 3：CLEARED 审计已确认落库，原子结算清除编排侧未知导航锁定
+            # C08 V2.5 检查点 3：CLEARED 审计已确认落库，拿锁后须再次核验写盘期间未出现新风险或新未知导航，否则回滚并保留新锁定
+            race_after_audit = False
+            scene_final = scene_after
             with self._lock:
-                self._settle_stop_locked(
-                    channels_ok=None,
-                    remaining_nav=list(self._unconfirmed_nav_tasks),
-                    sw_ok=None,
-                    clear_unknown_nav=True,
-                    escalate_to_fault=False,
+                if self._state_epoch != epoch_before or self._unknown_nav_event_id != orch_evt_id:
+                    race_after_audit = True
+                    scene_final = self._scene
+                else:
+                    self._settle_stop_locked(
+                        channels_ok=None,
+                        remaining_nav=list(self._unconfirmed_nav_tasks),
+                        sw_ok=None,
+                        clear_unknown_nav=True,
+                        escalate_to_fault=False,
+                    )
+            if race_after_audit:
+                rolled_back = _rollback_adapter_clearance("new_risk_during_clearance_audit")
+                self._safe_log(
+                    now_ms=now_ms,
+                    category="unknown_nav_clear_rejected",
+                    summary="未知导航核销被拒绝：审计落库期间出现新的安全风险或未知导航，旧核销已作废并保留新锁定",
+                    result="REJECTED",
+                    human_review_required=True,
+                    human_annotation=f"操作员 {cleaned_op} 核销在审计落库并发竞态中被作废",
+                    metadata={
+                        "reason_code": "new_risk_during_clearance_audit",
+                        "adapter_rolled_back": rolled_back,
+                        "superseded_cleared_event_id": cleared_entry.event_id,
+                    },
+                    scene_override=scene_final,
                 )
+                return False
             return True
         finally:
             with self._lock:
@@ -2688,9 +2735,14 @@ class MissionOrchestrator:
         with self._lock:
             cancelled_set = set(cancelled_ids)
             self._active_nav_tasks = [t for t in self._active_nav_tasks if t not in cancelled_set]
+            for tid in cancelled_set:
+                self._nav_task_states.pop(tid, None)
+                self._nav_task_meta.pop(tid, None)
+                self._nav_running_logging.discard(tid)
             for tid in remaining:
                 if tid not in self._active_nav_tasks:
                     self._active_nav_tasks.append(tid)
+                self._nav_task_states.setdefault(tid, "ACCEPTED")
         return all_cancelled, remaining, cancelled_ids
 
     def _stop_tasks_on_self_check_failure(self, now_ms: int) -> None:
@@ -3358,7 +3410,11 @@ class MissionOrchestrator:
             initial_signal_version = _read_signal_version()
         except Exception:
             initial_signal_version = None
-        has_peek_cached_lamp = callable(getattr(self._signal, "peek_cached_lamp_state", None))
+        try:
+            initial_cached_lamp = _peek_signal_cached()
+        except Exception:
+            initial_cached_lamp = None
+        has_peek_cached_lamp = initial_cached_lamp is not None
         has_local_signal_observer = (initial_signal_version is not None) or has_peek_cached_lamp
         entry_mono_ms = float(self._monotonic()) * 1000.0
         if not lamp.is_fresh(now_ms, self.config.signal_ttl_sec):
@@ -3511,11 +3567,12 @@ class MissionOrchestrator:
                     cached_lamp = _peek_signal_cached()
                 except Exception:
                     return False
-                if cached_lamp is not None:
-                    if cached_lamp.phase != initial_lamp_phase:
-                        return False
-                    if not cached_lamp.is_fresh(cur_now, self.config.signal_ttl_sec):
-                        return False
+                if cached_lamp is None:
+                    return False
+                if cached_lamp.phase != initial_lamp_phase:
+                    return False
+                if not cached_lamp.is_fresh(cur_now, self.config.signal_ttl_sec):
+                    return False
             if command is not None:
                 if not command.authorized or not command.operator_id.strip():
                     return False
@@ -3579,6 +3636,7 @@ class MissionOrchestrator:
                     pre_dispatch_check=_pre_dispatch_signal_still_valid,
                     local_validity_check=_local_signal_still_valid,
                     recheck_signal_predicate=_should_recheck_external_signal,
+                    is_preempted=lambda: self._is_preempted(epoch),
                 )
         except BaseException:
             with self._lock:
@@ -4141,11 +4199,28 @@ class MissionOrchestrator:
             result=hall_result,
             trace_id=trace_id,
             human_review_required=(
-                res.needs_human_review or hall_result in ("AUDIO_TOO_LONG", "UNCONFIRMED")
+                res.needs_human_review
+                or hall_result in ("AUDIO_FAIL", "AUDIO_TOO_LONG", "UNCONFIRMED")
             ),
             metadata=hall_meta,
             scene_override=scene_after,
         )
+        # V2.6：可信命中且非静音下语音播报失败/超长/未知时，保留原命中文档与 AUDIO_FAIL 审计事实，
+        # 同时将返回结果的 needs_human_review 置 True，使直调、HTTP 双复核字段与持久化待办严格一致。
+        if (not res.needs_human_review) and hall_result in (
+            "AUDIO_FAIL",
+            "AUDIO_TOO_LONG",
+            "UNCONFIRMED",
+        ):
+            res = res.model_copy(
+                update={
+                    "needs_human_review": True,
+                    "fallback_reason": (
+                        res.fallback_reason
+                        or f"离线语音播报未完成（{hall_result}），需工作人员人工复核处理"
+                    ),
+                }
+            )
         return res
 
     def _verify_persisted_queue_receipt(
@@ -4369,6 +4444,8 @@ class MissionOrchestrator:
                 metadata=redact_audit_value(queue_meta),  # type: ignore[arg-type]
             )
             persisted = self._audit.append_event(entry) is True
+            if persisted and entry.human_review_required:
+                self.metrics.record_human_review_item()
             if use_tracking and attempt is not None:
                 if outer_managed:
                     # P1-R14 / G24-G26：外层管控结算（require_receipt=True 或外层已认领 already_claimed=True）。
@@ -4637,17 +4714,20 @@ class MissionOrchestrator:
         if self.config.mode != "hardware":
             return
 
-        # 1. 派发前实时回读运控动作模式，防止启动自检后离开 MOTION（如切至 PASSIVE）仍发出规划请求
+        # 1. 派发前强制实时回读运控动作模式（AimDK 7.1.2 / 7.9.1）：缺失、异常、空值或非 MOTION 一律零规划请求拦截
         get_mc_action = getattr(self._motion, "get_motion_control_action", None)
-        if callable(get_mc_action):
-            try:
-                current_mc = get_mc_action()
-            except Exception as exc:
-                raise RuntimeError(f"派发前读取运控模式失败，禁止巡逻导航（{type(exc).__name__}）") from exc
-            if not isinstance(current_mc, str) or current_mc.strip() != "MotionControlAction_MOTION":
-                raise RuntimeError(
-                    f"当前运控模式非 MotionControlAction_MOTION（实测={current_mc!r}），禁止派发巡逻导航"
-                )
+        if not callable(get_mc_action):
+            raise RuntimeError(
+                "动作端口未提供实时运控模式查询接口（get_motion_control_action），禁止在 hardware 模式派发巡逻导航"
+            )
+        try:
+            current_mc = get_mc_action()
+        except Exception as exc:
+            raise RuntimeError(f"派发前读取运控模式失败，禁止巡逻导航（{type(exc).__name__}）") from exc
+        if not isinstance(current_mc, str) or current_mc.strip() != "MotionControlAction_MOTION":
+            raise RuntimeError(
+                f"当前运控模式非 MotionControlAction_MOTION（实测={current_mc!r}），禁止派发巡逻导航"
+            )
 
         # 2. 核验本站声明式巡逻地图与允许航点白名单（严禁派发异图或异站航点）
         patrol_cfg = getattr(self.config, "patrol", None)
@@ -4797,6 +4877,12 @@ class MissionOrchestrator:
                 self._scene = SceneMode.PATROL
                 if normalized_id not in self._active_nav_tasks:
                     self._active_nav_tasks.append(normalized_id)
+                self._nav_task_states[normalized_id] = "ACCEPTED"
+                self._nav_task_meta[normalized_id] = {
+                    "map_id": map_id,
+                    "target_id": target_id,
+                    "operator_id": operator_id,
+                }
             elif is_unknown_outcome:
                 unknown_seq = self._next_stop_seq_locked()
                 unk_evt_id, bound_adapter_evt_id = self._bind_unknown_nav_locked(
@@ -4831,6 +4917,9 @@ class MissionOrchestrator:
                             self._active_nav_tasks = [
                                 t for t in self._active_nav_tasks if t != normalized_id
                             ]
+                            self._nav_task_states.pop(normalized_id, None)
+                            self._nav_task_meta.pop(normalized_id, None)
+                            self._nav_running_logging.discard(normalized_id)
                             self._settle_stop_locked(
                                 remaining_nav=[],
                                 cancelled_nav=[normalized_id],
@@ -4842,6 +4931,7 @@ class MissionOrchestrator:
                         else:
                             if normalized_id not in self._active_nav_tasks:
                                 self._active_nav_tasks.append(normalized_id)
+                            self._nav_task_states.setdefault(normalized_id, "ACCEPTED")
                             self._settle_stop_locked(
                                 remaining_nav=[normalized_id],
                                 cancelled_nav=[],
@@ -4875,14 +4965,207 @@ class MissionOrchestrator:
         self._log(
             now_ms=now_ms,
             category="patrol_nav",
-            summary=f"下发巡逻导航 map={map_id}, target={target_id}",
-            result="RUNNING" if is_accepted else "FAILED",
+            summary=(
+                f"巡逻导航请求已受理待运行确认 map={map_id}, target={target_id}"
+                if is_accepted
+                else f"下发巡逻导航被拒绝 map={map_id}, target={target_id}"
+            ),
+            result="ACCEPTED" if is_accepted else "FAILED",
             human_review_required=not is_accepted,
             human_annotation=f"操作员 {operator_id} 启动巡逻点位",
-            metadata={"task_id": normalized_id},
+            metadata={
+                "task_id": normalized_id,
+                "map_id": map_id,
+                "target_id": target_id,
+                "dispatch_state": "ACCEPTED" if is_accepted else "REJECTED",
+                "running_confirmed": False,
+            },
             scene_override=scene_after,
         )
         return is_accepted, normalized_id
+
+    def poll_patrol_task_state(
+        self,
+        task_id: str | None = None,
+        *,
+        now_ms: int,
+        operator_id: str = "",
+    ) -> NavTaskState:
+        """AimDK 7.9 两阶段导航确认：遵守现有限频查询同号 ActionGetState，仅确认 RUNNING 后写入 RUNNING 审计。"""
+        with self._lock:
+            if (
+                self._owner != ControlOwner.AUTO
+                or self._scene in (SceneMode.ESTOP, SceneMode.FAULT, SceneMode.MANUAL_OVERRIDE)
+                or self._stop_in_flight > 0
+                or bool(self._stop_unconfirmed_reason)
+            ):
+                return NavTaskState.UNDEFINED
+            if task_id is None:
+                if not self._active_nav_tasks:
+                    return NavTaskState.UNDEFINED
+                target_tid = self._active_nav_tasks[-1]
+            else:
+                if not isinstance(task_id, str) or not task_id.strip():
+                    return NavTaskState.UNDEFINED
+                target_tid = task_id.strip()
+                if target_tid not in self._active_nav_tasks:
+                    return NavTaskState.UNDEFINED
+            epoch = self._state_epoch
+            meta_snapshot = dict(self._nav_task_meta.get(target_tid, {}))
+
+        try:
+            raw_state = self._nav.get_task_state(target_tid)
+        except Exception:
+            return NavTaskState.UNDEFINED
+        if not isinstance(raw_state, NavTaskState):
+            return NavTaskState.UNDEFINED
+        if raw_state is NavTaskState.UNDEFINED:
+            return NavTaskState.UNDEFINED
+
+        base_meta: dict[str, Any] = {
+            "task_id": target_tid,
+            "nav_state": raw_state.value,
+        }
+        if "map_id" in meta_snapshot:
+            base_meta["map_id"] = meta_snapshot["map_id"]
+        if "target_id" in meta_snapshot:
+            base_meta["target_id"] = meta_snapshot["target_id"]
+        annot_op = operator_id or str(meta_snapshot.get("operator_id") or "")
+        annotation = f"操作员 {annot_op} 巡逻状态确认" if annot_op else "巡逻导航状态回执确认"
+
+        if raw_state is NavTaskState.RUNNING:
+            with self._lock:
+                if (
+                    self._is_preempted_locked(epoch)
+                    or target_tid not in self._active_nav_tasks
+                    or self._stop_in_flight > 0
+                    or bool(self._stop_unconfirmed_reason)
+                ):
+                    return NavTaskState.UNDEFINED
+                prev_state = self._nav_task_states.get(target_tid, "ACCEPTED")
+                if prev_state == "RUNNING" or target_tid in self._nav_running_logging:
+                    return NavTaskState.RUNNING
+            # 锁外检查审计可写，防止持锁阻塞急停或在审计不可写时提前标 RUNNING
+            try:
+                self._assert_audit_writable()
+            except Exception:
+                return NavTaskState.UNDEFINED
+            with self._lock:
+                if (
+                    self._is_preempted_locked(epoch)
+                    or target_tid not in self._active_nav_tasks
+                    or self._stop_in_flight > 0
+                    or bool(self._stop_unconfirmed_reason)
+                ):
+                    return NavTaskState.UNDEFINED
+                prev_state = self._nav_task_states.get(target_tid, "ACCEPTED")
+                if prev_state == "RUNNING" or target_tid in self._nav_running_logging:
+                    return NavTaskState.RUNNING
+                self._nav_running_logging.add(target_tid)
+                scene_for_log = self._scene
+            logged = False
+            try:
+                logged = self._safe_log(
+                    now_ms=now_ms,
+                    category="patrol_nav",
+                    summary=f"巡逻导航任务 {target_tid} 已收到同号 RUNNING 回执",
+                    result="RUNNING",
+                    human_review_required=False,
+                    human_annotation=annotation,
+                    metadata={
+                        **base_meta,
+                        "dispatch_state": "RUNNING",
+                        "running_confirmed": True,
+                    },
+                    scene_override=scene_for_log,
+                )
+            finally:
+                with self._lock:
+                    self._nav_running_logging.discard(target_tid)
+                    committed = (
+                        logged
+                        and not self._is_preempted_locked(epoch)
+                        and target_tid in self._active_nav_tasks
+                        and self._stop_in_flight == 0
+                        and not self._stop_unconfirmed_reason
+                    )
+                    if committed:
+                        self._nav_task_states[target_tid] = "RUNNING"
+            return NavTaskState.RUNNING if committed else NavTaskState.UNDEFINED
+
+        audit_payload: dict[str, Any] | None = None
+        with self._lock:
+            if (
+                self._is_preempted_locked(epoch)
+                or target_tid not in self._active_nav_tasks
+                or self._stop_in_flight > 0
+                or bool(self._stop_unconfirmed_reason)
+            ):
+                return NavTaskState.UNDEFINED
+            prev_state = self._nav_task_states.get(target_tid, "ACCEPTED")
+            was_running = prev_state == "RUNNING"
+            if raw_state is NavTaskState.PAUSED:
+                if prev_state != "PAUSED":
+                    self._nav_task_states[target_tid] = "PAUSED"
+                    audit_payload = {
+                        "summary": f"巡逻导航任务 {target_tid} 回执已暂停",
+                        "result": "PAUSED",
+                        "human_review_required": False,
+                        "metadata": {
+                            **base_meta,
+                            "dispatch_state": "PAUSED",
+                            "running_confirmed": was_running,
+                        },
+                        "scene_override": self._scene,
+                    }
+            elif raw_state in (NavTaskState.SUCCESS, NavTaskState.FAILED, NavTaskState.IDLE):
+                self._active_nav_tasks = [t for t in self._active_nav_tasks if t != target_tid]
+                self._nav_task_states.pop(target_tid, None)
+                self._nav_task_meta.pop(target_tid, None)
+                self._nav_running_logging.discard(target_tid)
+                if not self._active_nav_tasks and self._scene == SceneMode.PATROL:
+                    self._scene = SceneMode.IDLE
+                if raw_state is NavTaskState.SUCCESS:
+                    res_code = "COMPLETED"
+                    need_review = False
+                    summary_txt = f"巡逻导航任务 {target_tid} 回执完成"
+                elif raw_state is NavTaskState.FAILED:
+                    res_code = "FAILED"
+                    need_review = True
+                    summary_txt = f"巡逻导航任务 {target_tid} 回执失败"
+                else:
+                    res_code = "IDLE" if was_running else "IDLE_UNCONFIRMED"
+                    need_review = not was_running
+                    summary_txt = (
+                        f"巡逻导航任务 {target_tid} 回执已回空闲"
+                        if was_running
+                        else f"巡逻导航任务 {target_tid} 尚未确认运行即回执 IDLE，请人工核查"
+                    )
+                audit_payload = {
+                    "summary": summary_txt,
+                    "result": res_code,
+                    "human_review_required": need_review,
+                    "metadata": {
+                        **base_meta,
+                        "dispatch_state": res_code,
+                        "running_confirmed": was_running,
+                    },
+                    "scene_override": self._scene,
+                }
+        if audit_payload is not None:
+            self._safe_log(
+                now_ms=now_ms,
+                category="patrol_nav",
+                summary=audit_payload["summary"],
+                result=audit_payload["result"],
+                human_review_required=audit_payload["human_review_required"],
+                human_annotation=annotation,
+                metadata=audit_payload["metadata"],
+                scene_override=audit_payload["scene_override"],
+            )
+            if audit_payload["human_review_required"]:
+                self.metrics.record_human_review_item()
+        return raw_state
 
     def handle_traffic_timing_step(
         self, intersection_id: str, period_label: str, now_ms: int
@@ -5539,16 +5822,75 @@ class MissionOrchestrator:
         if not callable(release_fn):
             return False
 
+        # C07 V2.5：发解除前同步底层最新风险代次，并与 confirm_recovery 共享单事件防重放状态
+        self._sync_recovery_event_with_adapter_risk()
+        cleaned_evt = event_id.strip() if isinstance(event_id, str) and event_id.strip() else None
         with self._lock:
-            if self._state_epoch != epoch_before:
-                return False
+            active_evt_now = self._active_recovery_event_id
+            epoch_valid = self._state_epoch == epoch_before
+            release_previously_failed = bool(
+                cleaned_evt and cleaned_evt in self._sw_release_failed_events
+            )
+            release_previously_issued = bool(
+                cleaned_evt and cleaned_evt in self._sw_release_issued_events
+            )
+        if not epoch_valid or (
+            cleaned_evt is not None and active_evt_now is not None and cleaned_evt != active_evt_now
+        ):
+            self._safe_log(
+                now_ms=now_ms,
+                category="recovery_blocked",
+                summary="软件急停解除被拒绝：核查期间底层出现新急停或安全风险，旧授权事件已作废",
+                result="REJECTED",
+                human_review_required=True,
+                human_annotation=f"操作员 {cleaned_op} 的旧软件急停解除事件已被新风险作废",
+                metadata={"reason_code": "recovery_event_rotated_by_new_risk"},
+                scene_override=SceneMode.ESTOP,
+            )
+            return False
 
-        if getattr(self._safety, "software_estop_release_pending", False) is True:
+        adapter_release_failed = getattr(self._safety, "software_estop_release_failed", False) is True
+        if release_previously_failed or adapter_release_failed:
+            self._safe_log(
+                now_ms=now_ms,
+                category="recovery_blocked",
+                summary="软件急停解除被拒绝：当前恢复事件此前解除失败或已被底层拒绝，禁止重发旧授权",
+                result="REJECTED",
+                human_review_required=True,
+                human_annotation=f"操作员 {cleaned_op} 重复请求已失败的软件急停解除",
+                metadata={"reason_code": "software_estop_release_failed"},
+                scene_override=SceneMode.ESTOP,
+            )
+            return False
+
+        already_pending = (
+            getattr(self._safety, "software_estop_release_pending", None) is True
+            or getattr(self._safety, "_release_pending", False) is True
+        )
+        if already_pending:
             return True
+        if release_previously_issued:
+            with self._lock:
+                self._issue_recovery_event_id_locked(require_explicit=True, force_rotate=True)
+                self._state_epoch += 1
+            self._safe_log(
+                now_ms=now_ms,
+                category="recovery_blocked",
+                summary="软件急停解除被拒绝：原解除待确认状态已失效，已换发新恢复事件，禁止旧授权重发解除",
+                result="REJECTED",
+                human_review_required=True,
+                human_annotation=f"操作员 {cleaned_op} 旧恢复事件禁止重复解除",
+                metadata={"reason_code": "software_estop_release_revoked"},
+                scene_override=SceneMode.ESTOP,
+            )
+            return False
 
         try:
             released = release_fn() is True
         except Exception as exc:
+            with self._lock:
+                if cleaned_evt:
+                    self._sw_release_failed_events.add(cleaned_evt)
             self._safe_log(
                 now_ms=now_ms,
                 category="recovery_blocked",
@@ -5562,6 +5904,9 @@ class MissionOrchestrator:
             return False
 
         if not released:
+            with self._lock:
+                if cleaned_evt:
+                    self._sw_release_failed_events.add(cleaned_evt)
             self._safe_log(
                 now_ms=now_ms,
                 category="recovery_blocked",
@@ -5574,6 +5919,9 @@ class MissionOrchestrator:
             )
             return False
 
+        with self._lock:
+            if cleaned_evt:
+                self._sw_release_issued_events.add(cleaned_evt)
         self._safe_log(
             now_ms=now_ms,
             category="software_estop_release_requested",
