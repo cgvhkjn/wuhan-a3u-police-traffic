@@ -24,11 +24,33 @@ orchestrator = build_orchestrator_from_files(
 
 两个 Port 可以注入同一个实例（`PerceptionService` 同时满足），也可以拆开注入。
 
+离线回放时，给 `PerceptionService` 和单独装配的 `OfflineTimingAdvisor`
+传入同一个 `clock_ms_fn`。回调返回与 `Frame.timestamp_ms` 同一时间基准的
+整数毫秒值，默认使用系统时间。帧龄允许 0 至 60,000 ms（含边界）。
+缺失、超期或时间戳超前的快照会使推荐结果降级为 `NO_VALID_DATA`。
+
 **驱动模型**：编排层只通过 `poll_events()` 轮询，没有独立采集循环，因此
 `PerceptionService(auto_step_on_poll=True)`（默认）会在每次 `poll_events()` 时自动
 推进一帧相机采集。若外部已有独立采集循环，显式传 `auto_step_on_poll=False` 并
 自行调用 `process_frame()`，避免重复推进。`_queue`、`flow` 由 `RLock` 保护，
-事件队列用有界 `deque(maxlen=2048)`，停机时调用 `close()` 释放 ROS 2 节点。
+事件队列用有界 `deque(maxlen=2048)`。停机或换站时调用原服务的
+`close()`，释放帧源并清空原站待取事件。新站须使用绑定新标定的服务。
+
+视觉事件与帧使用同源的整数毫秒时间戳。按跨组契约 V2.3，
+进入队列及 `poll_events()` 取出前均校验 `timestamp_ms > 0`、
+滞后 `≤ 10,000 ms`、超前 `≤ 1,000 ms`，编排消费前再次校验并负责审计。
+感知健康检查或取帧、处理失败会清空此前的事件队列并作废在途旧结果，
+成功处理新帧后才能重新积累事件。ROS 2 帧源按实际接收间隔识别断流，
+即使健康检查先收到恢复帧，处理该帧前也会丢弃旧积压。
+`process_frame()` 的返回值仍供离线检测评估，
+业务消费者通过 `poll_events()` 获取已通过时效校验的事件。
+
+## 标定、组件交接与帧顺序
+
+- 服务、聚合器和判定器创建后绑定只读标定。站点来源统一去除首尾空白，缺失时保持为空。跨站或同站换标定须新建服务。
+- 同一标定允许在构造或运行时交接组件。首次注入和本服务重复赋值保留实例。其他服务接收 `FlowAggregator` 时复制当时的计数、时间戳和占道解除进度，接收 `EventJudger` 时只继承去重窗口。两端后续写入独立，事件队列和去重记录留在原服务。
+- 外接跟踪器在赋值时核验标定。构造时 `None` 选用默认组件，运行中将 `flow`、`judger` 或 `tracker` 设为 `None` 会抛出 `TypeError` 并保留原实例。
+- 检测可以并行。比最新已处理帧时间戳更小的结果不更新轨迹、事件、聚合或健康状态。取帧抛错、未取到帧或时间戳类型不合法时，快照降级到时间戳 0，此前在途的检测结果也会失效。故障后接收的有效帧处理成功即可恢复。检测异常仍传给该帧调用方。
 
 ## 真机帧源
 
@@ -76,8 +98,14 @@ orchestrator = build_orchestrator_from_files(
 
 ## 跨点位迁移（04-12）
 
-只替换 `SceneConfig` 中的车道多边形、许可方向、停止线与区域配置，判定逻辑不变。
-`load_scene_config()` 支持 YAML/JSON；点位配置由简浩在 `configs/sites/` 维护。
+使用新 `SceneConfig` 装配 `PerceptionService`。`load_scene_config()` 支持 YAML/JSON，
+点位配置由简浩在 `configs/sites/` 维护。
+
+内置 `SimpleTracker` 在站点或标定变化时自动清除旧轨迹。外接 `TrackerPort` 实例
+首次接入时绑定完整 `SceneConfig`，切换站点或标定时须创建新的跟踪器实例。
+旧服务关闭后，仍存活的跟踪器保留绑定。跨场景装配时会抛出 `ValueError`。
+外接跟踪器须支持 Python 弱引用，这样跟踪器销毁后绑定会自动释放。若实现定义了
+`__slots__` 且基类不支持弱引用，在 `__slots__` 中加入 `"__weakref__"`。
 
 ## 本地测试
 

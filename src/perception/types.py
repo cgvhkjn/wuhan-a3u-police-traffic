@@ -13,6 +13,16 @@ from typing import Iterable
 MAX_TRAJECTORY_POINTS = 64
 
 
+@dataclass
+class LineCrossingMemory:
+    """每条停止线最近的有效侧与有限线段触碰状态。"""
+
+    processed_observations: int = 0
+    last_nonzero_point: tuple[float, float] | None = None
+    last_side: int = 0
+    touched_finite_segment: bool = False
+
+
 @dataclass(frozen=True)
 class Frame:
     """一帧相机输入。image 为可选载荷，本地模拟帧允许为 None。"""
@@ -20,6 +30,8 @@ class Frame:
     timestamp_ms: int
     image: object | None = None
     source: str = "mock"
+    # 支持检测断流的采集端可随帧标记恢复前后的会话。
+    stream_generation: int | None = None
 
 
 @dataclass(frozen=True)
@@ -50,15 +62,20 @@ class TrackState:
     last_seen_ms: int = 0
     # 通道障碍判定时长辅助：首次观察到"疑似静止占道"的时间戳。
     obstruction_since_ms: int | None = None
+    observation_count: int = 0
+    line_crossing_memory: dict[str, LineCrossingMemory] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if not isinstance(self.trajectory, deque):
             self.trajectory = deque(
                 list(self.trajectory), maxlen=MAX_TRAJECTORY_POINTS
             )
+        if self.observation_count == 0:
+            self.observation_count = len(self.trajectory)
 
     def push(self, bbox: tuple[float, float, float, float], now_ms: int) -> None:
         self.trajectory.append(bbox_center(bbox))
+        self.observation_count += 1
         self.last_bbox = bbox
         self.last_seen_ms = now_ms
 
