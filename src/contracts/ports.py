@@ -180,6 +180,19 @@ class NavReadinessPort(Protocol):
 
 
 @runtime_checkable
+class NavFreshTaskStatePort(Protocol):
+    """吴鑫（src/adapters/）导航端口可选实时同号状态查询协议（AimDK 7.9 · V2.8）。
+
+    与 `RobotNavPort.get_task_state`（限频窗口内允许返回缓存以兼容常规状态读取）严格区分：
+    - `get_fresh_task_state(task_id)` 复用同一共享限频门控，窗口内不得追加 RPC，
+      且必须直接返回 `NavTaskState.UNDEFINED`（禁止返回旧缓存）；
+    - 仅当本次实际发出同号 `ActionGetState` 并收到合法匹配回执时，才返回该最新状态。
+    """
+
+    def get_fresh_task_state(self, task_id: str) -> NavTaskState: ...
+
+
+@runtime_checkable
 class NavUnknownClearancePort(Protocol):
     """吴鑫（src/adapters/）导航端口可选未知提交人工核销协议（C08 · P0 · V2.4）。
 

@@ -333,6 +333,8 @@ class MissionOrchestrator:
         self._nav_task_states: dict[str, str] = {}
         self._nav_task_meta: dict[str, dict[str, Any]] = {}
         self._nav_running_logging: set[str] = set()
+        self._last_nav_state_poll_mono_s: float | None = None
+        self._has_explicit_monotonic: bool = monotonic_fn is not None
         self._active_publicity_phase: LampPhase | None = None
         self._active_publicity_channels: set[str] = set()
         self._active_worken_call_ms: int | None = None
@@ -931,10 +933,82 @@ class MissionOrchestrator:
             human_annotation=safe_annotation,
             metadata=safe_metadata if isinstance(safe_metadata, dict) else {},
         )
-        self._audit.append_event(entry)
-        if human_review_required:
+        appended = self._audit.append_event(entry)
+        if human_review_required and appended is not False:
             self.metrics.record_human_review_item()
         return entry
+
+    def _has_persisted_patrol_running_record(self, target_tid: str, event_id: str) -> bool:
+        """核实审计存储中是否已存在同站、同事件号、同任务且 running_confirmed=True 的持久化 RUNNING 记录。"""
+        query_recent = getattr(self._audit, "query_recent", None)
+        if callable(query_recent):
+            try:
+                rows = query_recent(limit=200, category="patrol_nav")
+            except Exception:
+                return False
+            if not isinstance(rows, list):
+                return False
+            for row in rows:
+                if not isinstance(row, dict) or row.get("event_id") != event_id:
+                    continue
+                meta = row.get("metadata")
+                if (
+                    row.get("site_id") == self.config.site_id
+                    and row.get("category") == "patrol_nav"
+                    and row.get("result") == "RUNNING"
+                    and isinstance(meta, dict)
+                    and meta.get("task_id") == target_tid
+                    and meta.get("running_confirmed") is True
+                ):
+                    return True
+            return False
+        entries = getattr(self._audit, "entries", None)
+        if isinstance(entries, dict):
+            existing = entries.get(event_id)
+            if isinstance(existing, AuditLogEntry):
+                meta = existing.metadata if isinstance(existing.metadata, dict) else {}
+                return (
+                    existing.site_id == self.config.site_id
+                    and existing.category == "patrol_nav"
+                    and existing.result == "RUNNING"
+                    and meta.get("task_id") == target_tid
+                    and meta.get("running_confirmed") is True
+                )
+        return False
+
+    def _persist_patrol_running_audit(
+        self,
+        *,
+        now_ms: int,
+        target_tid: str,
+        summary: str,
+        human_annotation: str,
+        metadata: dict[str, Any],
+        scene_override: SceneMode,
+    ) -> bool:
+        """V2.8：仅当 append_event 返回字面 True 或已核实存储存在同任务等价 RUNNING 持久化记录时返回 True。"""
+        safe_metadata = redact_audit_value(metadata)
+        entry = AuditLogEntry(
+            event_id=f"evt_{uuid.uuid4().hex[:12]}",
+            timestamp_ms=now_ms,
+            site_id=self.config.site_id,
+            scene=scene_override,
+            category="patrol_nav",
+            summary=redact_audit_text(summary),
+            result="RUNNING",
+            trace_id="",
+            snapshot_ref="",
+            human_review_required=False,
+            human_annotation=redact_audit_text(human_annotation),
+            metadata=safe_metadata if isinstance(safe_metadata, dict) else {},
+        )
+        try:
+            appended = self._audit.append_event(entry)
+        except Exception:
+            return False
+        if appended is True:
+            return True
+        return self._has_persisted_patrol_running_record(target_tid, entry.event_id)
 
     def _assert_hardware_external_ready(self) -> None:
         """P0-R11：锁外校验硬件模式外部 KB 证明，严禁持 self._lock 等待慢 I/O。"""
@@ -4991,7 +5065,9 @@ class MissionOrchestrator:
         now_ms: int,
         operator_id: str = "",
     ) -> NavTaskState:
-        """AimDK 7.9 两阶段导航确认：遵守现有限频查询同号 ActionGetState，仅确认 RUNNING 后写入 RUNNING 审计。"""
+        """AimDK 7.9 两阶段导航确认（V2.8）：仅采信本次实查同号回执并核实持久化证据后才确认 RUNNING。"""
+        get_fresh_state = getattr(self._nav, "get_fresh_task_state", None)
+        use_fresh_api = callable(get_fresh_state)
         with self._lock:
             if (
                 self._owner != ControlOwner.AUTO
@@ -5010,11 +5086,24 @@ class MissionOrchestrator:
                 target_tid = task_id.strip()
                 if target_tid not in self._active_nav_tasks:
                     return NavTaskState.UNDEFINED
+            if not use_fresh_api and (self.config.mode == "hardware" or self._has_explicit_monotonic):
+                now_mono = self._monotonic()
+                interval_s = float(self.config.polling_guard.nav_poll_interval_sec)
+                if (
+                    self._last_nav_state_poll_mono_s is not None
+                    and (now_mono - self._last_nav_state_poll_mono_s) < interval_s
+                ):
+                    return NavTaskState.UNDEFINED
+                self._last_nav_state_poll_mono_s = now_mono
             epoch = self._state_epoch
             meta_snapshot = dict(self._nav_task_meta.get(target_tid, {}))
 
         try:
-            raw_state = self._nav.get_task_state(target_tid)
+            raw_state = (
+                get_fresh_state(target_tid)
+                if use_fresh_api
+                else self._nav.get_task_state(target_tid)
+            )
         except Exception:
             return NavTaskState.UNDEFINED
         if not isinstance(raw_state, NavTaskState):
@@ -5063,14 +5152,12 @@ class MissionOrchestrator:
                     return NavTaskState.RUNNING
                 self._nav_running_logging.add(target_tid)
                 scene_for_log = self._scene
-            logged = False
+            persisted = False
             try:
-                logged = self._safe_log(
+                persisted = self._persist_patrol_running_audit(
                     now_ms=now_ms,
-                    category="patrol_nav",
+                    target_tid=target_tid,
                     summary=f"巡逻导航任务 {target_tid} 已收到同号 RUNNING 回执",
-                    result="RUNNING",
-                    human_review_required=False,
                     human_annotation=annotation,
                     metadata={
                         **base_meta,
@@ -5083,7 +5170,7 @@ class MissionOrchestrator:
                 with self._lock:
                     self._nav_running_logging.discard(target_tid)
                     committed = (
-                        logged
+                        persisted
                         and not self._is_preempted_locked(epoch)
                         and target_tid in self._active_nav_tasks
                         and self._stop_in_flight == 0
@@ -5163,8 +5250,6 @@ class MissionOrchestrator:
                 metadata=audit_payload["metadata"],
                 scene_override=audit_payload["scene_override"],
             )
-            if audit_payload["human_review_required"]:
-                self.metrics.record_human_review_item()
         return raw_state
 
     def handle_traffic_timing_step(
