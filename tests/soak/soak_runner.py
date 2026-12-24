@@ -56,6 +56,7 @@ from contracts import (
     SceneMode,
     SignalLampState,
     VisionEvent,
+    models,
 )
 from orchestrator import MissionOrchestrator, load_approved_actions
 from orchestrator.sync_executor import SyncActionAudioExecutor, SyncExecutionReceipt
@@ -64,6 +65,7 @@ from tests.scenarios.datasets import OUT_OF_SCOPE_HALL_QA_CASES, STANDARD_HALL_Q
 from tests.scenarios.helpers import (
     APPROVED_ACTIONS_YAML,
     SITE_1F_RAMP,
+    ReplayClock,
     build_scenario_orchestrator,
 )
 
@@ -242,6 +244,7 @@ class SoakSummary:
     wall_last_ms: int | None = None
     monitored_cycles: int = 0
     expected_executions: int = 0
+    startup_safety_reads: int = 0
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
@@ -863,15 +866,41 @@ class _CoverageFailure(RuntimeError):
 
 
 class _ObservedSafety:
-    """只观测真实端口调用；不能把限频时直接返回的 poll 当作巡检。"""
+    """统计安全状态读取与新快照。端口读取次数不等同于 HDS 网络请求数。"""
 
     def __init__(self, port: Any) -> None:
         self.port = port
         self.state_reads = 0
         self.alert_reads = 0
+        self._snapshot_seq = 0
+        # 旧端口必须继续走独立的急停状态和告警读取路径。
+        if callable(getattr(port, "get_safety_snapshot", None)):
+            self.get_safety_snapshot = self._read_snapshot
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self.port, name)
+
+    def _read_snapshot(self) -> Any:
+        # ROS 更新和 ACK 也可能推进版本。先看本轮读取前的缓存，不额外请求设备。
+        peek = getattr(self.port, "peek_safety_snapshot", None)
+        if self._snapshot_seq and callable(peek):
+            cached_seq = getattr(peek(), "snapshot_seq", None)
+            if type(cached_seq) is int:
+                self._snapshot_seq = max(self._snapshot_seq, cached_seq)
+
+        snapshot = self.port.get_safety_snapshot()
+        seq = getattr(snapshot, "snapshot_seq", None)
+        if type(seq) is int and seq > self._snapshot_seq:
+            self._snapshot_seq = seq
+            if (
+                isinstance(snapshot, getattr(models, "SafetySnapshot", object))
+                and getattr(snapshot, "healthy", None) is True
+                and isinstance(getattr(snapshot, "emergency_state", None), EmergencyState)
+            ):
+                self.state_reads += 1
+                self.alert_reads += 1
+        # 原样交给编排器处置，含失联、倒序及重复快照。
+        return snapshot
 
     def get_emergency_state(self) -> EmergencyState:
         state = self.port.get_emergency_state()
@@ -889,11 +918,19 @@ def run_soak_test(
     *,
     ports: dict[str, Any] | None = None,
     vision_feed_fn: Callable[[int, int], None] | None = None,
+    vision_clock: ReplayClock | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
     monotonic_fn: Callable[[], float] = time.monotonic,
     wall_time_fn: Callable[[], float] = time.time,
 ) -> SoakSummary:
-    """执行连续压测并返回基于 MissionOrchestrator.get_runtime_snapshot() 汇总的压测报告。"""
+    """执行连续压测并返回基于 MissionOrchestrator.get_runtime_snapshot() 汇总的压测报告。
+
+    回放时将同一个 vision_clock 传给感知服务和配时器的 clock_ms_fn。
+    由压测器按业务步骤推进，不能用待校验帧的时间戳校准当前时间。
+    传入 vision_feed_fn 的每轮配时都应得到有效推荐，降级会计入非预期失败。
+    """
+    if vision_clock is None:
+        vision_clock = ReplayClock()
     if cfg.duration_sec <= 0:
         raise ValueError("duration_sec 必须大于 0")
     if not math.isfinite(cfg.audit_sync_timeout_sec) or cfg.audit_sync_timeout_sec <= 0:
@@ -1004,10 +1041,12 @@ def run_soak_test(
         wall_start_ms = int(wall_time_fn() * 1000) if cfg.realtime else None
         wall_last_ms = wall_start_ms
         start_ms = wall_start_ms if wall_start_ms is not None else 1_000_000
+        vision_clock.now_ms = start_ms
         check_start_mono = monotonic_fn() if cfg.realtime else 0.0
         self_check = orch.run_self_check(now_ms=start_ms, operator_id="soak_runner")
         if not self_check.passed:
             raise RuntimeError(f"压测启动自检失败: {self_check.details}")
+        startup_safety_reads = safety.state_reads
 
         step_ms = round(cfg.step_interval_sec * 1000)
         duration_ms = cfg.duration_sec * 1000
@@ -1325,6 +1364,7 @@ def run_soak_test(
                 pending_audit_logs_end=pending_end,
                 offline_sync_recovered_total=offline_sync_recovered_total,
                 safety_polls_executed=safety.state_reads,
+                startup_safety_reads=startup_safety_reads,
                 monitored_cycles=monitored_cycles,
                 expected_executions=expected_executions,
                 realtime=cfg.realtime,
@@ -1427,6 +1467,10 @@ def run_soak_test(
                         returned_ms = start_ms + math.ceil((returned - mono_origin) * 1000)
                         guard_start_ms = max(guard_start_ms, returned_ms)
                     action_busy_until_ms = guard_start_ms + dur_ms
+                    if not cfg.realtime:
+                        # 串行业务从本轮宣传回执时刻往后排，保留偏斜样本及原始轮询节拍。
+                        # 不钳制编排层时间，真正的回拨仍由工时核算单独记录。
+                        now_ts = guard_start_ms
                 elif not dec.executed:
                     action_busy_until_ms = now_ts
 
@@ -1518,8 +1562,9 @@ def run_soak_test(
 
             if cycle_no % 30 == 0:
                 perc_port = resolved_ports["perception"]
+                vision_clock.now_ms = now_ts + 120
                 if vision_feed_fn is not None:
-                    vision_feed_fn(cycle_no, now_ts + 120)
+                    vision_feed_fn(cycle_no, vision_clock())
                 elif hasattr(perc_port, "events"):
                     perc_port.events = [
                         VisionEvent(
@@ -1527,15 +1572,22 @@ def run_soak_test(
                             zone_id="jiangan_1f_ramp_zone",
                             track_id=f"anon_soak_{cycle_no}",
                             confidence=0.90,
-                            timestamp_ms=now_ts + 120,
+                            timestamp_ms=vision_clock(),
                         )
                     ]
-                orch.handle_vision_events(now_ms=now_ts + 130)
-                orch.handle_traffic_timing_step(
+                vision_clock.now_ms = now_ts + 130
+                orch.handle_vision_events(now_ms=vision_clock())
+                vision_clock.now_ms = now_ts + 150
+                recommendation = orch.handle_traffic_timing_step(
                     intersection_id="jiangan_sim_t_junction_01",
                     period_label="08:00-09:00",
-                    now_ms=now_ts + 150,
+                    now_ms=vision_clock(),
                 )
+                if (
+                    vision_feed_fn is not None
+                    and recommendation.recommended_plan_id == "NO_VALID_DATA"
+                ):
+                    _record_unexpected(cycle_no, "回放帧未产生有效配时推荐 (NO_VALID_DATA)")
 
             if cycle_no % 45 == 0:
                 # 派发新航点前清理上一次尚未结束的自有导航任务，防止活跃任务泄漏（High-5）
@@ -1883,7 +1935,7 @@ def evaluate_soak_acceptance(summary: SoakSummary) -> list[str]:
         violations.append(f"skipped_catchup_cycles={summary.skipped_catchup_cycles}")
     if summary.monitored_cycles != summary.total_cycles:
         violations.append(f"monitored_cycles={summary.monitored_cycles}/{summary.total_cycles}")
-    if summary.safety_polls_executed < summary.monitored_cycles:
+    if summary.safety_polls_executed - summary.startup_safety_reads < summary.monitored_cycles:
         violations.append(f"safety_polls_executed={summary.safety_polls_executed}")
     if summary.total_executions != summary.expected_executions:
         violations.append(
