@@ -1425,7 +1425,8 @@ def test_takeover_settles_late_nav_without_reviving_patrol(outcome):
         with pytest.raises(RuntimeError):
             old.result(2)
     assert not any(
-        e.category == "patrol_nav" and e.result == "RUNNING" for e in ports["audit"].order
+        e.category == "patrol_nav" and e.result in ("ACCEPTED", "RUNNING")
+        for e in ports["audit"].order
     )
     assert orch.scene != SceneMode.PATROL
     expected = [("PlanningNaviToGoal", 201)]

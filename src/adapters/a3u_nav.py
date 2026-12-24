@@ -286,11 +286,20 @@ class A3UNavAdapter:
 
     def get_task_state(self, task_id: str) -> NavTaskState:
         """查询导航任务状态（内置 < 1 Hz 限流，未到间隔返回缓存值）。"""
+        return self._query_task_state(task_id, fresh=False)
+
+    def get_fresh_task_state(self, task_id: str) -> NavTaskState:
+        """仅返回本次同号实查结果。限频或回执作废时不能用缓存确认运行。"""
+        return self._query_task_state(task_id, fresh=True)
+
+    def _query_task_state(self, task_id: str, *, fresh: bool) -> NavTaskState:
         key = self._parse_task_id(task_id)
         if not key:
             return NavTaskState.UNDEFINED
         with self._lock:
             if not self._state_gate.try_acquire():
+                if fresh:
+                    return NavTaskState.UNDEFINED
                 return self._cached_states.get(key, NavTaskState.UNDEFINED)
             # 同一任务只接受最新查询，暂停、恢复、取消等成功回执会作废旧查询。
             token = object()
@@ -305,7 +314,13 @@ class A3UNavAdapter:
         state = self._parse_nav_state(raw_state)
         with self._lock:
             if self._pending_polls.get(key) is not token:
+                if fresh:
+                    return NavTaskState.UNDEFINED
                 return self._cached_states.get(key, NavTaskState.UNDEFINED)
+            # 本实例或其他实例已发起新一轮探测时，迟到回执也不能充当实时证据。
+            if fresh and (self._latest_probe is not token or not self._state_gate.owns_latest()):
+                self._pending_polls.pop(key)
+                return NavTaskState.UNDEFINED
             if self._latest_probe is token:
                 self._last_health_ok = not mismatched and state is not NavTaskState.UNDEFINED
             if mismatched:

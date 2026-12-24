@@ -103,6 +103,76 @@ def test_acceptance_invalidates_even_a_reused_running_id(op):
     assert len(d.calls) == 4 and d.calls[-1] == ("ActionGetState", {"task_id": 31})
 
 
+def test_fresh_nav_shares_window_with_cached_reads_health_and_other_instances():
+    d = Device()
+    nav, other = d.nav(), d.nav()
+    assert nav.get_task_state("31") is NavTaskState.RUNNING
+    d.now += 0.5
+    assert nav.get_fresh_task_state("31") is NavTaskState.UNDEFINED
+    assert nav.get_task_state("31") is NavTaskState.RUNNING
+    assert other.get_fresh_task_state("31") is NavTaskState.UNDEFINED
+    assert not other.health_check()
+    assert len(d.calls) == 1
+
+    d.now += 0.75
+    assert other.health_check()
+    assert nav.get_fresh_task_state("31") is NavTaskState.UNDEFINED
+    d.now += 1.25
+    assert nav.get_fresh_task_state("32") is NavTaskState.UNDEFINED
+    d.now += 1.25
+    d.observed_task = 32
+    assert nav.get_fresh_task_state("32") is NavTaskState.RUNNING
+    assert nav.get_task_state("32") is NavTaskState.RUNNING
+    assert nav.get_fresh_task_state("32") is NavTaskState.UNDEFINED
+    assert not other.health_check()
+    assert d.calls == [("ActionGetState", {"task_id": n}) for n in (31, 0, 32, 32)]
+
+
+@pytest.mark.parametrize("reply_id", [None, 32])
+def test_fresh_nav_requires_matching_reply_even_with_running_cache(reply_id):
+    d = Device()
+    nav = d.nav()
+    assert nav.get_fresh_task_state("31") is NavTaskState.RUNNING
+    d.now += 1.25
+    d.observed_task = reply_id
+    assert nav.get_fresh_task_state("31") is NavTaskState.UNDEFINED
+    assert nav.get_task_state("31") is NavTaskState.RUNNING
+    assert len(d.calls) == 2
+
+
+@pytest.mark.parametrize("invalidate", ["pause", "new_poll", "other_instance"])
+def test_fresh_nav_invalidated_reply_never_confirms_a_cached_state(invalidate):
+    entered, finish = Event(), Event()
+
+    class SlowDevice(Device):
+        def __call__(self, *args):
+            reply = super().__call__(*args)
+            if len(self.calls) == 1:
+                entered.set()
+                assert finish.wait(5)
+            return reply
+
+    d = SlowDevice()
+    nav = d.nav()
+    with ThreadPoolExecutor(1) as pool:
+        old = pool.submit(nav.get_fresh_task_state, "31")
+        try:
+            assert entered.wait(3)
+            if invalidate == "pause":
+                assert nav.pause_task("31")
+                expected = NavTaskState.PAUSED
+            else:
+                d.now += 1.25
+                reader = nav if invalidate == "new_poll" else d.nav()
+                assert reader.get_task_state("31") is NavTaskState.RUNNING
+                expected = NavTaskState.RUNNING if reader is nav else NavTaskState.UNDEFINED
+        finally:
+            finish.set()
+        assert old.result(2) is NavTaskState.UNDEFINED
+    assert nav.get_task_state("31") is expected
+    assert len(d.calls) == 2
+
+
 def test_health_probe_cannot_confirm_new_task():
     d = Device()
     nav = d.nav()
