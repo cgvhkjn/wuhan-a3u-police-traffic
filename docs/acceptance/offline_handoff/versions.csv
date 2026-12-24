@@ -1,0 +1,7 @@
+对象,版本或提交,范围,交付状态
+主控模拟源码,39b1c2df7dd081ad717783db5ddedc171d773a28,main 的 src 和 configs 与基础测试,仅离线复装
+迁移测试,cd688b49c1766cf196d22569bb5dff74aa5e5fd2,tests/scenarios/test_site_config_migration.py,替换包内同名测试
+双向交接,本地未提交,tests/scenarios/test_offline_handoff.py,逐文件摘要见 SHA256SUMS.json
+依赖,Windows x64 CPython 3.12.13,版本见 deps-win312.txt 和 wheels,28 个轮包
+统一冻结版本,待队长指定,全队 SHA 与正式物料,阻塞
+现场授权,待赛方确认,外接主机网络目标板写入权限,未授权

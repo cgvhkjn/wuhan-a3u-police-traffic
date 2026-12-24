@@ -11,8 +11,12 @@
 
 from __future__ import annotations
 
+import inspect
 import re
+import warnings
+from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 from contracts.models import (
@@ -55,6 +59,48 @@ _CN_PLATE_RE = re.compile(
 _PLATE_LOOKUP_RE = re.compile(
     r"查(?:一下|询)?\s*车牌(?!变更(?:的)?(?:办理|流程|手续|需要|所需|怎么|如何|材料|资料|条件|费用))"
 )
+
+
+@dataclass
+class ReplayClock:
+    """由回放方推进，感知服务和配时器只读取当前业务时刻。"""
+
+    now_ms: int = 0
+
+    def __call__(self) -> int:
+        return self.now_ms
+
+
+def build_peak_replay_ports(clock: ReplayClock, monkeypatch, *extra_detections):
+    """在 1F 主车道内放置 9 辆车，显式满足 PLAN_MAIN_PEAK 的触发条件。"""
+    from perception import (
+        Detection,
+        MockDetector,
+        OfflineTimingAdvisor,
+        PerceptionService,
+        load_scene_config,
+        pipeline,
+    )
+
+    scene = load_scene_config(SITE_1F_RAMP)
+    cars = [Detection("car", (70, 110 + 30 * i, 90, 130 + 30 * i), 0.95) for i in range(9)]
+    detector = MockDetector([*cars, *extra_detections])
+
+    if (
+        "clock_ms_fn" not in inspect.signature(PerceptionService).parameters
+        and "clock_ms_fn" not in inspect.signature(OfflineTimingAdvisor).parameters
+    ):
+        # #29 旧基线只有采集侧读墙钟。仅替换该模块的引用，绝不修改全局 time.time，
+        # 也不替换配时器时钟。这个兼容测试不能作为 #40 时钟接口的验收证据。
+        warnings.warn("旧版感知仅模拟采集时钟，未验证 C13 时钟接口", stacklevel=2)
+        monkeypatch.setattr(pipeline, "time", SimpleNamespace(time=lambda: clock() / 1_000))
+        service = PerceptionService(scene, detector=detector, auto_step_on_poll=False)
+        return service, OfflineTimingAdvisor()
+
+    service = PerceptionService(
+        scene, detector=detector, auto_step_on_poll=False, clock_ms_fn=clock
+    )
+    return service, OfflineTimingAdvisor(clock_ms_fn=clock)
 
 
 def _keyword_matches(query_text: str, keyword: str) -> bool:
@@ -248,7 +294,8 @@ def build_scenario_orchestrator(
         "perception": FakePerceptionPort(),
         "timing": FakeTimingAdvisorPort(),
     }
-    ports.update(normalize_port_overrides(port_overrides))
+    overrides = normalize_port_overrides(port_overrides)
+    ports.update(overrides)
 
     kw = {kw_name: ports[short_key] for short_key, kw_name in _PORT_KEY_MAP.items()}
     statuses = verify_port_bindings(**kw)
@@ -262,4 +309,8 @@ def build_scenario_orchestrator(
         timing_plans_path=TIMING_PLANS_YAML,
         **kw,
     )
+    # 只给本函数创建的同站模拟源赋值，不重写调用方注入的旧站或未知来源快照。
+    if "perception" not in overrides:
+        perception = ports["perception"]
+        perception.snapshot = perception.snapshot.model_copy(update={"source_site_id": orch.config.site_id})
     return orch, ports

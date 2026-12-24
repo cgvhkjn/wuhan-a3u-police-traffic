@@ -16,16 +16,34 @@
 
 ## 二、现场安全与环境保护铁律（开工前逐条确认）
 
+依据[远征 A3 Ultra 手册](https://agirobot.feishu.cn/wiki/FxuywsIedi44cnkSEVFcoKTCnTb)第 1.2、4.5、4.6、5 章，先核实实物型号、手册与固件版本、授权及受训人员。作业区须覆盖完整动作、移动及可能倒伏范围，人员距作业区边界至少 1 米。保留项目 2 米无障碍动作半径，现场与设备要求取严。缺授权、净空、保护或停止条件时，只做离线核对。
+
+- [ ] 按[首次联调检查表](first_robot_integration_checklist.md)先核对 R13–R20。双电池、保护、地图和控制权由设备负责人确认。禁用单电池移动、低电量诱发测试、现场故障注入及未批准的原生交互。
+- [ ] **普通停止、人工接管、软件急停、实体急停分项记录**。软硬急停均可能使关节掉电并倒伏，均不得安排作展示或计次。发生险情立即中止，由授权人员按设备应急规程处置。未确认停稳、告警未核清或恢复凭据缺失时禁止恢复。
+
 1. **8 楼室内办公区（约 45㎡，木地板）**：
    - [ ] 向交警队领取并**完整铺设旧地毯**后再让 `A3U开发版` 上电行走或执行大范围动作，防止损坏木地板。
-   - [ ] 仅移动可移动座椅，**严禁移动固定办公桌**；划定至少 2 米无障碍动作半径。
+   - [ ] 仅移动可移动座椅，**严禁移动固定办公桌**；划定至少 2 米无障碍动作半径，另核实边界外人员距离。
 2. **室外大院测试区（水泥路 + 门洞坡道）**：
    - [ ] 避开专用停车位，仅在花坛红圈区、外圈环道及一层门洞转弯模拟路口开展测试。
-   - [ ] 门洞路口明确**存在坡度**且地面局部有水渍反光：首次上坡/定点站立须双人旁护、手持无线急停随时待命。
+   - [ ] 门洞路口明确**存在坡度**且地面局部有水渍反光：仅做离线标定。真机只在获批的平整、干燥、防滑隔离区，远离坡道并落实双人旁护，核实应急设备可用。
    - [ ] 使用交警队提供的锥桶围设安全隔离区，**绝不向开放道路真实车流发出指挥指令**。
 3. **机载算力与 AimDK V3.3 红线**：
    - [ ] **严禁登录 MDU (`10.42.10.12`) 部署任何二开程序**；严禁在任何机载工控机执行 `apt install/remove`。
    - [ ] 确认配置已通过 `PYTHONPATH=src python -m orchestrator.cli validate-config` 校验（AimDK 三项轮询代码硬下限：状态/告警 `≥ 5.0s`、音频查询 `≥ 1.1s`、导航查询 `≥ 1.1s`；本队两套点位默认值：`5.0s / 1.25s / 1.25s`）。
+
+### C14 进场前材料与严格校验
+
+- [ ] 核对交付包根目录下的 `configs/scene_template.yaml`、`configs/sites/jiangan_1f_ramp_junction_sim.yaml`、`configs/sites/jiangan_8f_hall_sim.yaml`。三者分别绑定 `wuhan_jiangan_template`、`wuhan_jiangan_1f_ramp_junction_sim`、`wuhan_jiangan_8f_hall_sim`，逐份留证。普通仿真校验通过仍需执行严格校验。
+- [ ] 由业务审核方和大厅负责人交付 `configs/hall_kb_approved.yaml`。核实真实审核记录、日期、适用站点及文件 SHA-256。每站在禁用演示模式并绑定本站后至少加载一条有效记录。通配范围仅限明确获批的通用条目，不得为通过模板而扩大授权。缺件、演示库、异站库、默认回退或审批占位均阻断放行。
+- [ ] 对照 `configs/approved_actions.yaml` 和 `configs/traffic_timing_plans_template.yaml`，复核审核依据和版本。动作可解析数量不代表已审批。当前配时模板仅用于隔离模拟，校验通过不代表正式配时方案已经交付。
+- [ ] 在完整交付包根目录、可导入该包 `src` 的环境中，对三份配置分别执行下列命令，将 `SITE_YAML` 换成对应文件路径。保存每次退出码、标准输出和错误输出。
+
+```text
+python -m orchestrator.cli validate-config SITE_YAML --strict-production --actions configs/approved_actions.yaml --timing-plans configs/traffic_timing_plans_template.yaml
+```
+
+- [ ] 在 #46 检查器工作树执行 `python tests/scenarios/check_cross_team_contracts.py --worktree "交付包绝对路径" --require-complete --report-dir "新证据目录"`。核对 C14 三份配置的严格模式、合规标记、站点、实际知识库绝对路径及条目、动作和配时计数。不得在站点目录下另放同名库遮蔽根目录文件。逐站记录交付版本、文件摘要、审核依据、加载计数与结论。C14 单项通过仍需复核其余门禁及真机证据。
 
 ---
 
@@ -34,7 +52,7 @@
 > 场地指南提示：赛段 2 30 天常态化运营需由大队领导评估赛段 1 效果，期望开赛前与赛段 1 展示效果。
 
 1. **第 1 分钟｜车管业务大厅辅助（`WH-B1` + `WH-B2`）**：展示审核知识库受控问答（材料一次性告知 + 越界审批问题礼貌转人工）与后台人工录入双源叫号播报。
-2. **第 2 分钟｜隔离区标准动作交通宣传与安全急停（`04-01` + `04-03`）**：展示离线音频 + 审核标准手势同步播报（P95 ≤ 0.5s），并现场演示一键随时停止/急停与人工确认恢复。
+2. **第 2 分钟｜隔离区标准动作交通宣传与普通停止（`04-01` + `04-03`）**：展示离线音频 + 审核标准手势同步播报（P95 ≤ 0.5s），仅在获批条件下演示普通业务停止和人工确认恢复，逐通道核实停止及现场停稳。急停另以标明模拟的离线记录说明，现场演示不计入 20 轮同步统计。
 3. **第 3 分钟｜交警离线红绿灯方案研判大屏与违规警示（`04-05` + `WH-P1`）**：大屏展示匿名违规模拟识别框（无身份识别），并演示导入江岸交警队离线红绿灯方案文档后，随模拟车流/行人变化实时推荐最优配时方案与模拟信号灯联动。
 
 ---
@@ -46,4 +64,4 @@
   - 一层门洞坡道模拟路口点位：`configs/sites/jiangan_1f_ramp_junction_sim.yaml`（强制开启坡道提示与 180° 模拟路口 ROI）
 - **30 分钟跨点位迁移计时记录表**：`docs/acceptance/site_migration_30min_log.md`
 - **无剪辑演示视频人工操作标注规范**：`docs/acceptance/unclipped_video_annotation_sop.md`
-- **自动化验收与 8 小时压测入口**：`PYTHONPATH=src python -m pytest tests/scenarios/ -v` 与 `PYTHONPATH=src python -m tests.soak.soak_runner`
+- **自动化场景与模拟压测入口**：`PYTHONPATH=src python -m pytest tests/scenarios/ -v` 与 `PYTHONPATH=src python -m tests.soak.soak_runner`。含 `--realtime` 的默认装配仍属仿真，见[长稳判读](soak_results.md)。
