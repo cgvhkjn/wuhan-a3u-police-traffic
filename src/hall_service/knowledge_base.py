@@ -74,8 +74,9 @@ _request_site: ContextVar[str | None] = ContextVar("hall_knowledge_site", defaul
 
 @contextmanager
 def site_knowledge_scope(site_id: str) -> Iterator[None]:
-    """本次检索使用看板已装配的站点，避免按问句或客户端请求选择站点。"""
-    token = _request_site.set(site_id)
+    """本次检索使用可信调用方已装配的站点，冲突的嵌套作用域不授权任何站点。"""
+    current = _request_site.get()
+    token = _request_site.set(site_id if site_id.strip() and (current is None or current == site_id) else "")
     try:
         yield
     finally:
@@ -369,9 +370,16 @@ class ApprovedKnowledgeBase:
     @staticmethod
     def _read_yaml(path: Path, allow_demo: bool) -> list[KnowledgeDoc]:
         data = yaml.load(path.read_text(encoding="utf-8"), Loader=_KnowledgeLoader) or {}
-        if isinstance(data, dict) and data.get("demo_only") and not allow_demo:
-            return []
+        if isinstance(data, dict):
+            if "demo_only" in data and type(data["demo_only"]) is not bool:
+                raise ValueError(f"知识库 demo_only 必须为布尔值：{path.name}")
+            if data.get("demo_only") and not allow_demo:
+                return []
+            if "entries" in data and "documents" not in data:
+                raise ValueError(f"知识库须使用 documents 键：{path.name}")
         raw_docs = data.get("documents", []) if isinstance(data, dict) else data
+        if not isinstance(raw_docs, list):
+            raise ValueError(f"知识库 documents 必须为列表：{path.name}")
         documents = [KnowledgeDoc.model_validate(item) for item in raw_docs]
         if allow_demo:
             return documents
@@ -384,6 +392,20 @@ class ApprovedKnowledgeBase:
     # ---- 只读属性 ---------------------------------------------------------
 
     @property
+    def site_id(self) -> str | None:
+        return self._site_id
+
+    @property
+    def is_demo_only(self) -> bool:
+        return self._allow_unscoped
+
+    @property
+    def has_formal_review_proof(self) -> bool:
+        return not self.is_demo_only and any(
+            doc.site_ids and _has_review_record(doc) for doc in self._docs.values()
+        )
+
+    @property
     def doc_count(self) -> int:
         return len(self._site_docs())
 
@@ -393,7 +415,41 @@ class ApprovedKnowledgeBase:
         return self._skipped
 
     def health_check(self) -> bool:
+        if self._site_id is None and _request_site.get() is None:
+            return bool(self._docs)
         return self.doc_count > 0
+
+    def site_doc_count(self, site_id: str) -> int:
+        """显式按站点统计可用已审核条目数（对齐 HallKnowledgeSiteCountPort，C01）。"""
+        return self.formal_doc_count_for_site(site_id)
+
+    def formal_doc_count_for_site(self, site_id: str) -> int:
+        """按本站检索范围核验正式审核记录，为硬件准入提供证据。"""
+        if self.is_demo_only or not site_id or site_id.strip() != site_id:
+            return 0
+        with site_knowledge_scope(site_id):
+            return sum(_has_review_record(doc) for doc in self._site_docs().values())
+
+    def site_health_check(self, site_id: str) -> bool:
+        """显式按站点校验正式知识库可用性（C01）。"""
+        return self.site_doc_count(site_id) > 0
+
+    def supports_site(self, site_id: str) -> bool:
+        """供可信装配方检查本站是否存在可用的审核条目。"""
+        with site_knowledge_scope(site_id):
+            return self.health_check()
+
+    def has_approved_doc_for_site(self, site_id: str, doc_id: str) -> bool:
+        """核验返回的文档标识属于当前可信检索作用域。"""
+        with site_knowledge_scope(site_id):
+            return doc_id in self._site_docs()
+
+    def query_approved_kb_for_site(
+        self, req: HallQueryRequest, threshold: float | None, *, site_id: str,
+    ) -> HallQueryResult:
+        """供编排器直接调用，由编排器配置提供站点，禁止使用问句推断站点。"""
+        with site_knowledge_scope(site_id):
+            return self.query_approved_kb(req, threshold)
 
     # ---- 检索 -------------------------------------------------------------
 
@@ -456,27 +512,56 @@ class ApprovedKnowledgeBase:
                 checklist=doc.checklist,
             )
 
-        return HallQueryResult(
-            answer_text=self._compose_answer(doc),
-            confidence=confidence,
-            matched_doc_ids=matched or [doc.doc_id],
-            checklist_items=list(doc.checklist),
-            needs_human_review=False,
-            fallback_reason="",
-            offline_audio_file=doc.offline_audio_file.strip(),
-        )
+        result_kwargs: dict[str, object] = {
+            "answer_text": self._compose_answer(doc),
+            "confidence": confidence,
+            "matched_doc_ids": matched or [doc.doc_id],
+            "selected_doc_id": best_id,
+            "checklist_items": list(doc.checklist),
+            "needs_human_review": False,
+            "fallback_reason": "",
+            "offline_audio_file": doc.offline_audio_file.strip(),
+        }
+        if "site_id" in HallQueryResult.model_fields:
+            result_kwargs["site_id"] = self._resolved_doc_site(doc)
+        return HallQueryResult(**result_kwargs)  # type: ignore[arg-type]
 
     # ---- 内部工具 ---------------------------------------------------------
 
+    def _resolved_doc_site(self, doc: KnowledgeDoc) -> str:
+        """为真实命中的本站条目返回可信来源站点，绝不用请求站点掩盖错站（C06）。"""
+        requested_site = _request_site.get()
+        if requested_site == "":
+            return ""
+        active_site = self._site_id if requested_site is None else requested_site
+        if active_site:
+            if (
+                active_site in doc.site_ids
+                or "*" in doc.site_ids
+                or (not doc.site_ids and self._allow_unscoped)
+            ):
+                return active_site
+            return ""
+        specific_sites = [s.strip() for s in doc.site_ids if s and s.strip() and s.strip() != "*"]
+        if len(specific_sites) == 1:
+            return specific_sites[0]
+        return ""
+
     def _site_docs(self) -> dict[str, KnowledgeDoc]:
-        site = _request_site.get() or self._site_id
+        requested_site = _request_site.get()
+        if requested_site == "":
+            return {}
+        site = self._site_id if requested_site is None else requested_site
         if self._site_id is not None and site != self._site_id:
             return {}
+        formal_only = self.has_formal_review_proof
         return {
             doc_id: doc for doc_id, doc in self._docs.items()
-            if "*" in doc.site_ids
-            or (site is not None and site in doc.site_ids)
-            or (not doc.site_ids and (site is None or self._allow_unscoped))
+            if (not formal_only or _has_review_record(doc)) and (
+                "*" in doc.site_ids
+                or (site is not None and site in doc.site_ids)
+                or (not doc.site_ids and (site is None or self._allow_unscoped))
+            )
         }
 
     def _clear_semantic_match(
@@ -575,7 +660,7 @@ def load_default_knowledge_base(
 
 def _has_review_record(doc: KnowledgeDoc) -> bool:
     reviewer = doc.approved_by.strip()
-    if not reviewer or re.search(r"示例|(?:待|未).{0,12}审", reviewer):
+    if not reviewer or re.search(r"示例|(?:待|未).{0,12}审|待确认|TBD|TODO|PLACEHOLDER", reviewer, re.IGNORECASE):
         return False
     try:
         reviewed_on = date.fromisoformat(doc.approved_at)
