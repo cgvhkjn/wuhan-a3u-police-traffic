@@ -1,10 +1,12 @@
 """运行态指标统计、插件式契约装配与 CLI 配置校验测试。"""
 
+import json
 from pathlib import Path
 
 import pytest
+import yaml
 
-from contracts import LampPhase, SceneMode, SignalLampState
+from contracts import ControlOwner, EmergencyState, LampPhase, SceneMode, SignalLampState
 from orchestrator import (
     OrchestratorSupervisor,
     WorkenMetricsTracker,
@@ -95,7 +97,7 @@ def test_runtime_factory_verifies_port_contracts_and_snapshot():
     assert snap["metrics"]["worken_active_ms"] == 6000
 
 
-def test_cli_validate_config_pass_and_reject_bad_config(tmp_path: Path):
+def test_cli_validate_config_pass_and_reject_bad_config(tmp_path: Path, capsys):
     rc_ok = cli_main(
         [
             "validate-config",
@@ -115,38 +117,44 @@ def test_cli_validate_config_pass_and_reject_bad_config(tmp_path: Path):
     )
     assert cli_main(["validate-config", str(bad_cfg)]) == 1
 
-    # 进场严格模式必须拦截“待确认”占位审批词，正式审批值则放行
-    assert (
-        cli_main(
-            [
-                "validate-config",
-                str(REPO_ROOT / "configs" / "scene_template.yaml"),
-                "--actions",
-                str(REPO_ROOT / "configs" / "approved_actions.yaml"),
-                "--strict-production",
-            ]
-        )
-        == 1
-    )
-    approved_yaml = tmp_path / "approved_prod.yaml"
-    approved_yaml.write_text(
-        (REPO_ROOT / "configs" / "approved_actions.yaml")
-        .read_text(encoding="utf-8")
-        .replace("江岸交警审核待确认", "武汉江岸交警大队徐警官2026-12-14签批"),
+    # 严格模式只用临时合成数据，不能凭仓库或工作目录中的正式库误通过。
+    config_dir = REPO_ROOT / "configs"
+    actions = config_dir / "approved_actions.yaml"
+    approved = tmp_path / "actions_test_only.yaml"
+    approved.write_text(
+        actions.read_text(encoding="utf-8").replace("江岸交警审核待确认", "TEST_ONLY_QA"),
         encoding="utf-8",
     )
-    assert (
-        cli_main(
-            [
-                "validate-config",
-                str(REPO_ROOT / "configs" / "scene_template.yaml"),
-                "--actions",
-                str(approved_yaml),
-                "--strict-production",
-            ]
-        )
-        == 0
-    )
+    site = tmp_path / "site_test_only.yaml"
+    kb = tmp_path / "kb_test_only.yaml"
+    cfg = yaml.safe_load((config_dir / "scene_template.yaml").read_text(encoding="utf-8"))
+    cfg["hall_service"]["knowledge_base_path"] = kb.as_posix()
+    site.write_text(yaml.safe_dump(cfg, allow_unicode=True), encoding="utf-8")
+
+    def validate(action_path):
+        return cli_main([
+            "validate-config", str(site), "--actions", str(action_path), "--strict-production"
+        ])
+
+    capsys.readouterr()
+    assert validate(approved) == 1
+    assert "知识库文件不存在" in capsys.readouterr().err
+    doc = {
+        "doc_id": "TEST_ONLY", "title": "测试", "question": "测试问题", "answer": "测试回答",
+        "status": "approved", "approved_by": "TEST_ONLY_QA", "approved_at": "2020-01-01",
+        "site_ids": ["other_site"],
+    }
+    kb.write_text(yaml.safe_dump({"documents": [doc]}), encoding="utf-8")
+    assert validate(approved) == 1
+    assert "无适用于站点" in capsys.readouterr().err
+    doc["site_ids"] = [cfg["site"]["site_id"]]
+    kb.write_text(yaml.safe_dump({"documents": [doc]}), encoding="utf-8")
+    assert validate(actions) == 1
+    assert "待确认占位值" in capsys.readouterr().err
+    assert validate(approved) == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["approved_kb_docs_count"] == 1
+    assert Path(summary["resolved_kb_path"]).resolve() == kb.resolve()
 
 
 def test_orchestrator_supervisor_enforces_self_check_and_fail_closed_monitoring():
@@ -171,11 +179,20 @@ def test_orchestrator_supervisor_enforces_self_check_and_fail_closed_monitoring(
     rep_fail = sup.start()
     assert rep_fail.passed is False
     assert sup.is_running is False
-    assert orch.scene == SceneMode.FAULT
+    assert orch.scene == SceneMode.ESTOP
+    assert orch.control_owner == ControlOwner.HUMAN
+    assert safety.sw_estop_calls >= 1 and safety.emergency.software_emergency_stop
+    with pytest.raises(RuntimeError):
+        orch.dispatch_patrol_waypoint(1, 1, "sup_ryy", 10_010)
+    assert not orch.active_nav_task_ids
 
-    # 2. 恢复后启动监控；随后模拟安全通道失联，单次巡检须自动 fail-closed 触发 ESTOP
+    # 2. HDS 恢复在线不代替设备解除急停和人工确认。
     hds_online[0] = True
+    assert orch.confirm_recovery("sup_ryy", "仍处于急停", now_ms=10_050) is False
+    assert orch.scene == SceneMode.ESTOP and not sup.is_running
+    safety.emergency = EmergencyState()
     assert orch.confirm_recovery(operator_id="sup_ryy", note="恢复自检", now_ms=10_100) is True
+    assert orch.scene == SceneMode.IDLE
     rep_ok = sup.start()
     assert rep_ok.passed is True
     assert sup.is_running is True
