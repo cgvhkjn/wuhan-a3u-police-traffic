@@ -25,7 +25,9 @@ def run_adapter_checks(root: Path) -> list[CheckResult]:
     ]
 
 
-def _make_fake_hardware_orch(root: Path, db_path: Path, rpc_handler: Any) -> Any:
+def _make_fake_hardware_orch(
+    root: Path, db_path: Path, rpc_handler: Any, *, patrol_site: str | None = None
+) -> Any:
     from adapters import (
         A3UAudioAdapter,
         A3UMotionAdapter,
@@ -38,7 +40,8 @@ def _make_fake_hardware_orch(root: Path, db_path: Path, rpc_handler: Any) -> Any
     from dashboard.audit_store import SQLiteAuditLogStore
     from orchestrator import MissionOrchestrator, load_approved_actions, load_site_config
 
-    site_cfg = load_site_config(root / "configs" / "sites" / "jiangan_1f_ramp_junction_sim.yaml")
+    site = patrol_site or "jiangan_1f_ramp_junction_sim"
+    site_cfg = load_site_config(root / "configs" / "sites" / f"{site}.yaml")
     actions = load_approved_actions(root / "configs" / "approved_actions.yaml")
     client = AimDKRpcClient(transport=rpc_handler)
     store = SQLiteAuditLogStore(db_path)
@@ -66,6 +69,7 @@ def _make_fake_hardware_orch(root: Path, db_path: Path, rpc_handler: Any) -> Any
         ),
         signal_port=MockSignalSourceAdapter(initial_phase=LampPhase.RED, now_ms_fn=lambda: 2000),
         audit_port=store,
+        **({"monotonic_fn": lambda: rpc_handler.now} if patrol_site else {}),
     )
 
 
@@ -80,6 +84,8 @@ class _GateRPC:
         self.unexpected: list[str] = []
         self.reject_release = False
         self.nav_timeouts = 1
+        self.task_polls: list[int] = []
+        self.task_state: str | None = None
 
     def __call__(self, method: str, url: str, payload: dict, timeout: float) -> Any:
         from adapters import RpcResponse
@@ -90,6 +96,13 @@ class _GateRPC:
             if len(self.goals) <= self.nav_timeouts:
                 return RpcResponse(False, 504, {}, error="timeout")
             return RpcResponse(True, 200, {"state": "CommonState_SUCCESS", "task_id": "9001"})
+        if route == "ActionGetState" and self.task_state and payload.get("task_id") != 0:
+            task = payload.get("task_id")
+            self.task_polls.append(task)
+            if method != "POST" or task != 9001:
+                self.unexpected.append(f"{method} {route}({task})")
+                return RpcResponse(False, 400, {}, error="unexpected task")
+            return RpcResponse(True, 200, {"task_id": "9001", "state": self.task_state})
         if route == "SetEmergencyCommand":
             command = payload.get("cmd", {}).get("software_emergency_stop")
             if type(command) is not bool:
@@ -425,6 +438,113 @@ def _nav_sequence(orch: Any, rpc: _GateRPC, evidence: list[str]) -> bool:
     )
 
 
+def _patrol_evidence(orch, results: list[str]) -> bool:
+    """同站同任务、按序唯一的持久化记录，及与最后一条记录相符的活跃快照。"""
+    rows = orch._audit.query_recent(category="patrol_nav", limit=len(results) + 1)[::-1]
+    if [row["result"] for row in rows] != results:
+        return False
+    for row in rows:
+        meta = row["metadata"]
+        if not (
+            row["site_id"] == orch.config.site_id
+            and meta.get("task_id") == "9001"
+            and meta.get("dispatch_state") == row["result"]
+            and meta.get("running_confirmed") is (row["result"] == "RUNNING")
+            and row["human_review_required"] is (row["result"] == "IDLE_UNCONFIRMED")
+        ):
+            return False
+    snap = orch.get_runtime_snapshot()
+    state = None if results[-1] == "IDLE_UNCONFIRMED" else results[-1]
+    return (
+        snap["active_nav_task_ids"] == (["9001"] if state else [])
+        and snap["active_nav_task_id"] == ("9001" if state else None)
+        and snap["active_nav_task_state"] == state
+        and snap["active_nav_running_confirmed"] is (state == "RUNNING")
+    )
+
+
+def _prewarm_trial(orch, rpc, reader, target: int, final) -> tuple[bool, str]:
+    from contracts.models import NavTaskState
+
+    mid = orch.config.patrol.map_id
+    rpc.nav_timeouts = 0
+    rpc.task_state = NavTaskState.RUNNING.value
+    receipt = orch.dispatch_patrol_waypoint(mid, target, "staff_01", 10000)
+    if not (
+        _nav_receipt(receipt, True, "9001")
+        and not rpc.task_polls
+        and _patrol_evidence(orch, ["ACCEPTED"])
+    ):
+        return False, f"受理或初始审计异常 {receipt}"
+    if reader.get_task_state("9001") is not NavTaskState.RUNNING or rpc.task_polls != [9001]:
+        return False, f"未完成同号预热 RPC={rpc.task_polls}"
+
+    rpc.task_state = final.value
+    rpc.now = 10.20
+    cached = reader.get_task_state("9001")
+    early = orch.poll_patrol_task_state("9001", now_ms=10200)
+    within = (
+        cached is NavTaskState.RUNNING
+        and early is NavTaskState.UNDEFINED
+        and rpc.task_polls == [9001]
+        and _patrol_evidence(orch, ["ACCEPTED"])
+    )
+    # 相对预热已过 1.25 秒，相对编排首次轮询只过 1.10 秒，检查重复限频。
+    rpc.now = 11.30
+    late = orch.poll_patrol_task_state("9001", now_ms=11300)
+    result = "RUNNING" if final is NavTaskState.RUNNING else "IDLE_UNCONFIRMED"
+    passed = (
+        within
+        and late is final
+        and rpc.task_polls == [9001, 9001]
+        and rpc.goals == [(mid, target)]
+        and not rpc.unexpected
+        and _patrol_evidence(orch, ["ACCEPTED", result])
+    )
+    detail = (
+        f"窗内={early.name} 校验={within} 过窗={late.name} 同号RPC={len(rpc.task_polls)}"
+        f" 审计={_latest(orch, 'patrol_nav').get('result')}"
+    )
+    return passed, detail
+
+
+def _check_nav_prewarm(root: Path) -> tuple[bool, list[str]]:
+    from adapters import A3UNavAdapter, AimDKRpcClient
+    from contracts.models import NavTaskState
+    from orchestrator import MissionOrchestrator
+
+    if not callable(getattr(MissionOrchestrator, "poll_patrol_task_state", None)):
+        return False, ["缺少两阶段导航轮询接口"]
+    evidence = []
+    passed = True
+    for site in ("jiangan_1f_ramp_junction_sim", "jiangan_8f_hall_sim"):
+        for cross, final in (
+            (False, NavTaskState.IDLE),
+            (False, NavTaskState.RUNNING),
+            (True, NavTaskState.IDLE),
+        ):
+            rpc = _GateRPC()
+            orch = _make_fake_hardware_orch(root, Path(":memory:"), rpc, patrol_site=site)
+            try:
+                cfg = orch.config
+                reader = orch._nav
+                if cross:
+                    reader = A3UNavAdapter(
+                        endpoints=cfg.aimdk,
+                        polling_guard=cfg.polling_guard,
+                        rpc_client=AimDKRpcClient(transport=rpc),
+                        monotonic_fn=lambda clock=rpc: clock.now,
+                    )
+                target = cfg.patrol.waypoints[0].target_id
+                ok, detail = _prewarm_trial(orch, rpc, reader, target, final)
+                passed = passed and ok
+                source = "跨实例" if cross else "同实例"
+                evidence.append(f"{site}/{source}预热→{final.name} {ok} {detail}")
+            finally:
+                orch._audit.close()
+    return passed, evidence
+
+
 def _check_c08_real_nav_unknown_submission_recovery(root: Path) -> CheckResult:
     rpc = _GateRPC()
     evidence: list[str] = []
@@ -443,13 +563,15 @@ def _check_c08_real_nav_unknown_submission_recovery(root: Path) -> CheckResult:
                 evidence.append(f"未建模 RPC {rpc.unexpected}")
             clearance_safe, clearance_evidence = check_nav_clearance(lambda: _recovery_case(root))
             evidence.extend(clearance_evidence)
+            fresh, fresh_evidence = _check_nav_prewarm(root)
+            evidence.extend(fresh_evidence)
             return CheckResult(
                 check_id="C08",
                 severity="P0",
                 boundary="Orchestrator ↔ A3UNavAdapter",
                 owners=("吴鑫", "任玉印"),
-                title="导航提交超时后的重派隔离、人工核销与恢复",
-                passed=passed and not rpc.unexpected and clearance_safe,
+                title="导航提交超时后的重派隔离、核销恢复及预热后实时查态",
+                passed=passed and not rpc.unexpected and clearance_safe and fresh,
                 detail="；".join(evidence),
                 files=(
                     "src/adapters/a3u_nav.py",

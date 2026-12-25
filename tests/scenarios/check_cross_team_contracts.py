@@ -63,7 +63,7 @@ CHECKS = {
     "C08": (
         "adapters",
         "_check_c08_real_nav_unknown_submission_recovery",
-        "核销须绑定原始提交，停止或审计失败时阻断派发，可重试且仅一次有效核销",
+        "核销须绑定原始提交，停止或审计失败时阻断派发，可重试且仅一次有效核销，预热后只采信过窗同号实查",
     ),
     "C09": ("adapters", "_check_c09_custom_approved_action_dispatch", "自定义审核动作可派发"),
     "C10": ("adapters", "_check_c10_offline_speech_config_contract", "审核素材、版本及校验值匹配"),

@@ -174,7 +174,9 @@ class GateTests(unittest.TestCase):
         self.assertEqual(self._estop(reject=True), "")
         self.assertTrue(self._estop("lost-lock", reject=True))
 
-    def _navigation(self, *, recovery=True, send=True, audit=True, defect="", clearance=True):
+    def _navigation(
+        self, *, recovery=True, send=True, audit=True, defect="", clearance=True, prewarm=True
+    ):
         orch = Mock()
         orch.scene.value = "FAULT"
         orch.pending_recovery_event_id = "event"
@@ -254,6 +256,11 @@ class GateTests(unittest.TestCase):
         with (
             patch.dict(sys.modules, {"adapters": SimpleNamespace(RpcResponse=Mock())}),
             patch.object(adapters, "_make_fake_hardware_orch", build),
+            patch.object(
+                adapters,
+                "_check_nav_prewarm",
+                return_value=(prewarm, ["预热对照" if prewarm else "预热失败"]),
+            ),
             patch.object(adapters, "check_nav_clearance", return_value=(clearance, ["核销对照"])),
         ):
             report = adapters._check_c08_real_nav_unknown_submission_recovery(Path("."))
@@ -291,6 +298,94 @@ class GateTests(unittest.TestCase):
         report, _ = self._navigation(clearance=False)
         self.assertFalse(report.passed)
         self.assertIn("核销对照", report.detail)
+
+    def test_c08_prewarm_is_required_even_after_successful_clearance(self):
+        report, stages = self._navigation(prewarm=False)
+        self.assertIn(202, stages)
+        self.assertFalse(report.passed)
+        self.assertIn("预热失败", report.detail)
+
+    def test_c08_prewarm_rejects_stale_queries_and_audit(self):
+        from contracts.models import NavTaskState as State
+
+        def trial(defect, final):
+            rpc = adapters._GateRPC()
+            orch = Mock()
+            orch.config.site_id = "site"
+            orch.config.patrol.map_id = 2
+            rpc.goals.append((2, 201))
+            orch.dispatch_patrol_waypoint.return_value = (True, "9001")
+            rows = []
+
+            def record(result):
+                running = result == "RUNNING"
+                idle = result == "IDLE_UNCONFIRMED"
+                rows.insert(
+                    0,
+                    {
+                        "result": result,
+                        "site_id": "site",
+                        "human_review_required": idle and defect != "no-review",
+                        "metadata": {
+                            "task_id": "9001",
+                            "dispatch_state": result,
+                            "running_confirmed": running,
+                        },
+                    },
+                )
+                orch.get_runtime_snapshot.return_value = {
+                    "active_nav_task_ids": [] if idle else ["9001"],
+                    "active_nav_task_id": None if idle else "9001",
+                    "active_nav_task_state": None if idle else result,
+                    "active_nav_running_confirmed": running,
+                }
+
+            record("ACCEPTED")
+            orch._audit.query_recent.return_value = rows
+
+            def read(task):
+                if not rpc.task_polls:
+                    rpc.task_polls.append(int(task))
+                return State.RUNNING
+
+            def poll(task, *, now_ms):
+                if now_ms == 10200:
+                    if defect == "extra-rpc":
+                        rpc.task_polls.append(int(task))
+                    if defect == "snapshot":
+                        orch.get_runtime_snapshot.return_value.update(
+                            active_nav_running_confirmed=True
+                        )
+                    return State.RUNNING if defect == "cache" else State.UNDEFINED
+                if defect == "double-limit":
+                    return State.UNDEFINED
+                if defect != "no-rpc":
+                    rpc.task_polls.append(int(task))
+                record("RUNNING" if final is State.RUNNING else "IDLE_UNCONFIRMED")
+                if defect == "duplicate":
+                    rows.append(rows[0])
+                if defect == "wrong-task":
+                    rows[0]["metadata"]["task_id"] = "42"
+                return final
+
+            orch._nav.get_task_state.side_effect = read
+            orch.poll_patrol_task_state.side_effect = poll
+            return adapters._prewarm_trial(orch, rpc, orch._nav, 201, final)[0]
+
+        for final in (State.IDLE, State.RUNNING):
+            self.assertTrue(trial("", final))
+            for defect in (
+                "cache",
+                "extra-rpc",
+                "snapshot",
+                "double-limit",
+                "no-rpc",
+                "duplicate",
+                "wrong-task",
+            ):
+                with self.subTest(final=final, defect=defect):
+                    self.assertFalse(trial(defect, final))
+        self.assertFalse(trial("no-review", State.IDLE))
 
     def test_no_reissue_if_unconfirmed(self):
         report, stages = self._navigation(recovery=False)
